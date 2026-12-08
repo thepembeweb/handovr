@@ -19,13 +19,13 @@ flowchart TD
  C <--> D[Fastify WSS adapter]
  D <--> E[LangGraph interview engine]
  E <--> F[OpenAI structured text model]
- E --> G[(MongoDB)]
+ E --> G[(PostgreSQL)]
  G <--> H[Artifact job worker]
  H --> F
  I[React Studio] <--> J[REST API]
  J <--> G
 ```
-Single Node service with REST/WSS and supervised durable worker for MVP; React static assets may be served together. Managed MongoDB. Container host with stable public TLS/WSS and no short request timeout; provider selection pending spike. No serverless-only endpoint assumption. No AgentContext dependency.
+Vercel hosts React static assets and Node.js REST/WSS functions. Neon PostgreSQL is authoritative across invocations. Use a bounded, authenticated job invocation mechanism with durable SQL leases and retries; evaluate Vercel Queues or authenticated scheduled dispatch during M1, not a permanent in-process worker. No AgentContext dependency. No AgentContext dependency.
 
 ## Call admission and lifecycle
 Verify signed Twilio inbound HTTP and WebSocket handshake against configured public URL (not untrusted Host); reject invalid signatures. Use TwiML Gather DTMF for expiring one-use code and explicit consent before connecting voice AI; verify actual provider behavior during spike. Store only hashed code, lockout, expiry, CallSid binding; atomic consume. Consent refusal ends call without discovery transcript. Bind relay setup identifiers to admitted call and one active session; authenticate status callbacks; dedupe terminal events. No persistent audio. Keep provider-specific messages within adapter. Normalize setup, final transcript, interruption, disconnect, error and terminal status; distinguish partial from completed input. Exact provider schemas must be pinned to docs and tested; no invented events.
@@ -33,6 +33,10 @@ Verify signed Twilio inbound HTTP and WebSocket handshake against configured pub
 ## Turn authority
 Persist final user turn before analysis; validate model output, source IDs, revisions and scoped entity IDs; deterministic apply of claim/gap/coverage changes. One active turn per session with cancellation/generation epoch. On interruption stop sending superseded response, record actual delivery as known/partial/unknown (never mark generated text heard without evidence), discard stale response generation; preserve valid user evidence exactly once. Do not let LLM directly mutate DB or choose arbitrary tools. One question per turn; explicit stop overrides coverage. Queue artifact job idempotently after closure; interruption/disconnect preserves completed input; label incomplete interview. Bounded timeout/retry with safe spoken recovery; no fabricated facts. 
 ## Spike acceptance (M1)
-Provision Twilio account/number and test from South Africa and judge-accessible route; check actual country constraints, international dialing, costs, concurrent sessions. Deploy real WSS endpoint, validate signatures/DTMF consent and bindings; real inbound call with text model; test silence, barge-in, disconnect, duplicate callback, invalid code/signature, model timeout, 15-minute limit. Capture redacted trace and latency from end of speech to first audible response where measurable (report proxy separately); targets median <=2s/p95 <=4s, report sample size. Test two simultaneous calls. Measure per-minute and token spend. Confirm supported voice/language and provider data processing settings. No claims of live acceptance without actual evidence. If slow, first optimize structured model latency and context; consider separate response/extraction path only with explicit ordering and consistency tests.
+Owner confirms Twilio account and number +18443256107 and South African call availability; test actual deployed integration from South Africa and judge-accessible route; check actual country constraints, international dialing, costs, concurrent sessions. Deploy real WSS endpoint, validate signatures/DTMF consent and bindings; real inbound call with text model; test silence, barge-in, disconnect, duplicate callback, invalid code/signature, model timeout, 15-minute limit. Capture redacted trace and latency from end of speech to first audible response where measurable (report proxy separately); targets median <=2s/p95 <=4s, report sample size. Test two simultaneous calls. Measure per-minute and token spend. Confirm supported voice/language and provider data processing settings. No claims of live acceptance without actual evidence. If slow, first optimize structured model latency and context; consider separate response/extraction path only with explicit ordering and consistency tests.
 ## Security
 TLS, strict payload/size checks, authenticated admin routes, rate limits, per-call budget, synthetic data, no exposed secrets, redacted logs, retention/deletion policy, no persistent audio. Provider credentials in host secret store; documented env example with placeholders only.
+
+
+## Infrastructure decision amendment — 2026-12-08
+See [06 Infrastructure decisions](06-infrastructure-decisions.md) for the controlling Neon/Vercel architecture and owner-confirmed provisioning status. Interview duration targets are conditional on M1 verified function limits; no permanent worker or in-memory authoritative state on Vercel. No provider deployment or end-to-end call acceptance is implied.
