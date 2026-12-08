@@ -50,3 +50,7 @@ closure remains an M1 policy question. Any future bounded finalisation must
 prove the turn was durable and consented before closure, cannot reopen voice
 or bypass withdrawal/privacy rules, and must enforce idempotency, revisions
 and evidence preconditions. No finalisation path is implemented in M0.
+
+M1-R01 preserves completed SME frames already received on an eligible socket during ordinary closure. Withdrawal closes the privacy boundary and prevents uncommitted evidence from being drained. Historical lifecycle and the original consent record stay intact. This policy does not authorize post-call discovery, claim extraction or reopening. [M1 evidence and withdrawal design](m1-persistence-slice.md#lifecycle-and-evidence-boundaries-after-m1-r01)
+
+M1-R02 adds local connection phases around setup. A closing connection cannot claim authority. An in-flight commit may require compensation, which verifies the exact activation binding without granting discovery access. Provisional frames keep the original receipt timestamp and cannot bypass consent or activation timing. [M1-R02 establishment and shutdown](m1-persistence-slice.md#session-establishment-and-bounded-shutdown-after-m1-r02)
