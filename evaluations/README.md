@@ -1,15 +1,5 @@
-# Evaluation foundation
+# Handovr discovery evaluations
 
-M0 provides the fixture structure and one fully annotated supplier golden scenario. The remaining scenarios contain valid initial fixture metadata and explicitly marked unfinished annotations.
+Run `pnpm --silent discovery:evaluate` to score eight primary scripted cases and two transfer cases. Run `pnpm --silent discovery:simulate` for the full supplier interview and committed synthetic state.
 
-The evaluation contract includes:
-
-- scenario identifier and description
-- input conversation
-- expected claims
-- expected gaps
-- expected contradiction pairs
-- acceptable follow-up question intents
-- expected security or lifecycle outcome
-
-No LLM-as-judge is implemented and no model quality threshold has been achieved.
+The gold data in [eight-scenarios.json](fixtures/eight-scenarios.json) is independent of the scripted proposal fixture. See the [evaluation runbook](../docs/runbooks/m2-discovery-evaluations.md) for the annotation format, metrics and real-model acceptance gate.

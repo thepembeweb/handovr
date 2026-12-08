@@ -9,6 +9,11 @@ import {
   type AcceptedEvidence,
 } from "./evidence.js";
 import type { VoiceModel } from "./model.js";
+import type { CompletedTurnDiscovery } from "../discovery/voice-adapter.js";
+import type {
+  DiscoveryOutcome,
+  DiscoveryQuestion,
+} from "@handovr/discovery/runtime";
 import {
   normalizeRelayEvent,
   relayEventSchema,
@@ -38,6 +43,7 @@ const closeReason = {
   timeout: ["completed", "timeout"],
   silence: ["completed", "completed"],
   budget: ["completed", "completed"],
+  discovery: ["completed", "completed"],
   withdraw: ["cancelled", "cancelled"],
   error: ["failed", "provider_error"],
   shutdown: ["interrupted", "interruption"],
@@ -75,6 +81,8 @@ class RelayConnection {
   private lastOutput?: string;
   private utterances: string[] = [];
   private modelRequests = 0;
+  private discoveryFailures = 0;
+  private discoveryQuestions: DiscoveryQuestion[] = [];
   private authenticating = setTimeout(() => {
     this.trace("voice_setup_timeout");
     this.finish("error");
@@ -91,6 +99,7 @@ class RelayConnection {
     private readonly model: VoiceModel,
     private readonly log: FastifyBaseLogger,
     private readonly upgradedAt: number,
+    private readonly discovery?: CompletedTurnDiscovery,
   ) {
     socket.on("message", (data, binary) => this.receive(data, binary));
     socket.on("error", () => this.finish("error"));
@@ -400,11 +409,14 @@ class RelayConnection {
     if (this.phase !== "active") return;
     this.utterances = [...this.utterances.slice(-3), text];
     if (!this.current(epoch)) return;
-    if (this.modelRequests >= this.options.VOICE_MAX_MODEL_REQUESTS) {
+    if (
+      !this.discovery &&
+      this.modelRequests >= this.options.VOICE_MAX_MODEL_REQUESTS
+    ) {
       this.finish("budget");
       return;
     }
-    void this.answer(session, sequence, arrival, epoch, this.utterances).catch(
+    void this.answer(session, receipt, arrival, epoch, this.utterances).catch(
       () => {
         if (this.current(epoch)) this.finish("error");
       },
@@ -430,7 +442,7 @@ class RelayConnection {
 
   private async answer(
     session: Session,
-    sequence: number,
+    { sequence, eventId }: AcceptedEvidence,
     arrival: number,
     epoch: number,
     utterances: readonly string[],
@@ -445,6 +457,8 @@ class RelayConnection {
     const generation: Generation = { controller: new AbortController() };
     this.generation = generation;
     this.watchEligibility(session, generation);
+    const requestsRemaining =
+      this.options.VOICE_MAX_MODEL_REQUESTS - this.modelRequests;
     this.modelRequests++;
     const started = Date.now();
     this.trace("voice_model_start", {
@@ -452,14 +466,28 @@ class RelayConnection {
       transcriptToRequestMs: started - arrival,
       modelRequestCount: this.modelRequests,
     });
-    const result = await this.model(
-      utterances,
-      generation.controller.signal,
-    ).finally(() => {
+    const releaseGeneration = () => {
       clearTimeout(generation.timer);
       if (this.generation === generation) this.generation = undefined;
       generation.controller.abort();
-    });
+    };
+    if (this.discovery) {
+      const outcome = await this.discovery(
+        { session, eventId },
+        {
+          signal: generation.controller.signal,
+          questions: this.discoveryQuestions,
+          requestsRemaining,
+          consecutiveFailures: this.discoveryFailures,
+        },
+      ).finally(releaseGeneration);
+      await this.respondToDiscovery(session, sequence, epoch, outcome);
+      return;
+    }
+    const result = await this.model(
+      utterances,
+      generation.controller.signal,
+    ).finally(releaseGeneration);
     const responseAt = Date.now();
     if (result.ok) {
       const { inputTokens, outputTokens, estimatedMicroUsd } = result;
@@ -480,6 +508,73 @@ class RelayConnection {
       epoch,
       result.ok ? result.speech : fallback,
       responseAt,
+    );
+  }
+
+  private async respondToDiscovery(
+    session: Session,
+    sequence: number,
+    epoch: number,
+    outcome: DiscoveryOutcome,
+  ) {
+    if (
+      !this.current(epoch) ||
+      outcome.kind === "cancelled" ||
+      outcome.kind === "replay"
+    )
+      return;
+    this.trace("voice_discovery_outcome", {
+      sequence,
+      outcome: outcome.kind,
+      ...("reason" in outcome ? { reason: outcome.reason } : {}),
+    });
+    if (outcome.kind === "close") {
+      if (outcome.speech)
+        await this.speak(session, sequence, epoch, outcome.speech);
+      if (this.current(epoch))
+        this.finish(
+          outcome.reason === "duration_expired" ? "timeout" : "discovery",
+        );
+      return;
+    }
+    if (outcome.kind === "failure" && outcome.close) {
+      await this.speak(
+        session,
+        sequence,
+        epoch,
+        "I’m having trouble processing the answers. We’ll end here for now.",
+      );
+      if (this.current(epoch)) this.finish("discovery");
+      return;
+    }
+    if (outcome.kind === "failure" && !outcome.question) {
+      if (
+        [
+          "authority_lost",
+          "consent_withdrawn",
+          "consent_required",
+          "lifecycle_closed",
+        ].includes(outcome.reason)
+      )
+        this.finishAuthorityLoss(session);
+      return;
+    }
+    const { question } = outcome;
+    if (!question) return;
+    this.discoveryFailures =
+      outcome.kind === "failure" ? this.discoveryFailures + 1 : 0;
+    await this.speak(
+      session,
+      sequence,
+      epoch,
+      question.speech,
+      Date.now(),
+      () => {
+        this.discoveryQuestions = [
+          ...this.discoveryQuestions.slice(-11),
+          question,
+        ];
+      },
     );
   }
 
@@ -536,6 +631,7 @@ class RelayConnection {
     epoch: number,
     speech: string,
     responseAt?: number,
+    onSent?: () => void,
   ) {
     const id = "assistant:" + session.sessionSid + "_" + sequence;
     if (!this.current(epoch)) return;
@@ -555,6 +651,7 @@ class RelayConnection {
         if (!this.current(epoch)) return false;
         this.send(session, "speak", sequence, id, speech);
         this.lastOutput = id;
+        onSent?.();
         this.trace("voice_first_text", {
           sequence,
           ...(responseAt === undefined
@@ -791,6 +888,7 @@ export function addRelaySocket(
   options: VoiceSettings,
   repository: VoiceRepository,
   model: VoiceModel,
+  discovery?: CompletedTurnDiscovery,
 ) {
   const wss = new WebSocketServer({
     noServer: true,
@@ -823,6 +921,7 @@ export function addRelaySocket(
         model,
         app.log,
         upgradedAt,
+        discovery,
       );
       connections.add(call);
       socket.once("close", () => {

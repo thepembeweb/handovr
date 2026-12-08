@@ -20,7 +20,7 @@ import {
   type Project,
 } from "@handovr/contracts";
 import { z } from "zod";
-import { calculateCoverage } from "./coverage.js";
+import { calculateCoverage, DiscoveryDomainError } from "./coverage.js";
 import { validateClaimEvidence, validateSourceTurns } from "./evidence.js";
 import { assertInterviewDiscoveryAllowed } from "./lifecycle.js";
 
@@ -236,12 +236,9 @@ export function validateTurnApplicationPreconditions(
     throw new Error("Turn application coverage conflict");
 }
 
-export function prepareValidatedTurnChanges(
-  rawProposal: unknown,
+export function validateAuthoritativeTurnContext(
   context: AuthoritativeTurnContext,
-  dependencies: TurnPreparationDependencies,
-): ValidatedTurnApplication {
-  const proposal = analyzeTurnResultSchema.parse(rawProposal);
+) {
   const project = projectSchema.parse(context.project);
   const interview = interviewSchema.parse(context.interview);
   const consent = assertInterviewDiscoveryAllowed(interview);
@@ -261,7 +258,10 @@ export function prepareValidatedTurnChanges(
         record.interviewId !== scope.interviewId,
     )
   )
-    throw new Error("Inconsistent authoritative scope");
+    throw new DiscoveryDomainError(
+      "INVALID_SCOPE",
+      "Inconsistent authoritative scope",
+    );
   for (const records of [turns, claims, gaps, contradictions]) {
     if (new Set(records.map((record) => record.id)).size !== records.length)
       throw new Error("Ambiguous authoritative identifiers");
@@ -282,13 +282,48 @@ export function prepareValidatedTurnChanges(
     turns,
     consent.consentedAt,
   );
-  calculateCoverage(discovery, turns);
   validateAssessmentEvidenceTiming(
     scope,
     discovery.assessments,
     turns,
     consent.consentedAt,
   );
+  return {
+    ...context,
+    project,
+    interview,
+    turns,
+    claims,
+    gaps,
+    contradictions,
+    discovery,
+  };
+}
+
+function gapKey(dimensionId: string, description: string): string {
+  return (
+    dimensionId +
+    ":" +
+    description
+      .normalize("NFKC")
+      .trim()
+      .toLowerCase()
+      .replace(/[.!?]+$/u, "")
+      .replace(/\s+/g, " ")
+  );
+}
+
+export function prepareValidatedTurnChanges(
+  rawProposal: unknown,
+  context: AuthoritativeTurnContext,
+  dependencies: TurnPreparationDependencies,
+): ValidatedTurnApplication {
+  const proposal = analyzeTurnResultSchema.parse(rawProposal);
+  const { project, interview, turns, claims, gaps, contradictions, discovery } =
+    validateAuthoritativeTurnContext(context);
+  const consent = assertInterviewDiscoveryAllowed(interview);
+  const scope = { projectId: project.id, interviewId: interview.id };
+  calculateCoverage(discovery, turns);
   const now = timestampSchema.parse(dependencies.now());
   const reserved = new Set(
     [...turns, ...claims, ...gaps, ...contradictions].map(
@@ -337,7 +372,10 @@ export function prepareValidatedTurnChanges(
         claim.reviewStatus === "rejected" ||
         availableClaims.some((item) => item.supersedesClaimId === id)
       )
-        throw new Error(`Invalid claim reference: ${ref}`);
+        throw new DiscoveryDomainError(
+          "INVALID_CLAIM_REFERENCE",
+          `Invalid claim reference: ${ref}`,
+        );
       validateClaimEvidence(claim, turns, claim.revision);
       validateDiscoveryEvidence(
         scope,
@@ -348,26 +386,40 @@ export function prepareValidatedTurnChanges(
       return id;
     });
     if (new Set(resolved).size !== resolved.length)
-      throw new Error("Duplicate claim reference");
+      throw new DiscoveryDomainError(
+        "INVALID_CLAIM_REFERENCE",
+        "Duplicate claim reference",
+      );
     return resolved;
   };
   resolve(proposal.confirmedClaimIds);
-  const newGaps = proposal.newGaps.map((item) =>
-    knowledgeGapSchema.parse({
-      id: nextId("gap"),
-      ...scope,
-      dimensionId: item.dimensionId,
-      description: item.description,
-      followUpQuestion: item.followUpQuestion,
-      priority: item.suggestedPriority,
-      relatedClaimIds: resolve(item.relatedClaimRefs),
-      resolvingClaimIds: [],
-      status: "open",
-      revision: 0,
-      createdAt: now,
-      updatedAt: now,
-    }),
+  const knownGaps = new Set(
+    gaps
+      .filter((gap) => gap.status === "open")
+      .map((gap) => gapKey(gap.dimensionId, gap.description)),
   );
+  const newGaps = proposal.newGaps.flatMap((item) => {
+    const relatedClaimIds = resolve(item.relatedClaimRefs);
+    const key = gapKey(item.dimensionId, item.description);
+    if (knownGaps.has(key)) return [];
+    knownGaps.add(key);
+    return [
+      knowledgeGapSchema.parse({
+        id: nextId("gap"),
+        ...scope,
+        dimensionId: item.dimensionId,
+        description: item.description,
+        followUpQuestion: item.followUpQuestion,
+        priority: item.suggestedPriority,
+        relatedClaimIds,
+        resolvingClaimIds: [],
+        status: "open",
+        revision: 0,
+        createdAt: now,
+        updatedAt: now,
+      }),
+    ];
+  });
   if (
     new Set(proposal.resolvedGaps.map((item) => item.gapId)).size !==
     proposal.resolvedGaps.length
@@ -385,17 +437,30 @@ export function prepareValidatedTurnChanges(
       updatedAt: now,
     });
   });
-  const newContradictions = proposal.potentialContradictions.map((item) =>
-    potentialContradictionSchema.parse({
-      id: nextId("contradiction"),
-      ...scope,
-      claimIds: resolve(item.claimRefs),
-      description: item.description,
-      resolutionStatus: "open",
-      createdAt: now,
-      updatedAt: now,
-    }),
+  const contradictionKey = (ids: readonly string[]) =>
+    [...ids].sort().join("|");
+  const knownContradictions = new Set(
+    contradictions
+      .filter((item) => item.resolutionStatus === "open")
+      .map((item) => contradictionKey(item.claimIds)),
   );
+  const newContradictions = proposal.potentialContradictions.flatMap((item) => {
+    const claimIds = resolve(item.claimRefs);
+    const key = contradictionKey(claimIds);
+    if (knownContradictions.has(key)) return [];
+    knownContradictions.add(key);
+    return [
+      potentialContradictionSchema.parse({
+        id: nextId("contradiction"),
+        ...scope,
+        claimIds,
+        description: item.description,
+        resolutionStatus: "open",
+        createdAt: now,
+        updatedAt: now,
+      }),
+    ];
+  });
   if (
     new Set(proposal.coverageUpdates.map((item) => item.dimensionId)).size !==
     proposal.coverageUpdates.length

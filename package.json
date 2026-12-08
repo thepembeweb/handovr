@@ -12,6 +12,8 @@
     "lint": "pnpm -r --if-present lint",
     "typecheck": "pnpm -r --if-present typecheck",
     "test": "pnpm -r --if-present test",
+    "discovery:simulate": "pnpm --filter @handovr/discovery simulate",
+    "discovery:evaluate": "pnpm --filter @handovr/discovery evaluate",
     "format": "prettier --write .",
     "format:check": "prettier --check ."
   },
