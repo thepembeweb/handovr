@@ -114,3 +114,19 @@ revisions. `inspectHistoricalArtifact` preserves snapshots and reports stale or
 unavailable dependencies; it cannot reconstruct prior claim content from the
 latest record. Read authorization remains a separate application concern.
 No artifact creation repository is implemented in M0.
+
+## M0-R03 consent and lifecycle preconditions
+
+Live turn preparation requires the current authoritative interview to be
+active and consented. It rejects pre-consent current turns, claim evidence
+and coverage evidence, comparing parsed instants. Issued commands snapshot
+the matching consent record; preflight rechecks live eligibility, the consent
+snapshot and evidence timing even when the interview revision is unchanged.
+
+M3 must repeat these checks against locked authoritative interview, consent
+and source-turn records within the atomic application transaction. It must
+reject withdrawn consent, closure, changed consent metadata and stale evidence;
+the M0 preflight does not provide transaction isolation or admission proof.
+M1 remains responsible for verified invitation and provider-call admission.
+Post-call artifact generation is separate; an eventual bounded post-call
+turn-finalisation policy requires explicit design and privacy review.

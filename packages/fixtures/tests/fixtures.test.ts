@@ -11,6 +11,7 @@ import {
   projectSchema,
 } from "@handovr/contracts";
 import {
+  assertInterviewDiscoveryAllowed,
   calculateCoverage,
   prepareValidatedTurnChanges,
   readValidatedTurnApplication,
@@ -25,6 +26,9 @@ describe("synthetic supplier fixture", () => {
     const project = projectSchema.parse(supplierFixture.project);
     const participant = participantSchema.parse(supplierFixture.participant);
     const interview = interviewSchema.parse(supplierFixture.interview);
+    expect(assertInterviewDiscoveryAllowed(interview).interviewId).toBe(
+      interview.id,
+    );
     const turns = supplierFixture.turns.map((turn) =>
       conversationTurnSchema.parse(turn),
     );

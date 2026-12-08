@@ -1,5 +1,10 @@
 # M0-R02 authoritative boundary and artifact admission
 
+Independent re-review subsequently identified M0-R02-012: the turn
+application boundary did not enforce interview consent or lifecycle.
+[M0-R03](M0-R03-consent-lifecycle-enforcement.md) records the follow-up;
+this historical report does not imply the M0-R02 candidate was accepted.
+
 ## Baseline
 
 - Reviewed and effective remediation baseline: `6ab98839964ca0016df668da4a4f0961fa458ff1`.

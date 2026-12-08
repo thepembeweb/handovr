@@ -6,6 +6,8 @@ defects in this original report. See
 the original readiness assessment below is not independent acceptance.
 The subsequent [M0-R02 report](M0-R02-authoritative-boundary-artifact-admission.md)
 records the additional authoritative application and artifact admission work.
+See [M0-R03](M0-R03-consent-lifecycle-enforcement.md) for the later consent
+and lifecycle correction.
 
 ## Effective baseline
 

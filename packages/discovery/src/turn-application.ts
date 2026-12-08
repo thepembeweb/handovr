@@ -2,6 +2,7 @@ import {
   analyzeTurnResultSchema,
   applyTurnChangesInputSchema,
   conversationTurnSchema,
+  consentRecordSchema,
   discoveryStateSchema,
   domainIdSchema,
   interviewSchema,
@@ -21,6 +22,7 @@ import {
 import { z } from "zod";
 import { calculateCoverage } from "./coverage.js";
 import { validateClaimEvidence, validateSourceTurns } from "./evidence.js";
+import { assertInterviewDiscoveryAllowed } from "./lifecycle.js";
 
 type Interview = z.infer<typeof interviewSchema>;
 
@@ -48,6 +50,7 @@ export interface TurnApplicationData {
   expectedGapRevisions: { id: string; revision: number }[];
   expectedContradictions: PotentialContradiction[];
   expectedTurns: ConversationTurn[];
+  expectedConsentRecord: z.infer<typeof consentRecordSchema>;
   uncommittedConfirmations: string[];
 }
 
@@ -71,6 +74,43 @@ Object.freeze(IssuedTurnApplication);
 
 export type ValidatedTurnApplication = IssuedTurnApplication;
 
+function validateDiscoveryEvidence(
+  scope: { projectId: string; interviewId: string },
+  ids: readonly string[],
+  turns: readonly ConversationTurn[],
+  consentedAt: string,
+): void {
+  validateSourceTurns(scope, ids, turns);
+  const consentTime = Date.parse(consentedAt);
+  if (!Number.isFinite(consentTime))
+    throw new Error("Invalid consent timestamp");
+  for (const id of ids) {
+    const turn = turns.find((candidate) => candidate.id === id);
+    const turnTime = turn ? Date.parse(turn.timestamp) : Number.NaN;
+    if (!Number.isFinite(turnTime))
+      throw new Error("Invalid discovery evidence timestamp");
+    if (turnTime < consentTime)
+      throw new Error("Discovery evidence predates consent");
+  }
+}
+
+function validateAssessmentEvidenceTiming(
+  scope: { projectId: string; interviewId: string },
+  assessments: DiscoveryState["assessments"],
+  turns: readonly ConversationTurn[],
+  consentedAt: string,
+): void {
+  for (const assessment of assessments) {
+    if (assessment.evidenceTurnIds.length > 0)
+      validateDiscoveryEvidence(
+        scope,
+        assessment.evidenceTurnIds,
+        turns,
+        consentedAt,
+      );
+  }
+}
+
 export function readValidatedTurnApplication(
   command: ValidatedTurnApplication,
 ): TurnApplicationData {
@@ -84,6 +124,9 @@ export function validateTurnApplicationPreconditions(
   current: AuthoritativeTurnContext,
 ): void {
   const data = readValidatedTurnApplication(command);
+  const consent = assertInterviewDiscoveryAllowed(current.interview);
+  if (JSON.stringify(consent) !== JSON.stringify(data.expectedConsentRecord))
+    throw new Error("Turn application consent conflict");
   const currentTurns = z.array(conversationTurnSchema).parse(current.turns);
   const currentContradictions = z
     .array(potentialContradictionSchema)
@@ -136,9 +179,21 @@ export function validateTurnApplicationPreconditions(
     projectId: data.input.projectId,
     interviewId: data.input.interviewId,
   };
-  validateSourceTurns(scope, [data.input.turnId], current.turns);
-  for (const claim of data.input.changes.claims)
+  validateDiscoveryEvidence(
+    scope,
+    [data.input.turnId],
+    currentTurns,
+    consent.consentedAt,
+  );
+  for (const claim of data.input.changes.claims) {
     validateClaimEvidence(claim, [...current.turns], claim.revision);
+    validateDiscoveryEvidence(
+      scope,
+      claim.sourceTurnIds,
+      currentTurns,
+      consent.consentedAt,
+    );
+  }
   const claims = [...current.claims, ...data.input.changes.claims];
   const referenced = [
     ...data.input.changes.gaps.flatMap((gap) => [
@@ -161,7 +216,19 @@ export function validateTurnApplicationPreconditions(
     )
       throw new Error("Turn application claim conflict");
     validateClaimEvidence(claim, [...current.turns], claim.revision);
+    validateDiscoveryEvidence(
+      scope,
+      claim.sourceTurnIds,
+      currentTurns,
+      consent.consentedAt,
+    );
   }
+  validateAssessmentEvidenceTiming(
+    scope,
+    data.input.changes.discovery.assessments,
+    currentTurns,
+    consent.consentedAt,
+  );
   if (
     calculateCoverage(data.input.changes.discovery, current.turns) !==
     data.input.changes.discovery.coverageScore
@@ -177,6 +244,7 @@ export function prepareValidatedTurnChanges(
   const proposal = analyzeTurnResultSchema.parse(rawProposal);
   const project = projectSchema.parse(context.project);
   const interview = interviewSchema.parse(context.interview);
+  const consent = assertInterviewDiscoveryAllowed(interview);
   const turns = z.array(conversationTurnSchema).parse(context.turns);
   const claims = z.array(knowledgeClaimSchema).parse(context.claims);
   const gaps = z.array(knowledgeGapSchema).parse(context.gaps);
@@ -208,8 +276,19 @@ export function prepareValidatedTurnChanges(
     if ("claimIds" in record && new Set(ids).size !== ids.length)
       throw new Error("Ambiguous authoritative contradiction");
   }
-  validateSourceTurns(scope, [context.currentTurnId], turns);
+  validateDiscoveryEvidence(
+    scope,
+    [context.currentTurnId],
+    turns,
+    consent.consentedAt,
+  );
   calculateCoverage(discovery, turns);
+  validateAssessmentEvidenceTiming(
+    scope,
+    discovery.assessments,
+    turns,
+    consent.consentedAt,
+  );
   const now = timestampSchema.parse(dependencies.now());
   const reserved = new Set(
     [...turns, ...claims, ...gaps, ...contradictions].map(
@@ -225,7 +304,12 @@ export function prepareValidatedTurnChanges(
   };
   const refMap = new Map<string, string>();
   const newClaims = proposal.newClaims.map((item) => {
-    validateSourceTurns(scope, item.sourceTurnIds, turns);
+    validateDiscoveryEvidence(
+      scope,
+      item.sourceTurnIds,
+      turns,
+      consent.consentedAt,
+    );
     const id = nextId("claim");
     refMap.set(item.proposalRef, id);
     return knowledgeClaimSchema.parse({
@@ -255,6 +339,12 @@ export function prepareValidatedTurnChanges(
       )
         throw new Error(`Invalid claim reference: ${ref}`);
       validateClaimEvidence(claim, turns, claim.revision);
+      validateDiscoveryEvidence(
+        scope,
+        claim.sourceTurnIds,
+        turns,
+        consent.consentedAt,
+      );
       return id;
     });
     if (new Set(resolved).size !== resolved.length)
@@ -320,6 +410,12 @@ export function prepareValidatedTurnChanges(
     )
     .concat(proposal.coverageUpdates);
   const coverageScore = calculateCoverage({ ...scope, assessments }, turns);
+  validateAssessmentEvidenceTiming(
+    scope,
+    assessments,
+    turns,
+    consent.consentedAt,
+  );
   const updatedDiscovery = discoveryStateSchema.parse({
     ...discovery,
     assessments,
@@ -349,6 +445,7 @@ export function prepareValidatedTurnChanges(
     expectedGapRevisions: gaps.map(({ id, revision }) => ({ id, revision })),
     expectedContradictions: contradictions,
     expectedTurns: turns,
+    expectedConsentRecord: consent,
     uncommittedConfirmations: proposal.confirmedClaimIds,
   });
 }

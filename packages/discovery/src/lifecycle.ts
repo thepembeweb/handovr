@@ -1,3 +1,22 @@
+import { interviewSchema } from "@handovr/contracts";
+
+export function assertInterviewDiscoveryAllowed(
+  interview: unknown,
+): NonNullable<ReturnType<typeof interviewSchema.parse>["consentRecord"]> {
+  const parsed = interviewSchema.parse(interview);
+  if (
+    parsed.status !== "active" ||
+    parsed.consentStatus !== "granted" ||
+    !parsed.consentDisclosureVersion ||
+    !parsed.consentRecord
+  ) {
+    throw new Error(
+      "Live discovery requires an active interview with granted consent",
+    );
+  }
+  return parsed.consentRecord;
+}
+
 export const interviewStatuses = [
   "created",
   "connecting",

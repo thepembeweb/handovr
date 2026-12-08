@@ -1,4 +1,4 @@
-import { describe, expect, it } from "vitest";
+import { describe, expect, it, vi } from "vitest";
 import {
   prepareValidatedTurnChanges,
   readValidatedTurnApplication,
@@ -6,7 +6,9 @@ import {
   type AuthoritativeTurnContext,
 } from "../src/turn-application.js";
 
-const time = "2026-12-08T09:00:00Z";
+const time = "2026-12-08T09:01:00Z";
+const consentTime = "2026-12-08T09:00:00Z";
+const createdTime = "2026-12-08T08:59:00Z";
 const scope = { projectId: "project:one", interviewId: "interview:one" };
 const turn = {
   id: "turn:one",
@@ -44,6 +46,34 @@ const gap = {
   createdAt: time,
   updatedAt: time,
 };
+const preConsentInterview = {
+  id: scope.interviewId,
+  projectId: scope.projectId,
+  participantId: "participant:one",
+  status: "created" as const,
+  consentStatus: "pending" as const,
+  invitation: {
+    id: "invitation:one",
+    interviewId: scope.interviewId,
+    participantId: "participant:one",
+    expiresAt: time,
+    isLocked: false,
+    failedAttempts: 0,
+  },
+  defaultDurationSeconds: 30,
+  maxDurationSeconds: 30,
+  revision: 4,
+  createdAt: createdTime,
+  updatedAt: time,
+};
+const consent = {
+  participantId: "participant:one",
+  interviewId: scope.interviewId,
+  disclosureVersion: "v1",
+  consentedAt: consentTime,
+  scopeAccepted: true,
+  revision: 0,
+};
 const context: AuthoritativeTurnContext = {
   project: {
     id: scope.projectId,
@@ -54,28 +84,15 @@ const context: AuthoritativeTurnContext = {
     creatorId: "user:one",
     participants: [],
     revision: 0,
-    createdAt: time,
+    createdAt: createdTime,
     updatedAt: time,
   },
   interview: {
-    id: scope.interviewId,
-    projectId: scope.projectId,
-    participantId: "participant:one",
-    status: "created",
-    consentStatus: "pending",
-    invitation: {
-      id: "invitation:one",
-      interviewId: scope.interviewId,
-      participantId: "participant:one",
-      expiresAt: time,
-      isLocked: false,
-      failedAttempts: 0,
-    },
-    defaultDurationSeconds: 30,
-    maxDurationSeconds: 30,
-    revision: 4,
-    createdAt: time,
-    updatedAt: time,
+    ...preConsentInterview,
+    status: "active",
+    consentStatus: "granted",
+    consentDisclosureVersion: "v1",
+    consentRecord: consent,
   },
   currentTurnId: turn.id,
   idempotencyKey: "apply:one",
@@ -125,6 +142,241 @@ const prepare = (p: unknown = proposal, c = context) =>
   prepareValidatedTurnChanges(p, c, deps());
 
 describe("authoritative turn application", () => {
+  it("rejects discovery before interview admission and consent", () => {
+    expect(() =>
+      prepare(proposal, { ...context, interview: preConsentInterview }),
+    ).toThrow();
+  });
+  it.each([
+    ["created", preConsentInterview],
+    ["connecting", { ...preConsentInterview, status: "connecting" }],
+    [
+      "awaiting consent",
+      { ...preConsentInterview, status: "awaiting_consent" },
+    ],
+    [
+      "awaiting activation",
+      { ...context.interview, status: "awaiting_consent" },
+    ],
+    ["completed", { ...context.interview, status: "completed" }],
+    ["interrupted", { ...context.interview, status: "interrupted" }],
+    ["processing", { ...context.interview, status: "processing" }],
+    ["review ready", { ...context.interview, status: "review_ready" }],
+    ["failed", { ...context.interview, status: "failed" }],
+    ["cancelled", { ...context.interview, status: "cancelled" }],
+    ["pending", { ...context.interview, consentStatus: "pending" }],
+    ["declined", { ...context.interview, consentStatus: "declined" }],
+    ["withdrawn", { ...context.interview, consentStatus: "withdrawn" }],
+    [
+      "missing record",
+      {
+        ...preConsentInterview,
+        status: "active",
+        consentStatus: "granted",
+        consentDisclosureVersion: "v1",
+      },
+    ],
+    [
+      "missing disclosure",
+      {
+        ...preConsentInterview,
+        status: "active",
+        consentStatus: "granted",
+        consentRecord: consent,
+      },
+    ],
+    [
+      "wrong participant",
+      {
+        ...context.interview,
+        consentRecord: { ...consent, participantId: "participant:other" },
+      },
+    ],
+    [
+      "wrong interview",
+      {
+        ...context.interview,
+        consentRecord: { ...consent, interviewId: "interview:other" },
+      },
+    ],
+    [
+      "wrong disclosure",
+      {
+        ...context.interview,
+        consentRecord: { ...consent, disclosureVersion: "v2" },
+      },
+    ],
+    [
+      "unaccepted scope",
+      {
+        ...context.interview,
+        consentRecord: { ...consent, scopeAccepted: false },
+      },
+    ],
+  ] as const)(
+    "rejects %s without allocating identifiers",
+    (_case, interview) => {
+      const generateId = vi.fn(
+        (prefix: "claim" | "gap" | "contradiction") => `${prefix}:allocated`,
+      );
+      expect(() =>
+        prepareValidatedTurnChanges(
+          {
+            ...proposal,
+            newGaps: [
+              {
+                dimensionId: "purpose",
+                description: "Missing",
+                followUpQuestion: "Why?",
+                suggestedPriority: "high",
+                relatedClaimRefs: [],
+              },
+            ],
+            potentialContradictions: [
+              {
+                claimRefs: [claim.id, "proposal:new"],
+                description: "Conflict",
+              },
+            ],
+          },
+          { ...context, interview },
+          { now: () => time, generateId },
+        ),
+      ).toThrow();
+      expect(generateId).not.toHaveBeenCalled();
+    },
+  );
+  it("uses parsed instants for the current turn's consent boundary", () => {
+    expect(() =>
+      prepare(proposal, {
+        ...context,
+        turns: [{ ...turn, timestamp: "2026-12-08T10:59:59+02:00" }],
+      }),
+    ).toThrow();
+    expect(() =>
+      prepare(proposal, {
+        ...context,
+        turns: [{ ...turn, timestamp: "2026-12-08T04:01:00-05:00" }],
+      }),
+    ).not.toThrow();
+    expect(() =>
+      prepare(proposal, {
+        ...context,
+        turns: [{ ...turn, timestamp: consentTime }],
+      }),
+    ).not.toThrow();
+  });
+  it("rejects pre-consent evidence in claims and coverage", () => {
+    const earlier = {
+      ...turn,
+      id: "turn:before",
+      timestamp: "2026-12-08T08:59:59Z",
+    };
+    const withEarlier = { ...context, turns: [earlier, turn] };
+    expect(() =>
+      prepare(
+        {
+          ...proposal,
+          newClaims: [{ ...proposedClaim, sourceTurnIds: [earlier.id] }],
+        },
+        withEarlier,
+      ),
+    ).toThrow();
+    for (const state of ["partial", "addressed", "not_applicable"]) {
+      expect(() =>
+        prepare(
+          {
+            ...proposal,
+            newClaims: [],
+            coverageUpdates: [
+              {
+                dimensionId: "purpose",
+                state,
+                evidenceTurnIds: [earlier.id],
+                reason: "Not applicable",
+              },
+            ],
+          },
+          withEarlier,
+        ),
+      ).toThrow();
+    }
+    expect(() =>
+      prepare(proposal, {
+        ...withEarlier,
+        discovery: {
+          ...context.discovery,
+          assessments: [
+            {
+              dimensionId: "trigger",
+              state: "addressed",
+              evidenceTurnIds: [earlier.id],
+            },
+          ],
+        },
+      }),
+    ).toThrow();
+  });
+  it("rejects pre-consent existing claim evidence for confirmation, resolution and contradiction", () => {
+    const earlier = {
+      ...turn,
+      id: "turn:before",
+      timestamp: "2026-12-08T08:59:59Z",
+    };
+    const withEarlier = {
+      ...context,
+      turns: [earlier, turn],
+      claims: [{ ...claim, sourceTurnIds: [earlier.id] }],
+    };
+    for (const changes of [
+      { confirmedClaimIds: [claim.id] },
+      { resolvedGaps: [{ gapId: gap.id, supportingClaimRefs: [claim.id] }] },
+      {
+        potentialContradictions: [
+          { claimRefs: [claim.id, "proposal:new"], description: "Conflict" },
+        ],
+      },
+    ])
+      expect(() => prepare({ ...proposal, ...changes }, withEarlier)).toThrow();
+  });
+  it("rechecks lifecycle and consent changes even with an unchanged interview revision", () => {
+    const command = prepare();
+    expect(() =>
+      validateTurnApplicationPreconditions(command, context),
+    ).not.toThrow();
+    for (const interview of [
+      { ...context.interview, status: "completed" as const },
+      { ...context.interview, status: "interrupted" as const },
+      { ...context.interview, consentStatus: "withdrawn" as const },
+      {
+        ...preConsentInterview,
+        status: "active" as const,
+        consentStatus: "granted" as const,
+        consentDisclosureVersion: "v1",
+      },
+      {
+        ...context.interview,
+        consentRecord: { ...consent, scopeAccepted: false },
+      },
+      {
+        ...context.interview,
+        consentRecord: { ...consent, consentedAt: "2026-12-08T09:00:30Z" },
+      },
+      {
+        ...context.interview,
+        consentDisclosureVersion: "v2",
+        consentRecord: { ...consent, disclosureVersion: "v2" },
+      },
+    ]) {
+      expect(interview.revision).toBe(context.interview.revision);
+      expect(() =>
+        validateTurnApplicationPreconditions(command, {
+          ...context,
+          interview,
+        }),
+      ).toThrow();
+    }
+  });
   it("prepares scoped claims and deterministic coverage with trusted authority", () => {
     const data = readValidatedTurnApplication(prepare());
     expect(data.input.changes.claims[0]).toMatchObject({
@@ -305,10 +557,14 @@ describe("authoritative turn application", () => {
     const command = prepare();
     const copy = readValidatedTurnApplication(command);
     copy.input.changes.claims[0]!.reviewStatus = "approved";
+    copy.expectedConsentRecord.scopeAccepted = false;
     expect(
       readValidatedTurnApplication(command).input.changes.claims[0]
         ?.reviewStatus,
     ).toBe("draft");
+    expect(
+      readValidatedTurnApplication(command).expectedConsentRecord.scopeAccepted,
+    ).toBe(true);
     expect(() =>
       readValidatedTurnApplication(JSON.parse(JSON.stringify(command))),
     ).toThrow();

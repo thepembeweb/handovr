@@ -25,3 +25,28 @@ or subsequently withdrawn consent. Failure, cancellation and interruption may
 occur before consent. Other post-call states can preserve pending consent when
 an interview was interrupted before discovery. Withdrawal cannot leave an
 interview active. Consent itself is never inferred from lifecycle status.
+
+## Live discovery eligibility (M0-R03)
+
+`assertInterviewDiscoveryAllowed` parses the canonical interview contract and
+permits ordinary live discovery only when the interview is active with
+granted consent and a matching accepted consent record and disclosure.
+Created, connecting, awaiting consent (including granted but not yet active),
+completed, interrupted, processing, review-ready, failed and cancelled
+interviews cannot use the ordinary live turn application boundary. Pending,
+declined or withdrawn consent cannot authorize discovery. The current turn and
+every source turn used for claims, referenced claims or coverage must have
+been recorded at or after the recorded consent instant.
+
+The consent record is authoritative only when supplied from trusted
+application or repository state. M1 must independently verify invitation
+admission, provider-call binding and the actual consent process before
+discovery; M0 does not represent or prove verified live admission.
+
+Post-call artifact generation from previously eligible evidence is separate
+from live discovery. Completed evidence is not discarded merely because a
+call ended. Whether a previously persisted turn may finish analysis after
+closure remains an M1 policy question. Any future bounded finalisation must
+prove the turn was durable and consented before closure, cannot reopen voice
+or bypass withdrawal/privacy rules, and must enforce idempotency, revisions
+and evidence preconditions. No finalisation path is implemented in M0.
