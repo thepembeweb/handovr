@@ -13,3 +13,5 @@ Next: M0 foundation/contracts and early M1 real call. Repository currently priva
 See [06 Infrastructure decisions](06-infrastructure-decisions.md) for the controlling Neon/Vercel architecture and owner-confirmed provisioning status. Interview duration targets are conditional on M1 verified function limits; no permanent worker or in-memory authoritative state on Vercel. No provider deployment or end-to-end call acceptance is implied.
 
 - [06 Infrastructure decisions](06-infrastructure-decisions.md): confirmed provider selection and deployment gates.
+
+- [07 Hackathon demo video](07-demo-video.md): storyboard, 170-second target, live interview and submission acceptance gates.
