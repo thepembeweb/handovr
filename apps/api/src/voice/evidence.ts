@@ -23,14 +23,16 @@ export type AcceptedEvidence = Readonly<{
 
 const issued = new WeakSet<AcceptedEvidence>();
 
-// Only the authenticated Relay handler issues a receipt, synchronously on delivery
-// of a completed prompt. The receipt is process-local until the turn commits.
+// The Relay handler supplies its original trusted frame receipt time. Promotion
+// after activation retains that timestamp and does not confer durable authority.
 export function acceptEvidence(
   session: Session,
   prompt: FinalPrompt,
 ): AcceptedEvidence | undefined {
-  const receivedAt = Date.now();
+  const receivedAt = Date.parse(prompt.timestamp);
   if (
+    !Number.isFinite(receivedAt) ||
+    receivedAt < session.startedAt ||
     receivedAt >= session.liveUntil ||
     prompt.sessionId !== "relay:" + session.sessionSid ||
     prompt.interviewId !== session.interviewId ||

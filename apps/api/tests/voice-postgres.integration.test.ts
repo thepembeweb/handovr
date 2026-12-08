@@ -17,14 +17,19 @@ import {
 } from "../src/voice/jobs.js";
 import type { ModelResult, VoiceModel } from "../src/voice/model.js";
 import { migrateVoice } from "../src/voice/operators.js";
-import { openVoicePool, transaction } from "../src/voice/postgres.js";
+import {
+  openVoicePool,
+  transaction,
+  VoiceCommitUnconfirmed,
+} from "../src/voice/postgres.js";
+import * as deadlines from "../src/voice/deadline.js";
 import { acceptEvidence } from "../src/voice/evidence.js";
 import {
   canonicalStreamUrl,
   normalizeRelayEvent,
 } from "../src/voice/protocol.js";
 import { streamPath } from "../src/voice/settings.js";
-import { VoiceStore } from "../src/voice/store.js";
+import { VoiceStore, UnconfirmedSetup } from "../src/voice/store.js";
 import {
   config,
   origin,
@@ -965,8 +970,12 @@ run("M1 real PostgreSQL and local WebSocket integration", () => {
         } else {
           const {
             rows: [binding],
-          } = await pool.query<{ session_sid: string; revision: number }>(
-            "SELECT session_sid, revision FROM handovr_m1.interviews WHERE id = $1",
+          } = await pool.query<{
+            session_sid: string;
+            revision: number;
+            trace_id: string;
+          }>(
+            "SELECT i.session_sid, i.revision, c.trace_id FROM handovr_m1.interviews i JOIN handovr_m1.calls c ON i.call_sid = c.sid WHERE i.id = $1",
             [invite.interviewId],
           );
           if (!binding) throw new Error("Missing session binding");
@@ -978,7 +987,8 @@ run("M1 real PostgreSQL and local WebSocket integration", () => {
                 projectId: invite.projectId,
                 interviewId: invite.interviewId,
                 revision: binding.revision,
-                traceId: "not used",
+                traceId: binding.trace_id,
+                startedAt: 0,
                 liveUntil: 0,
               },
               9,
@@ -1356,6 +1366,708 @@ run("M1 real PostgreSQL and local WebSocket integration", () => {
       expect(reply.body).not.toContain(config.CRON_SECRET);
     } finally {
       await app.close();
+    }
+  });
+
+  it("promotes a completed prompt received after durable activation and before setup returns", async () => {
+    const { call, admission, invite } = await inviteAndAdmit();
+    await repository.consent(call, admission.step, true);
+    const entered = deferred<void>();
+    const release = deferred<void>();
+    const original = VoiceStore.prototype.start;
+    const spy = vi
+      .spyOn(VoiceStore.prototype, "start")
+      .mockImplementationOnce(async function (this: VoiceStore, ...args) {
+        const session = await original.apply(this, args);
+        entered.resolve();
+        await release.promise;
+        return session;
+      });
+    const model = vi.fn<VoiceModel>().mockResolvedValue(goodResponse);
+    const { app, ws } = await application(model);
+    try {
+      const socket = await connect(ws);
+      const relay = sid("VX");
+      socket.send(JSON.stringify(setup(call, relay, admission.step)));
+      await entered.promise;
+      speak(socket, "We review the ledger.");
+      speak(socket, "Partial while establishing", false);
+      speak(socket, "We review the ledger.");
+      await socketBarrier(socket);
+      const lastProvisionalReceipt = Date.now();
+      await vi.waitFor(() =>
+        expect(Date.now()).toBeGreaterThan(lastProvisionalReceipt),
+      );
+      expect(model).not.toHaveBeenCalled();
+      const greeting = nextFrame(socket);
+      release.resolve();
+      expect(await greeting).toMatchObject({ type: "text" });
+      speak(socket, "Live answer in order");
+      await vi.waitFor(async () => {
+        const rows = await pool.query<{
+          body: string;
+          event_id: string;
+          recorded_at: Date;
+        }>(
+          "SELECT body, event_id, recorded_at FROM handovr_m1.turns WHERE interview_id = $1 AND role = 'user' ORDER BY sequence",
+          [invite.interviewId],
+        );
+        expect(rows.rows.map(({ body, event_id }) => [body, event_id])).toEqual(
+          [
+            ["We review the ledger.", "voice:" + relay + "_2"],
+            ["We review the ledger.", "voice:" + relay + "_4"],
+            ["Live answer in order", "voice:" + relay + "_5"],
+          ],
+        );
+        expect(
+          rows.rows
+            .slice(0, 2)
+            .every(
+              (turn) => turn.recorded_at.getTime() <= lastProvisionalReceipt,
+            ),
+        ).toBe(true);
+      });
+      socket.terminate();
+    } finally {
+      release.resolve();
+      await app.close();
+      spy.mockRestore();
+    }
+  });
+
+  it("does not activate when pending setup is cancelled before the authoritative write", async () => {
+    const { call, admission } = await inviteAndAdmit();
+    await repository.consent(call, admission.step, true);
+    const entered = deferred<void>();
+    const release = deferred<void>();
+    const original = VoiceStore.prototype.start;
+    const spy = vi
+      .spyOn(VoiceStore.prototype, "start")
+      .mockImplementationOnce(async function (this: VoiceStore, ...args) {
+        entered.resolve();
+        await release.promise;
+        return original.apply(this, args);
+      });
+    const model = vi.fn<VoiceModel>();
+    const { app, ws } = await application(model);
+    const log = vi.spyOn(app.log, "info");
+    try {
+      const socket = await connect(ws);
+      socket.send(JSON.stringify(setup(call, sid("VX"), admission.step)));
+      await entered.promise;
+      const closed = once(socket, "close");
+      socket.send(JSON.stringify({ type: "dtmf", digit: "9" }));
+      await vi.waitFor(() =>
+        expect(log).toHaveBeenCalledWith(
+          expect.objectContaining({ event: "voice_input_closed" }),
+        ),
+      );
+      release.resolve();
+      await closed;
+      expect((await state(call))?.state).toMatchObject({
+        status: "awaiting_consent",
+        consentStatus: "granted",
+      });
+      expect(model).not.toHaveBeenCalled();
+    } finally {
+      release.resolve();
+      await app.close();
+      spy.mockRestore();
+    }
+  });
+
+  it("bounds a PostgreSQL row-lock wait by the operation deadline", async () => {
+    const { call } = await inviteAndAdmit();
+    const locked = await pool.connect();
+    try {
+      await locked.query("BEGIN");
+      await locked.query(
+        "SELECT sid FROM handovr_m1.calls WHERE sid = $1 FOR UPDATE",
+        [call],
+      );
+      const start = performance.now();
+      await expect(
+        transaction(
+          pool,
+          (client) =>
+            client.query(
+              "SELECT sid FROM handovr_m1.calls WHERE sid = $1 FOR UPDATE",
+              [call],
+            ),
+          { at: start + 150 },
+        ),
+      ).rejects.toThrow();
+      expect(performance.now() - start).toBeLessThan(900);
+    } finally {
+      await locked.query("ROLLBACK");
+      locked.release();
+    }
+  });
+
+  function pauseSetup(position: "before" | "after", uncertain = false) {
+    const entered = deferred<void>();
+    const release = deferred<void>();
+    const start = VoiceStore.prototype.start;
+    const spy = vi
+      .spyOn(VoiceStore.prototype, "start")
+      .mockImplementationOnce(async function (this: VoiceStore, ...args) {
+        if (position === "before") {
+          entered.resolve();
+          await release.promise;
+          return start.apply(this, args);
+        }
+        const session = await start.apply(this, args);
+        entered.resolve();
+        await release.promise;
+        if (uncertain && session) throw new UnconfirmedSetup(session);
+        return session;
+      });
+    return { entered: entered.promise, release: release.resolve, spy };
+  }
+
+  it("rejects preactivation evidence without rewriting its receipt time, then handles a live prompt", async () => {
+    const { call, admission, invite } = await inviteAndAdmit();
+    await repository.consent(call, admission.step, true);
+    const pause = pauseSetup("before");
+    const model = vi.fn<VoiceModel>().mockResolvedValue(goodResponse);
+    const { app, ws } = await application(model);
+    const log = vi.spyOn(app.log, "info");
+    try {
+      const socket = await connect(ws);
+      const greeting = nextFrame(socket);
+      socket.send(JSON.stringify(setup(call, sid("VX"), admission.step)));
+      await pause.entered;
+      speak(socket, "Preactivation text");
+      speak(socket, "Partial", false);
+      await socketBarrier(socket);
+      expect(model).not.toHaveBeenCalled();
+      pause.release();
+      expect(await greeting).toMatchObject({
+        type: "text",
+        token: expect.stringContaining("Handovr"),
+      });
+      expect(log).toHaveBeenCalledWith(
+        expect.objectContaining({
+          event: "voice_setup_prompt_rejected",
+          category: "evidence_boundary",
+          count: 1,
+        }),
+      );
+      const response = nextFrame(socket);
+      speak(socket, "Authorized answer");
+      await response;
+      expect(model).toHaveBeenCalledTimes(1);
+      expect(model.mock.calls[0]?.[0]).toEqual(["Authorized answer"]);
+      const rows = await pool.query(
+        "SELECT body FROM handovr_m1.turns WHERE interview_id = $1 AND role = 'user'",
+        [invite.interviewId],
+      );
+      expect(rows.rows).toEqual([{ body: "Authorized answer" }]);
+      socket.terminate();
+    } finally {
+      pause.release();
+      await app.close();
+      pause.spy.mockRestore();
+    }
+  });
+
+  it.each(["wrong CallSid", "missing consent"] as const)(
+    "discards provisional prompts after setup fails with %s",
+    async (fault) => {
+      const { call, admission, invite } = await inviteAndAdmit();
+      if (fault === "wrong CallSid")
+        await repository.consent(call, admission.step, true);
+      const pause = pauseSetup("before");
+      const model = vi.fn<VoiceModel>();
+      const { app, ws } = await application(model);
+      const log = vi.spyOn(app.log, "info");
+      try {
+        const socket = await connect(ws);
+        const frames: string[] = [];
+        socket.on("message", (value) => frames.push(String(value)));
+        const closed = once(socket, "close");
+        socket.send(
+          JSON.stringify(
+            setup(
+              fault === "wrong CallSid" ? sid() : call,
+              sid("VX"),
+              admission.step,
+            ),
+          ),
+        );
+        await pause.entered;
+        speak(socket, "This provisional input is unauthorized.");
+        await socketBarrier(socket);
+        pause.release();
+        expect(await closed).toEqual([1008, expect.anything()]);
+        expect(log).toHaveBeenCalledWith(
+          expect.objectContaining({
+            event: "voice_setup_prompt_rejected",
+            count: 1,
+          }),
+        );
+        expect(model).not.toHaveBeenCalled();
+        expect(frames).toEqual([]);
+        expect((await state(call))?.state.status).toBe("awaiting_consent");
+        expect(
+          (
+            await pool.query(
+              "SELECT 1 FROM handovr_m1.turns WHERE interview_id = $1",
+              [invite.interviewId],
+            )
+          ).rowCount,
+        ).toBe(0);
+      } finally {
+        pause.release();
+        await app.close();
+        pause.spy.mockRestore();
+      }
+    },
+  );
+
+  it("does not establish from pre-setup withdrawal, a mismatched account, or an early disconnect", async () => {
+    const { call, admission } = await inviteAndAdmit();
+    await repository.consent(call, admission.step, true);
+    const model = vi.fn<VoiceModel>();
+    const { app, ws } = await application(model);
+    const activate = vi.spyOn(VoiceStore.prototype, "start");
+    try {
+      const before = await connect(ws);
+      const denied = once(before, "close");
+      before.send(JSON.stringify({ type: "dtmf", digit: "9" }));
+      before.send(JSON.stringify(setup(call, sid("VX"), admission.step)));
+      await denied;
+
+      const mismatch = await connect(ws);
+      const invalid = once(mismatch, "close");
+      mismatch.send(
+        JSON.stringify({
+          ...setup(call, sid("VX"), admission.step),
+          accountSid: "AC" + "d".repeat(32),
+        }),
+      );
+      speak(mismatch, "No account authority");
+      await invalid;
+
+      const disconnect = await connect(ws);
+      const closed = once(disconnect, "close");
+      disconnect.terminate();
+      await closed;
+      expect(activate).not.toHaveBeenCalled();
+      expect(model).not.toHaveBeenCalled();
+      expect((await state(call))?.state).toMatchObject({
+        status: "awaiting_consent",
+        consentStatus: "granted",
+      });
+    } finally {
+      await app.close();
+      activate.mockRestore();
+    }
+  });
+
+  it("expires unauthenticated setup without claiming the interview", async () => {
+    const { call, admission } = await inviteAndAdmit();
+    await repository.consent(call, admission.step, true);
+    const model = vi.fn<VoiceModel>();
+    const { app, ws } = await application(model);
+    const activate = vi.spyOn(VoiceStore.prototype, "start");
+    try {
+      vi.useFakeTimers({ toFake: ["setTimeout", "clearTimeout"] });
+      const socket = await connect(ws);
+      const closed = once(socket, "close");
+      await vi.advanceTimersByTimeAsync(6000);
+      expect(await closed).toEqual([1008, expect.anything()]);
+      expect(activate).not.toHaveBeenCalled();
+      expect(model).not.toHaveBeenCalled();
+      expect((await state(call))?.state.status).toBe("awaiting_consent");
+    } finally {
+      vi.useRealTimers();
+      await app.close();
+      activate.mockRestore();
+    }
+  });
+
+  it("bounds the pending setup queue and releases provisional content on overflow", async () => {
+    const { call, admission, invite } = await inviteAndAdmit();
+    await repository.consent(call, admission.step, true);
+    const pause = pauseSetup("before");
+    const model = vi.fn<VoiceModel>();
+    const { app, ws } = await application(model);
+    const log = vi.spyOn(app.log, "info");
+    try {
+      const socket = await connect(ws);
+      const closed = once(socket, "close");
+      socket.send(JSON.stringify(setup(call, sid("VX"), admission.step)));
+      await pause.entered;
+      for (let sequence = 0; sequence < 8; sequence++)
+        speak(socket, "Repeated provisional frame");
+      await vi.waitFor(() =>
+        expect(log).toHaveBeenCalledWith(
+          expect.objectContaining({
+            event: "voice_invalid_frame",
+            category: "queue_limit",
+          }),
+        ),
+      );
+      pause.release();
+      expect(await closed).toEqual([1008, expect.anything()]);
+      expect(log).toHaveBeenCalledWith(
+        expect.objectContaining({
+          event: "voice_setup_prompt_rejected",
+          count: 7,
+        }),
+      );
+      expect(model).not.toHaveBeenCalled();
+      expect((await state(call))?.state.status).toBe("awaiting_consent");
+      expect(
+        (
+          await pool.query(
+            "SELECT 1 FROM handovr_m1.turns WHERE interview_id = $1",
+            [invite.interviewId],
+          )
+        ).rowCount,
+      ).toBe(0);
+    } finally {
+      pause.release();
+      await app.close();
+      pause.spy.mockRestore();
+    }
+  });
+
+  it.each(["disconnect", "withdraw", "unconfirmed commit"] as const)(
+    "compensates an already-written setup after local %s without greeting or promoting evidence",
+    async (reason) => {
+      const { call, admission, invite } = await inviteAndAdmit();
+      await repository.consent(call, admission.step, true);
+      const pause = pauseSetup("after", reason === "unconfirmed commit");
+      const model = vi.fn<VoiceModel>();
+      const { app, ws } = await application(model);
+      const log = vi.spyOn(app.log, "info");
+      try {
+        const socket = await connect(ws);
+        const frames: string[] = [];
+        socket.on("message", (frame) => frames.push(String(frame)));
+        const closed = once(socket, "close");
+        socket.send(JSON.stringify(setup(call, sid("VX"), admission.step)));
+        await pause.entered;
+        expect((await state(call))?.state.status).toBe("active");
+        speak(socket, "Held pending setup");
+        await socketBarrier(socket);
+        if (reason === "disconnect") socket.terminate();
+        if (reason === "withdraw")
+          socket.send(JSON.stringify({ type: "dtmf", digit: "9" }));
+        if (reason !== "unconfirmed commit") {
+          await vi.waitFor(() =>
+            expect(log).toHaveBeenCalledWith(
+              expect.objectContaining({ event: "voice_input_closed" }),
+            ),
+          );
+        }
+        pause.release();
+        await vi.waitFor(async () => {
+          expect((await state(call))?.state).toMatchObject({
+            status:
+              reason === "disconnect"
+                ? "interrupted"
+                : reason === "withdraw"
+                  ? "cancelled"
+                  : "failed",
+            consentStatus: reason === "withdraw" ? "withdrawn" : "granted",
+          });
+        });
+        expect(frames.every((frame) => JSON.parse(frame).type === "end")).toBe(
+          true,
+        );
+        expect(model).not.toHaveBeenCalled();
+        expect(
+          (
+            await pool.query(
+              "SELECT 1 FROM handovr_m1.turns WHERE interview_id = $1",
+              [invite.interviewId],
+            )
+          ).rowCount,
+        ).toBe(0);
+        socket.terminate();
+        await closed;
+      } finally {
+        pause.release();
+        await app.close();
+        pause.spy.mockRestore();
+      }
+    },
+  );
+
+  it("honors a terminal callback that wins the in-flight setup lock race", async () => {
+    const { call, admission } = await inviteAndAdmit();
+    await repository.consent(call, admission.step, true);
+    const lock = await pool.connect();
+    await lock.query("BEGIN");
+    await lock.query(
+      "SELECT id FROM handovr_m1.interviews WHERE call_sid = $1 FOR UPDATE",
+      [call],
+    );
+    const model = vi.fn<VoiceModel>();
+    const { app, ws } = await application(model);
+    const observed = deferred<void>();
+    const start = VoiceStore.prototype.start;
+    const spy = vi
+      .spyOn(VoiceStore.prototype, "start")
+      .mockImplementationOnce(async function (this: VoiceStore, ...args) {
+        observed.resolve();
+        return start.apply(this, args);
+      });
+    try {
+      const callback = sendTerminal(app, call);
+      await vi.waitFor(async () => {
+        await expect(
+          pool.query(
+            "SELECT sid FROM handovr_m1.calls WHERE sid = $1 FOR UPDATE NOWAIT",
+            [call],
+          ),
+        ).rejects.toMatchObject({ code: "55P03" });
+      });
+      const socket = await connect(ws);
+      const ended = once(socket, "close");
+      socket.send(JSON.stringify(setup(call, sid("VX"), admission.step)));
+      await observed.promise;
+      speak(socket, "Never an active interview");
+      await socketBarrier(socket);
+      await lock.query("COMMIT"); // The signed callback held the call lock first.
+      expect((await callback).statusCode).toBe(204);
+      expect(await ended).toEqual([1008, expect.anything()]);
+      expect((await state(call))?.state.status).toBe("interrupted");
+      expect(model).not.toHaveBeenCalled();
+    } finally {
+      await lock.query("ROLLBACK");
+      lock.release();
+      await app.close();
+      spy.mockRestore();
+    }
+  });
+
+  it("bounds pool checkout and returns the late unused lease without running work", async () => {
+    const full = openVoicePool(url!);
+    const held = await Promise.all(
+      Array.from({ length: 4 }, () => full.connect()),
+    );
+    const work = vi.fn(async () => 1);
+    try {
+      const start = performance.now();
+      await expect(
+        transaction(full, work, { at: start + 120 }),
+      ).rejects.toMatchObject({ stage: "acquire" });
+      expect(performance.now() - start).toBeLessThan(800);
+      expect(work).not.toHaveBeenCalled();
+    } finally {
+      held.forEach((client) => client.release());
+      await full.end();
+    }
+  });
+
+  it("does not reset total database budget between statements and never reuses an expired active lease", async () => {
+    const bounded = openVoicePool(url!);
+    const id = randomUUID();
+    let firstFinished = false;
+    try {
+      const start = performance.now();
+      await expect(
+        transaction(
+          bounded,
+          async (client) => {
+            await client.query("INSERT INTO handovr_m1.jobs (id) VALUES ($1)", [
+              id,
+            ]);
+            await client.query("SELECT pg_sleep(0.18)");
+            firstFinished = true;
+            await client.query("SELECT pg_sleep(5)");
+          },
+          { at: start + 480 },
+        ),
+      ).rejects.toThrow();
+      expect(firstFinished).toBe(true);
+      expect(performance.now() - start).toBeLessThan(1100);
+      await vi.waitFor(() => expect(bounded.totalCount).toBe(0));
+      const result = await bounded.query(
+        "SELECT 1 FROM handovr_m1.jobs WHERE id = $1",
+        [id],
+      );
+      expect(result.rowCount).toBe(0);
+    } finally {
+      await bounded.end();
+    }
+  });
+
+  it("retries a lost withdrawal commit response without creating another privacy revision", async () => {
+    const { call, admission } = await inviteAndAdmit();
+    await repository.consent(call, admission.step, true);
+    const withdraw = VoiceStore.prototype.withdrawConsent;
+    const committed = deferred<Awaited<ReturnType<typeof state>>>();
+    const spy = vi
+      .spyOn(VoiceStore.prototype, "withdrawConsent")
+      .mockImplementationOnce(async function (this: VoiceStore, ...args) {
+        await withdraw.apply(this, args);
+        committed.resolve(await state(call));
+        throw new VoiceCommitUnconfirmed();
+      });
+    const { app, ws } = await application(vi.fn<VoiceModel>());
+    try {
+      const socket = await verifiedSetup(ws, call, admission.step);
+      const end = nextFrame(socket);
+      socket.send(JSON.stringify({ type: "dtmf", digit: "9" }));
+      expect(await end).toMatchObject({ type: "end" });
+      expect(spy).toHaveBeenCalledTimes(2);
+      expect(await state(call)).toEqual(await committed.promise);
+    } finally {
+      await app.close();
+      spy.mockRestore();
+    }
+  });
+
+  it("skips a drain without useful time, preserves committed evidence and still closes the call", async () => {
+    const { call, admission, invite } = await inviteAndAdmit();
+    await repository.consent(call, admission.step, true);
+    const model = vi.fn<VoiceModel>().mockResolvedValue(goodResponse);
+    const { app, ws } = await application(model);
+    const log = vi.spyOn(app.log, "info");
+    const originalDeadlines = deadlines.shutdownDeadlines;
+    const budget = vi
+      .spyOn(deadlines, "shutdownDeadlines")
+      .mockImplementationOnce((...args) => ({
+        ...originalDeadlines(...args),
+        evidence: { at: performance.now() - 1 },
+      }));
+    try {
+      const socket = await verifiedSetup(ws, call, admission.step);
+      const answer = nextFrame(socket);
+      speak(socket, "Committed ahead of closure");
+      await answer;
+      const pause = pauseEvidence();
+      try {
+        speak(socket, "Uncommitted in flight");
+        await pause.entered;
+        speak(socket, "Queued at shutdown");
+        await socketBarrier(socket);
+        socket.terminate();
+        await vi.waitFor(() =>
+          expect(log).toHaveBeenCalledWith(
+            expect.objectContaining({ event: "voice_input_closed" }),
+          ),
+        );
+        pause.release();
+        await vi.waitFor(async () =>
+          expect((await state(call))?.state.status).toBe("interrupted"),
+        );
+        expect(pause.spy).toHaveBeenCalledTimes(1);
+        expect(log).toHaveBeenCalledWith(
+          expect.objectContaining({
+            event: "voice_evidence_drain_incomplete",
+            confirmed: 0,
+          }),
+        );
+        const turns = await pool.query(
+          "SELECT body FROM handovr_m1.turns WHERE interview_id = $1 AND role = 'user'",
+          [invite.interviewId],
+        );
+        expect(turns.rows).toEqual([{ body: "Committed ahead of closure" }]);
+      } finally {
+        pause.release();
+        pause.spy.mockRestore();
+      }
+    } finally {
+      await app.close();
+      budget.mockRestore();
+    }
+  });
+
+  it("does not run setup queued before withdrawal in the same WebSocket read", async () => {
+    const { call, admission } = await inviteAndAdmit();
+    await repository.consent(call, admission.step, true);
+    const { app, ws } = await application(vi.fn<VoiceModel>());
+    const start = vi.spyOn(VoiceStore.prototype, "start");
+    try {
+      const socket = new WebSocket(ws, {
+        headers: {
+          "x-twilio-signature": signature(canonicalStreamUrl(origin)),
+        },
+      });
+      const transport = deferred<import("node:net").Socket>();
+      socket.once("upgrade", (response) => transport.resolve(response.socket));
+      await once(socket, "open");
+      const stream = await transport.promise;
+      const closed = once(socket, "close");
+      // One loopback write delivers both frames before the queued Promise handler starts.
+      stream.cork();
+      socket.send(JSON.stringify(setup(call, sid("VX"), admission.step)));
+      socket.send(JSON.stringify({ type: "dtmf", digit: "9" }));
+      stream.uncork();
+      expect(await closed).toEqual([1008, expect.anything()]);
+      expect(start).not.toHaveBeenCalled();
+      expect((await state(call))?.state).toMatchObject({
+        status: "awaiting_consent",
+        consentStatus: "granted",
+      });
+    } finally {
+      await app.close();
+      start.mockRestore();
+    }
+  });
+
+  it("fences compensation by the exact persisted activation attempt", async () => {
+    const { call, admission } = await inviteAndAdmit();
+    await repository.consent(call, admission.step, true);
+    const session = await repository.start(
+      call,
+      sid("VX"),
+      admission.step,
+      () => 30,
+    );
+    if (!session) throw new Error("Expected an established session");
+    const mismatched = { ...session, traceId: randomUUID() };
+    expect(await otherInstance.withdrawConsent(mismatched, 9)).toBe(false);
+    expect(
+      await otherInstance.end(call, "interrupted", "interruption", mismatched),
+    ).toBe(false);
+    expect(await repository.isLive(session)).toBe(true);
+    expect(
+      await repository.end(call, "interrupted", "interruption", session),
+    ).toBe(true);
+    expect(
+      await otherInstance.end(call, "interrupted", "interruption", session),
+    ).toBe(true);
+  });
+
+  it("starts no privacy write and sends no provider end command after shutdown time is exhausted", async () => {
+    const { call, admission } = await inviteAndAdmit();
+    await repository.consent(call, admission.step, true);
+    const { app, ws } = await application(vi.fn<VoiceModel>());
+    const log = vi.spyOn(app.log, "info");
+    const cutoff = { at: performance.now() - 1 };
+    const budget = vi
+      .spyOn(deadlines, "shutdownDeadlines")
+      .mockReturnValueOnce({
+        evidence: cutoff,
+        terminal: cutoff,
+        transport: cutoff,
+      });
+    const withdraw = vi.spyOn(VoiceStore.prototype, "withdrawConsent");
+    try {
+      const socket = await verifiedSetup(ws, call, admission.step);
+      const frames: string[] = [];
+      socket.on("message", (frame) => frames.push(String(frame)));
+      const closed = once(socket, "close");
+      socket.send(JSON.stringify({ type: "dtmf", digit: "9" }));
+      await closed;
+      expect(frames).toEqual([]);
+      expect(withdraw).not.toHaveBeenCalled();
+      expect(log).toHaveBeenCalledWith(
+        expect.objectContaining({ event: "voice_withdrawal_unconfirmed" }),
+      );
+      expect((await sendTerminal(app, call)).statusCode).toBe(204);
+      expect((await state(call))?.state.status).toBe("completed");
+    } finally {
+      await app.close();
+      withdraw.mockRestore();
+      budget.mockRestore();
     }
   });
 

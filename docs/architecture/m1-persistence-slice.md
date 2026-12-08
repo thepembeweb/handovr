@@ -48,6 +48,35 @@ A local ordinary close permits one drain batch of up to eight accepted frames fo
 
 M1-R01 adds `002_voice_lifecycle.sql`. Migration `001` remains immutable. The existing advisory lock protects repeatable, ordered application of both versions. A legacy close has no trusted cutoff and cannot admit late evidence. Legacy consent stays intact. A pre-upgrade grant without a recorded decision identity cannot replay connection instructions, so use a fresh invite after an upgrade. M3 owns durable ingress across hard process termination, full retention and broader persistence. M2 owns adaptive discovery.
 
+## Session establishment and bounded shutdown after M1-R02
+
+The socket uses five transport phases. `awaiting_setup` accepts the first valid setup frame and can stop without opening a transaction. `establishing` holds provisional input while PostgreSQL checks the signed call and account, invitation, consent and scoped Relay binding. `active` starts only after the setup transaction returns and a fresh authority check succeeds. `closing` blocks greeting, model calls, output and provisional promotion. `closed` accepts no further input and leaves only bounded socket teardown. PostgreSQL continues to own the interview lifecycle.
+
+Conversation Relay sends setup when it establishes a connection and sends prompt frames as it recognizes the caller's speech. The protocol does not wait for Handovr's SQL acknowledgment before sending prompts. Handovr buffers validated completed prompts after a valid setup frame within its eight-frame pending limit. Promotion retains the original local receipt time and sequence, checks that the frame was received strictly after the stored activation time, and still requires the repository's consent, scope, revision and deadline checks. Prompts before or indistinguishable from the activation boundary are rejected with a redacted count. Partials are not promoted. Failed, cancelled or overflowing setup releases all provisional content. Two identical utterances in separate frames retain distinct event identifiers. [Conversation Relay messages](https://www.twilio.com/docs/voice/conversationrelay/websocket-messages)
+
+```mermaid
+sequenceDiagram
+    participant Relay
+    participant Socket
+    participant DB as PostgreSQL
+    Relay->>Socket: Signed connection and setup frame
+    Socket->>DB: Begin and check admitted consented binding
+    Relay--xSocket: Disconnect or DTMF 9 while setup is in flight
+    Socket->>Socket: Close input and discard provisional frames
+    DB-->>Socket: Return activation or signal uncertain commit
+    Socket->>DB: Verify exact activation attempt and end or withdraw
+    DB-->>Socket: Confirm terminal outcome when possible
+    Note over Socket: Greeting, discovery and evidence promotion stay disabled
+```
+
+Pre-setup DTMF 9 stops the transport without changing consent. Once setup has actually started, DTMF 9 stops the socket immediately and remains pending until an authoritative binding can be established. PostgreSQL checks local eligibility before claiming and again before submitting commit. If an already-running commit wins the race, the returned binding is available only for termination or withdrawal. Activation assigns a fresh value to the existing SQL call trace ID. An uncertain commit carries the attempted binding for a bounded cleanup check against that exact persisted trace, call, session and scope. Closure uses the immutable activation binding even after a revision has advanced. Discovery and output still enforce the live revision. An unverified or failed attempt cannot change another session or fabricate withdrawal. A competing signed terminal callback keeps its historical outcome.
+
+The monotonic live deadline governs discovery. Shutdown takes the earlier of ten seconds from local closure and the configured runtime limit with 500 ms left for the platform. It reserves a second for transport and up to 3.5 seconds for terminal SQL before allowing a drain. Evidence has a five-second window further clipped by live and shutdown cutoffs. Below 100 ms of useful work, a new drain or terminal write is not started. An early or failed drain reports unconfirmed evidence counts. DTMF 9 cancels an in-flight evidence operation, clears uncommitted receipts and prioritizes withdrawal. Withdrawal retries once with its original event identity if the budget permits.
+
+The PostgreSQL budget covers checkout through commit or rollback. Scoped statements start only with time remaining. Transaction-local lock and statement timeouts are capped by the remaining budget at configuration. PostgreSQL 17+ also receives a transaction-local total timeout. A watchdog discards timed-out or cancelled driver leases, and a checkout that completes too late is returned unused. A timed-out or disconnected commit response is uncertain. The application does not infer rollback, and a retry uses the same durable identifiers. If infrastructure ends first or the database is unreachable, reconciliation can remain unconfirmed. [node-postgres pool release](https://node-postgres.com/apis/pool#releasing-clients) · [PostgreSQL transaction and lock timeouts](https://www.postgresql.org/docs/17/runtime-config-client.html) · [Neon transaction pooling](https://neon.com/docs/connect/connection-pooling)
+
+M1-R02 uses the existing schema and migrations. In-memory receipts still disappear on hard termination before commit. The platform and the database can race socket closure, and a transport abort does not establish that the provider stopped billing.
+
 - [Neon pooled connections and transaction mode](https://neon.com/docs/connect/connection-pooling)
 - [Neon serverless driver and transaction options](https://neon.com/docs/serverless/serverless-driver)
 - [Neon startup parameter restrictions](https://neon.com/docs/connect/connection-errors#unsupported-startup-parameter)

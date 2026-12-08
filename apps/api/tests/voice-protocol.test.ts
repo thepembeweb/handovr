@@ -2,6 +2,11 @@ import { randomUUID } from "node:crypto";
 import Fastify from "fastify";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { loadEnvironment } from "../src/config.js";
+import {
+  remainingMs,
+  shutdownDeadlines,
+  minimumWriteMs,
+} from "../src/voice/deadline.js";
 import { openAiVoiceModel } from "../src/voice/model.js";
 import {
   canonicalStreamUrl,
@@ -294,6 +299,31 @@ describe("Conversation Relay protocol", () => {
     expect(() => loadEnvironment({ ...input, VERCEL: "1" })).toThrow(
       "bundled Vercel Function maximum",
     );
+  });
+});
+
+describe("Relay shutdown budgets", () => {
+  it("reserves terminal and transport time independently of the evidence window", () => {
+    vi.useFakeTimers({ toFake: ["performance"] });
+    try {
+      const now = performance.now();
+      const deadlines = shutdownDeadlines(now + 20000, now + 3000, 5000);
+      expect(remainingMs(deadlines.evidence)).toBe(5000);
+      expect(remainingMs(deadlines.terminal)).toBe(9000);
+      expect(remainingMs(deadlines.transport)).toBe(10000);
+      vi.advanceTimersByTime(5100);
+      expect(remainingMs(deadlines.evidence)).toBeLessThan(minimumWriteMs);
+      expect(remainingMs(deadlines.terminal)).toBe(3900);
+    } finally {
+      vi.useRealTimers();
+    }
+  });
+
+  it("leaves no usable evidence budget when the infrastructure is about to stop the function", () => {
+    const now = performance.now();
+    const deadlines = shutdownDeadlines(now + 2500, now, 5000);
+    expect(remainingMs(deadlines.evidence)).toBe(0);
+    expect(remainingMs(deadlines.terminal)).toBeGreaterThan(minimumWriteMs);
   });
 });
 
