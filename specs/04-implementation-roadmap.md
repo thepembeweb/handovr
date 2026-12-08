@@ -32,3 +32,15 @@ Phone number/regional availability and WSS deployment (M1 early); latency (measu
 
 ## Infrastructure decision amendment — 2026-12-08
 See [06 Infrastructure decisions](06-infrastructure-decisions.md) for the controlling Neon/Vercel architecture and owner-confirmed provisioning status. Interview duration targets are conditional on M1 verified function limits; no permanent worker or in-memory authoritative state on Vercel. No provider deployment or end-to-end call acceptance is implied.
+
+## Owner-approved sequencing amendment — 2026-12-08 (SAST)
+
+The owner explicitly approved merging PR #4's partial close-out, recording this sequencing amendment, carrying forward the three outstanding M1 live gates and preparing M2. M1 source is accepted (PR #2, `cbb7900dc6fd4a67218ca1d7e12ed62fee203313`); initial live evidence is accepted (PR #3); partial close-out is accepted (PR #4, `4b6eaab16dd1bfe92ee42e2e4f60064ed2ea39c1`). Final M1 live acceptance is **pending**, not waived.
+
+M2 deterministic development and source review may proceed against the accepted M1 implementation while authorized callers are unavailable. Use simulated interviews, isolated repositories and provider-independent tests. This permission is not final M1 or M2 acceptance, authorization to change the retained acceptance deployment, or authorization to incur additional provider charges. M2 may merge independently accepted deterministic source work without treating the deferred M1 live gates as passed; unresolved M2 source blockers still prohibit merge. Integrated live discovery acceptance and release remain gated on completing the following M1 items and applicable M2/M3/M6 requirements:
+
+- M1-LA-001: corroborate overlapping active Relay sessions with paired provider and scoped SQL evidence.
+- M1-LA-002: measure caller speech-end to first audible response; report samples, median and P95 against the existing targets.
+- M1-LA-004: demonstrate live silence closure, durable terminal state and preserved evidence.
+
+M1-LA-003 retains only the previously recorded owner-approved exception for exact Relay charges and promotional-credit allocation; recheck billing before spending and preserve the cumulative USD 2 Twilio and USD 0.25 OpenAI ceilings. M1-LA-005 is passed: retain existing acceptance routing per owner decision; verify rollback availability before future routing changes. No further gates, security controls, release requirements or P0 scope are waived. Complete the outstanding live checks when authorized callers are available, preferably with the combined operator procedure in the [partial close-out report](../docs/acceptance/M1-LA-R01-final-live-acceptance.md). Preserve the existing M1 deployment and evidence until a separately authorized integrated acceptance deployment is ready.
