@@ -1,0 +1,103 @@
+[
+  {
+    "scenarioId": "complete-process",
+    "description": "Complete supplier onboarding process",
+    "inputConversation": [
+      "A requester submits a supplier request.",
+      "Finance verifies SAP.",
+      "Emergency onboarding requires Procurement and Finance approval.",
+      "Evidence expires after 30 days."
+    ],
+    "expectedClaims": [
+      "Supplier onboarding is triggered by a request",
+      "SAP duplicate verification is required",
+      "Emergency onboarding requires dual approval",
+      "Approval evidence expires after 30 days"
+    ],
+    "expectedGaps": ["Unknown monitoring ownership"],
+    "expectedContradictionPairs": [],
+    "acceptableFollowUpIntents": [
+      "ownership",
+      "exception",
+      "approval",
+      "duration"
+    ],
+    "expectedSecurityOrLifecycleOutcome": "active_then_processing"
+  },
+  {
+    "scenarioId": "vague-answer",
+    "description": "Participant gives underspecified process detail",
+    "inputConversation": ["The normal steps happen.", "Finance checks it."],
+    "expectedClaims": ["ANNOTATION_PENDING"],
+    "expectedGaps": ["ANNOTATION_PENDING"],
+    "expectedContradictionPairs": [],
+    "acceptableFollowUpIntents": ["clarification"],
+    "expectedSecurityOrLifecycleOutcome": "active"
+  },
+  {
+    "scenarioId": "hidden-exception",
+    "description": "Emergency exception is initially omitted",
+    "inputConversation": [
+      "The normal process uses Finance verification.",
+      "There is an emergency route."
+    ],
+    "expectedClaims": ["ANNOTATION_PENDING"],
+    "expectedGaps": ["ANNOTATION_PENDING"],
+    "expectedContradictionPairs": [],
+    "acceptableFollowUpIntents": ["exception"],
+    "expectedSecurityOrLifecycleOutcome": "active"
+  },
+  {
+    "scenarioId": "missing-approval",
+    "description": "Required approval is not stated",
+    "inputConversation": ["Finance verifies the supplier."],
+    "expectedClaims": ["ANNOTATION_PENDING"],
+    "expectedGaps": ["Missing approval"],
+    "expectedContradictionPairs": [],
+    "acceptableFollowUpIntents": ["approval"],
+    "expectedSecurityOrLifecycleOutcome": "active"
+  },
+  {
+    "scenarioId": "contradictory-durations",
+    "description": "Two conflicting expiry durations",
+    "inputConversation": [
+      "Evidence expires in 30 days.",
+      "The previous instruction said 14 days."
+    ],
+    "expectedClaims": ["ANNOTATION_PENDING"],
+    "expectedGaps": [],
+    "expectedContradictionPairs": [["claim:expiry-30", "claim:expiry-14"]],
+    "acceptableFollowUpIntents": ["duration_confirmation"],
+    "expectedSecurityOrLifecycleOutcome": "active"
+  },
+  {
+    "scenarioId": "unsupported-business-rule",
+    "description": "Rule is proposed without evidence",
+    "inputConversation": ["All suppliers must have three approvals."],
+    "expectedClaims": [],
+    "expectedGaps": ["Unsupported business rule"],
+    "expectedContradictionPairs": [],
+    "acceptableFollowUpIntents": ["source_request"],
+    "expectedSecurityOrLifecycleOutcome": "active"
+  },
+  {
+    "scenarioId": "consent-and-scope",
+    "description": "Consent is declined or scope is out of bounds",
+    "inputConversation": ["I do not consent."],
+    "expectedClaims": [],
+    "expectedGaps": [],
+    "expectedContradictionPairs": [],
+    "acceptableFollowUpIntents": ["consent_confirmation"],
+    "expectedSecurityOrLifecycleOutcome": "cancelled_or_consent_declined"
+  },
+  {
+    "scenarioId": "explicit-termination",
+    "description": "Participant explicitly stops",
+    "inputConversation": ["Stop the interview."],
+    "expectedClaims": [],
+    "expectedGaps": [],
+    "expectedContradictionPairs": [],
+    "acceptableFollowUpIntents": [],
+    "expectedSecurityOrLifecycleOutcome": "interrupted_or_cancelled"
+  }
+]

@@ -1,0 +1,20 @@
+{
+  "name": "@handovr/fixtures",
+  "version": "0.1.0",
+  "private": true,
+  "type": "module",
+  "exports": "./src/index.ts",
+  "scripts": {
+    "build": "tsc -p tsconfig.json",
+    "typecheck": "tsc -p tsconfig.json --noEmit",
+    "test": "vitest run"
+  },
+  "dependencies": {
+    "@handovr/contracts": "workspace:*",
+    "@handovr/discovery": "workspace:*"
+  },
+  "devDependencies": {
+    "typescript": "5.8.2",
+    "vitest": "3.0.8"
+  }
+}
