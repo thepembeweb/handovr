@@ -22,3 +22,7 @@ Record fixtures, model/version, prompt version, run ID, sample counts, numerator
 
 ## Acceptance path
 Create project -> invite -> real inbound verified call and consent -> adaptive discovery with exception -> close -> durable job -> four artifacts plus transcript/gaps -> click claim evidence -> reviewer edit -> stale marker -> regenerate -> trace. Test negative authorization and deletion. Demo only synthetic content. 
+
+
+## Infrastructure decision amendment — 2026-12-08
+See [06 Infrastructure decisions](06-infrastructure-decisions.md) for the controlling Neon/Vercel architecture and owner-confirmed provisioning status. Interview duration targets are conditional on M1 verified function limits; no permanent worker or in-memory authoritative state on Vercel. No provider deployment or end-to-end call acceptance is implied.
