@@ -1,4 +1,7 @@
 import { once } from "node:events";
+import { randomUUID } from "node:crypto";
+import { readFile } from "node:fs/promises";
+import Fastify from "fastify";
 import { setTimeout as delay } from "node:timers/promises";
 import type { FastifyInstance } from "fastify";
 import { afterAll, beforeAll, describe, expect, it, vi } from "vitest";
@@ -9,11 +12,17 @@ import {
   completeDemoJob,
   enqueueDemoJob,
   dispatchPath,
+  protectDispatch,
+  addDispatchRoute,
 } from "../src/voice/jobs.js";
 import type { ModelResult, VoiceModel } from "../src/voice/model.js";
 import { migrateVoice } from "../src/voice/operators.js";
 import { openVoicePool, transaction } from "../src/voice/postgres.js";
-import { canonicalStreamUrl } from "../src/voice/protocol.js";
+import { acceptEvidence } from "../src/voice/evidence.js";
+import {
+  canonicalStreamUrl,
+  normalizeRelayEvent,
+} from "../src/voice/protocol.js";
 import { streamPath } from "../src/voice/settings.js";
 import { VoiceStore } from "../src/voice/store.js";
 import {
@@ -36,6 +45,14 @@ const goodResponse: ModelResult = {
 };
 const defaultDuration = 900;
 const maxDuration = 1800;
+
+function deferred<T>() {
+  let resolve!: (value: T) => void;
+  const promise = new Promise<T>((complete) => {
+    resolve = complete;
+  });
+  return { promise, resolve };
+}
 
 run("M1 real PostgreSQL and local WebSocket integration", () => {
   let pool: ReturnType<typeof openVoicePool>;
@@ -68,10 +85,13 @@ run("M1 real PostgreSQL and local WebSocket integration", () => {
     await pool?.end();
   });
 
-  async function inviteAndAdmit(store = repository) {
+  async function inviteAndAdmit(
+    store = repository,
+    requested = defaultDuration,
+  ) {
     const invite = await store.createSyntheticInterview(
       1800,
-      defaultDuration,
+      requested,
       maxDuration,
     );
     const call = sid();
@@ -116,8 +136,10 @@ run("M1 real PostgreSQL and local WebSocket integration", () => {
       maxDuration,
     );
     expect(
-      await pool.query("SELECT version FROM handovr_m1.migrations"),
-    ).toMatchObject({ rows: [{ version: 1 }] });
+      await pool.query(
+        "SELECT version FROM handovr_m1.migrations ORDER BY version",
+      ),
+    ).toMatchObject({ rows: [{ version: 1 }, { version: 2 }] });
     await expect(
       pool.query(
         "UPDATE handovr_m1.interviews SET participant_id = 'participant:unrelated', state = jsonb_set(state, '{participantId}', to_jsonb('participant:unrelated'::text)) WHERE id = $1",
@@ -130,6 +152,97 @@ run("M1 real PostgreSQL and local WebSocket integration", () => {
     );
     expect(row.rows[0]?.selector.length).toBe(32);
     expect(row.rows[0]?.verifier.length).toBe(32);
+  });
+
+  it("upgrades original M1 SQL and legacy consent without changing stored state", async () => {
+    const name = "handovr_m1_legacy_" + randomUUID().replaceAll("-", "");
+    // The enclosing suite only permits a disposable localhost test database.
+    await pool.query("CREATE DATABASE " + name);
+    const target = new URL(url!);
+    target.pathname = "/" + name;
+    const original = openVoicePool(target.toString());
+    try {
+      const initial = await readFile(
+        new URL("../migrations/001_voice.sql", import.meta.url),
+        "utf8",
+      );
+      await original.query(initial);
+      const { call, admission, invite } = await inviteAndAdmit();
+      await repository.consent(call, admission.step, true);
+      const {
+        rows: [data],
+      } = await pool.query<{
+        participant_id: string;
+        invitation_id: string;
+        selector: Buffer;
+        verifier: Buffer;
+        expires_at: Date;
+        state: unknown;
+        revision: number;
+      }>("SELECT * FROM handovr_m1.interviews WHERE call_sid = $1", [call]);
+      if (!data) throw new Error("Legacy fixture missing");
+      await transaction(original, async (client) => {
+        await client.query(
+          "INSERT INTO handovr_m1.projects VALUES ($1, 'Legacy synthetic project')",
+          [invite.projectId],
+        );
+        await client.query(
+          "INSERT INTO handovr_m1.participants VALUES ($1, $2)",
+          [invite.projectId, data.participant_id],
+        );
+        await client.query(
+          "INSERT INTO handovr_m1.calls (sid, trace_id, step) VALUES ($1,$2,$3)",
+          [call, randomUUID(), admission.step],
+        );
+        await client.query(
+          "INSERT INTO handovr_m1.interviews (project_id,id,participant_id,invitation_id,selector,verifier,expires_at,call_sid,revision,state) VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10)",
+          [
+            invite.projectId,
+            invite.interviewId,
+            data.participant_id,
+            data.invitation_id,
+            data.selector,
+            data.verifier,
+            data.expires_at,
+            call,
+            data.revision,
+            data.state,
+          ],
+        );
+      });
+      await Promise.all([migrateVoice(original), migrateVoice(original)]);
+      expect(
+        (
+          await original.query(
+            "SELECT version FROM handovr_m1.migrations ORDER BY version",
+          )
+        ).rows,
+      ).toEqual([{ version: 1 }, { version: 2 }]);
+      const legacy = new VoiceStore(
+        original,
+        config.INVITATION_VERIFIER_SECRET,
+        5,
+      );
+      expect(await legacy.consent(call, admission.step, true)).toEqual({
+        kind: "ended",
+      });
+      expect(
+        (
+          await original.query(
+            "SELECT state, revision, consent_step, withdrawn_at FROM handovr_m1.interviews",
+          )
+        ).rows,
+      ).toEqual([
+        {
+          state: data.state,
+          revision: data.revision,
+          consent_step: null,
+          withdrawn_at: null,
+        },
+      ]);
+    } finally {
+      await original.end();
+    }
   });
 
   it("atomically admits only one concurrent call and accepts a duplicate callback on the winner without updating revision", async () => {
@@ -234,7 +347,8 @@ run("M1 real PostgreSQL and local WebSocket integration", () => {
     ).toBeUndefined();
     const first = await repository.consent(call, admission.step, true);
     const revision = (await state(call))?.revision;
-    expect(await otherInstance.consent(call, admission.step, false)).toEqual(
+    expect(first).toEqual({ kind: "connect", step: admission.step });
+    expect(await otherInstance.consent(call, admission.step, true)).toEqual(
       first,
     );
     expect((await state(call))?.revision).toBe(revision);
@@ -249,6 +363,25 @@ run("M1 real PostgreSQL and local WebSocket integration", () => {
     await expect(
       repository.start(call, sid("VX"), admission.step, () => 50),
     ).rejects.toThrow();
+  });
+
+  it("records authenticated withdrawal after an ordinary terminal callback", async () => {
+    const { call, admission } = await inviteAndAdmit();
+    await repository.consent(call, admission.step, true);
+    const session = await repository.start(
+      call,
+      sid("VX"),
+      admission.step,
+      () => 50,
+    );
+    if (!session) throw new Error("Missing session");
+    await otherInstance.end(call, "completed", "completed");
+    expect(await repository.withdrawConsent(session, 3)).toBe(true);
+    expect((await state(call))?.state).toMatchObject({
+      status: "completed",
+      terminationReason: "completed",
+      consentStatus: "withdrawn",
+    });
   });
 
   it("keeps declined consent terminal without a consent record or connection", async () => {
@@ -317,15 +450,8 @@ run("M1 real PostgreSQL and local WebSocket integration", () => {
       ),
     );
     expect(written.sort()).toEqual([false, true]);
-    await otherInstance.end(
-      call,
-      "cancelled",
-      "cancelled",
-      session,
-      undefined,
-      true,
-    );
-    expect(await repository.isLive(session)).toBeUndefined();
+    expect(await otherInstance.withdrawConsent(session, 4)).toBe(true);
+    expect(await repository.isLive(session)).toBe(false);
     expect(
       await repository.persistTurn(
         session,
@@ -360,7 +486,11 @@ run("M1 real PostgreSQL and local WebSocket integration", () => {
     expect(await completeDemoJob(pool, retried)).toBe(false);
   });
 
-  async function application(model: VoiceModel, cap = 30) {
+  async function application(
+    model: VoiceModel,
+    cap = 30,
+    modelTimeout = config.OPENAI_TIMEOUT_MS,
+  ) {
     const app = await buildApp(
       {
         NODE_ENV: "test",
@@ -369,6 +499,8 @@ run("M1 real PostgreSQL and local WebSocket integration", () => {
           ...config,
           DATABASE_URL: url!,
           DEPLOYMENT_SESSION_MAX_SECONDS: cap,
+          VOICE_ELIGIBILITY_CHECK_MS: 100,
+          OPENAI_TIMEOUT_MS: modelTimeout,
         },
       },
       model,
@@ -539,6 +671,694 @@ run("M1 real PostgreSQL and local WebSocket integration", () => {
     }
   });
 
+  async function socketBarrier(socket: WebSocket) {
+    const pong = once(socket, "pong");
+    socket.ping();
+    await pong;
+  }
+
+  function pauseEvidence() {
+    const entered = deferred<void>();
+    const release = deferred<void>();
+    const original = VoiceStore.prototype.persistAcceptedEvidence;
+    const spy = vi
+      .spyOn(VoiceStore.prototype, "persistAcceptedEvidence")
+      .mockImplementationOnce(async function (this: VoiceStore, ...args) {
+        entered.resolve();
+        await release.promise;
+        return original.apply(this, args);
+      });
+    return { entered: entered.promise, release: release.resolve, spy };
+  }
+
+  it.each([false, true])(
+    "drains queued final frames on disconnect (competing terminal callback %s)",
+    async (callback) => {
+      const { invite, call, admission } = await inviteAndAdmit();
+      await repository.consent(call, admission.step, true);
+      const model = vi.fn<VoiceModel>();
+      const { app, ws } = await application(model);
+      const paused = pauseEvidence();
+      const trace = vi.spyOn(app.log, "info");
+      try {
+        const socket = await verifiedSetup(ws, call, admission.step);
+        speak(socket, "We check the form.");
+        await paused.entered;
+        speak(socket, "We check the form.");
+        speak(socket, "Finance also signs it.");
+        speak(socket, "Partial content", false);
+        await socketBarrier(socket);
+        if (callback)
+          expect((await sendTerminal(app, call)).statusCode).toBe(204);
+        socket.terminate();
+        await vi.waitFor(() =>
+          expect(trace).toHaveBeenCalledWith(
+            expect.objectContaining({
+              event: "voice_input_closed",
+              reason: "disconnect",
+            }),
+          ),
+        );
+        paused.release();
+        await vi.waitFor(async () => {
+          const result = await pool.query<{ body: string }>(
+            "SELECT body FROM handovr_m1.turns WHERE interview_id = $1 AND role = 'user' ORDER BY sequence",
+            [invite.interviewId],
+          );
+          expect(result.rows.map((row) => row.body)).toEqual([
+            "We check the form.",
+            "We check the form.",
+            "Finance also signs it.",
+          ]);
+          expect((await state(call))?.state.status).toBe(
+            callback ? "completed" : "interrupted",
+          );
+        });
+        expect(model).not.toHaveBeenCalled();
+      } finally {
+        paused.release();
+        await app.close();
+        paused.spy.mockRestore();
+      }
+    },
+  );
+
+  it("fences the evidence-only path by receipt, scope, ordering and consent", async () => {
+    const { call, admission } = await inviteAndAdmit();
+    await repository.consent(call, admission.step, true);
+    const session = await repository.start(
+      call,
+      sid("VX"),
+      admission.step,
+      () => 30,
+    );
+    if (!session) throw new Error("Missing session");
+    const evidence = (sequence: number) => {
+      const prompt = normalizeRelayEvent(
+        session,
+        sequence,
+        new Date().toISOString(),
+        {
+          type: "prompt",
+          last: true,
+          lang: "en-US",
+          voicePrompt: "Repeatable submitted evidence",
+        },
+      );
+      const receipt =
+        prompt?.type === "final_transcript" && acceptEvidence(session, prompt);
+      if (!receipt) throw new Error("Missing receipt");
+      return receipt;
+    };
+    const first = evidence(2);
+    const second = evidence(3);
+    const stale = evidence(4);
+    for (const unowned of [
+      { ...session, sessionSid: sid("VX") },
+      { ...session, projectId: "project:other" },
+      { ...session, interviewId: "interview:other" },
+    ])
+      expect(
+        await repository.persistAcceptedEvidence(unowned, [first], () => true),
+      ).toEqual([]);
+    expect(
+      await repository.persistAcceptedEvidence(
+        session,
+        [{ ...first }],
+        () => true,
+      ),
+    ).toEqual([]);
+    await otherInstance.end(call, "completed", "completed");
+    expect(
+      await repository.persistAcceptedEvidence(
+        session,
+        [evidence(5)],
+        () => true,
+      ),
+    ).toEqual([]);
+    expect(
+      await repository.persistAcceptedEvidence(
+        session,
+        [first, first],
+        () => true,
+      ),
+    ).toEqual([first.eventId]);
+    expect(
+      await repository.persistAcceptedEvidence(session, [first], () => true),
+    ).toEqual([]);
+    let checks = 0;
+    expect(
+      await repository.persistAcceptedEvidence(
+        session,
+        [second],
+        () => ++checks === 1,
+      ),
+    ).toEqual([]);
+    expect(
+      (
+        await pool.query(
+          "SELECT event_id FROM handovr_m1.turns WHERE session_sid = $1",
+          [session.sessionSid],
+        )
+      ).rows,
+    ).toEqual([{ event_id: first.eventId }]);
+    await pool.query(
+      "UPDATE handovr_m1.calls SET closed_at = closed_at - interval '6 seconds' WHERE sid = $1",
+      [call],
+    );
+    expect(
+      await repository.persistAcceptedEvidence(session, [stale], () => true),
+    ).toEqual([]);
+    expect(await otherInstance.withdrawConsent(session, 6)).toBe(true);
+    await pool.query(
+      "UPDATE handovr_m1.calls SET closed_at = clock_timestamp() WHERE sid = $1",
+      [call],
+    );
+    expect(
+      await repository.persistAcceptedEvidence(session, [second], () => true),
+    ).toEqual([]);
+    expect((await state(call))?.state).toMatchObject({
+      status: "completed",
+      consentStatus: "withdrawn",
+    });
+  });
+
+  it("drops queued evidence on local withdrawal, retries once, and preserves the competing callback outcome", async () => {
+    const { invite, call, admission } = await inviteAndAdmit();
+    await repository.consent(call, admission.step, true);
+    const model = vi.fn<VoiceModel>();
+    const { app, ws } = await application(model);
+    const paused = pauseEvidence();
+    const withdraw = vi
+      .spyOn(VoiceStore.prototype, "withdrawConsent")
+      .mockRejectedValueOnce(new Error("fixture temporary database failure"));
+    const trace = vi.spyOn(app.log, "info");
+    try {
+      const socket = await verifiedSetup(ws, call, admission.step);
+      speak(socket, "Uncommitted before withdrawal.");
+      await paused.entered;
+      const end = nextFrame(socket);
+      socket.send(JSON.stringify({ type: "dtmf", digit: "9" }));
+      speak(socket, "After withdrawal.");
+      await vi.waitFor(() =>
+        expect(trace).toHaveBeenCalledWith(
+          expect.objectContaining({
+            event: "voice_input_closed",
+            reason: "withdraw",
+          }),
+        ),
+      );
+      expect((await sendTerminal(app, call)).statusCode).toBe(204);
+      paused.release();
+      expect(await end).toMatchObject({
+        type: "end",
+        handoffData: '{"reasonCode":"withdraw"}',
+      });
+      expect(withdraw).toHaveBeenCalledTimes(2);
+      expect((await state(call))?.state).toMatchObject({
+        status: "completed",
+        consentStatus: "withdrawn",
+      });
+      expect(
+        (
+          await pool.query(
+            "SELECT body FROM handovr_m1.turns WHERE interview_id = $1 AND role = 'user'",
+            [invite.interviewId],
+          )
+        ).rows,
+      ).toEqual([]);
+      expect(model).not.toHaveBeenCalled();
+    } finally {
+      paused.release();
+      await app.close();
+      paused.spy.mockRestore();
+      withdraw.mockRestore();
+    }
+  });
+
+  function abortAwareModel() {
+    const started = deferred<AbortSignal>();
+    const stopped = deferred<void>();
+    const model = vi.fn<VoiceModel>(async (_history, signal) => {
+      started.resolve(signal);
+      await once(signal, "abort");
+      stopped.resolve();
+      return goodResponse; // Simulate a transport resolving late.
+    });
+    return { model, started: started.promise, stopped: stopped.promise };
+  }
+
+  it("reports unconfirmed durable withdrawal and keeps discovery stopped after both writes fail", async () => {
+    const { call, admission } = await inviteAndAdmit();
+    await repository.consent(call, admission.step, true);
+    const work = abortAwareModel();
+    const { app, ws } = await application(work.model);
+    const withdraw = vi
+      .spyOn(VoiceStore.prototype, "withdrawConsent")
+      .mockRejectedValue(new Error("fixture unavailable"));
+    const trace = vi.spyOn(app.log, "info");
+    try {
+      const socket = await verifiedSetup(ws, call, admission.step);
+      const frames: string[] = [];
+      socket.on("message", (frame) => frames.push(String(frame)));
+      speak(socket, "We review requests.");
+      const signal = await work.started;
+      const closed = once(socket, "close");
+      socket.send(JSON.stringify({ type: "dtmf", digit: "9" }));
+      speak(socket, "After withdrawal.");
+      expect(await closed).toEqual([1008, expect.anything()]);
+      expect(signal.aborted).toBe(true);
+      expect(work.model).toHaveBeenCalledTimes(1);
+      expect(withdraw).toHaveBeenCalledTimes(2);
+      expect(frames).toEqual([]);
+      expect(trace).toHaveBeenCalledWith(
+        expect.objectContaining({ event: "voice_withdrawal_unconfirmed" }),
+      );
+    } finally {
+      await app.close();
+      withdraw.mockRestore();
+    }
+  });
+
+  it.each(["terminal", "withdrawal", "ownership", "database failure"] as const)(
+    "aborts model work on cross-invocation %s and suppresses a late response",
+    async (loss) => {
+      const { call, admission, invite } = await inviteAndAdmit();
+      await repository.consent(call, admission.step, true);
+      const work = abortAwareModel();
+      const { app, ws } = await application(work.model);
+      const isLive = vi.spyOn(VoiceStore.prototype, "isLive");
+      try {
+        const socket = await verifiedSetup(ws, call, admission.step);
+        const end = nextFrame(socket);
+        speak(socket, "We check supplier records.");
+        const signal = await work.started;
+        if (loss === "terminal")
+          expect((await sendTerminal(app, call)).statusCode).toBe(204);
+        else if (loss === "database failure")
+          isLive.mockRejectedValueOnce(new Error("fixture unavailable"));
+        else if (loss === "ownership") {
+          await pool.query(
+            "UPDATE handovr_m1.interviews SET revision = revision + 1 WHERE id = $1",
+            [invite.interviewId],
+          );
+        } else {
+          const {
+            rows: [binding],
+          } = await pool.query<{ session_sid: string; revision: number }>(
+            "SELECT session_sid, revision FROM handovr_m1.interviews WHERE id = $1",
+            [invite.interviewId],
+          );
+          if (!binding) throw new Error("Missing session binding");
+          expect(
+            await otherInstance.withdrawConsent(
+              {
+                callSid: call,
+                sessionSid: binding.session_sid,
+                projectId: invite.projectId,
+                interviewId: invite.interviewId,
+                revision: binding.revision,
+                traceId: "not used",
+                liveUntil: 0,
+              },
+              9,
+            ),
+          ).toBe(true);
+        }
+        await work.stopped;
+        expect(signal.aborted).toBe(true);
+        expect(await end).toMatchObject({ type: "end" });
+        const checks = isLive.mock.calls.length;
+        await delay(170);
+        expect(isLive).toHaveBeenCalledTimes(checks);
+        expect(
+          (
+            await pool.query(
+              "SELECT body FROM handovr_m1.turns WHERE interview_id = $1 AND role = 'assistant'",
+              [invite.interviewId],
+            )
+          ).rows,
+        ).toEqual([{ body: expect.stringContaining("Handovr") }]);
+      } finally {
+        await app.close();
+        isLive.mockRestore();
+      }
+    },
+  );
+
+  it("honors signed socket withdrawal after the durable-closure watcher stops ordinary discovery", async () => {
+    const { call, admission } = await inviteAndAdmit();
+    await repository.consent(call, admission.step, true);
+    const work = abortAwareModel();
+    const { app, ws } = await application(work.model);
+    const entered = deferred<void>();
+    const release = deferred<void>();
+    const end = VoiceStore.prototype.end;
+    const closing = vi
+      .spyOn(VoiceStore.prototype, "end")
+      .mockImplementation(async function (this: VoiceStore, ...args) {
+        if (args[3]) {
+          entered.resolve();
+          await release.promise;
+          throw new Error(
+            "fixture ordinary closure failed while the privacy event arrived",
+          );
+        }
+        return end.apply(this, args);
+      });
+    try {
+      const socket = await verifiedSetup(ws, call, admission.step);
+      speak(socket, "We validate payment details.");
+      const signal = await work.started;
+      expect((await sendTerminal(app, call)).statusCode).toBe(204);
+      await entered.promise;
+      const ended = nextFrame(socket);
+      socket.send(JSON.stringify({ type: "dtmf", digit: "9" }));
+      await socketBarrier(socket);
+      release.resolve();
+      expect(await ended).toMatchObject({
+        type: "end",
+        handoffData: '{"reasonCode":"withdraw"}',
+      });
+      expect(signal.aborted).toBe(true);
+      expect((await state(call))?.state).toMatchObject({
+        status: "completed",
+        terminationReason: "completed",
+        consentStatus: "withdrawn",
+      });
+    } finally {
+      release.resolve();
+      await app.close();
+      closing.mockRestore();
+    }
+  });
+
+  it("stops eligibility polling after model success and a recoverable model failure", async () => {
+    const { call, admission } = await inviteAndAdmit();
+    await repository.consent(call, admission.step, true);
+    const model = vi
+      .fn<VoiceModel>()
+      .mockResolvedValueOnce(goodResponse)
+      .mockResolvedValueOnce({ ok: false, reason: "provider_unavailable" });
+    const { app, ws } = await application(model);
+    const isLive = vi.spyOn(VoiceStore.prototype, "isLive");
+    try {
+      const socket = await verifiedSetup(ws, call, admission.step);
+      for (const speech of [
+        "We approve the order.",
+        "Someone reviews the receipt.",
+      ]) {
+        const response = nextFrame(socket);
+        speak(socket, speech);
+        expect(await response).toMatchObject({ type: "text" });
+        const checks = isLive.mock.calls.length;
+        await delay(170);
+        expect(isLive).toHaveBeenCalledTimes(checks);
+      }
+    } finally {
+      await app.close();
+      isLive.mockRestore();
+    }
+  });
+
+  it("signed consent retries replay only the matching pending affirmative decision", async () => {
+    const { call, admission } = await inviteAndAdmit();
+    const { app } = await application(vi.fn<VoiceModel>());
+    const consent = (digits: string, callSid = call, step = admission.step) =>
+      app.inject(
+        signedForm("/api/voice/consent?step=" + step, {
+          AccountSid: config.TWILIO_ACCOUNT_SID,
+          CallSid: callSid,
+          Digits: digits,
+        }),
+      );
+    try {
+      expect((await consent("1", sid())).body).not.toContain(
+        "ConversationRelay",
+      );
+      expect((await consent("1", call, randomUUID())).body).not.toContain(
+        "ConversationRelay",
+      );
+      expect((await consent("1")).body).toContain("ConversationRelay");
+      const granted = await state(call);
+      expect((await consent("1")).body).toContain("ConversationRelay");
+      expect(await state(call)).toEqual(granted);
+      const conflict = await inviteAndAdmit();
+      expect(
+        (await consent("1", conflict.call, conflict.admission.step)).body,
+      ).toContain("ConversationRelay");
+      expect(
+        (await consent("2", conflict.call, conflict.admission.step)).body,
+      ).not.toContain("ConversationRelay");
+      expect(
+        (await consent("1", conflict.call, conflict.admission.step)).body,
+      ).not.toContain("ConversationRelay");
+      expect(
+        await repository.start(
+          conflict.call,
+          sid("VX"),
+          conflict.admission.step,
+          () => 30,
+        ),
+      ).toBeUndefined();
+      expect((await state(conflict.call))?.state).toMatchObject({
+        status: "cancelled",
+        consentStatus: "granted",
+      });
+      const session = await otherInstance.start(
+        call,
+        sid("VX"),
+        admission.step,
+        () => 30,
+      );
+      if (!session) throw new Error("Missing session");
+      expect((await consent("1")).body).not.toContain("ConversationRelay");
+      await otherInstance.end(call, "completed", "completed");
+      expect((await consent("1")).body).not.toContain("ConversationRelay");
+      expect(await otherInstance.withdrawConsent(session, 8)).toBe(true);
+      expect((await consent("1")).body).not.toContain("ConversationRelay");
+    } finally {
+      await app.close();
+    }
+  });
+
+  it("serializes concurrent contradictory consent decisions and replays only the recorded result", async () => {
+    const { call, admission } = await inviteAndAdmit();
+    const [accept, decline] = await Promise.all([
+      repository.consent(call, admission.step, true),
+      otherInstance.consent(call, admission.step, false),
+    ]);
+    const recorded = await state(call);
+    expect(decline).toEqual({ kind: "ended" });
+    expect(recorded?.revision).toBe(accept.kind === "connect" ? 3 : 2);
+    expect(recorded?.state).toMatchObject({
+      status: "cancelled",
+      consentStatus: accept.kind === "connect" ? "granted" : "declined",
+    });
+    expect(await otherInstance.consent(call, admission.step, true)).toEqual({
+      kind: "ended",
+    });
+    expect(await repository.consent(call, admission.step, false)).toEqual(
+      decline,
+    );
+    expect(await state(call)).toEqual(recorded);
+  });
+
+  it.each(["withdrawal first", "concurrent"] as const)(
+    "keeps withdrawal metadata stable when writes are %s",
+    async (ordering) => {
+      const { call, admission, invite } = await inviteAndAdmit();
+      const other = await inviteAndAdmit();
+      await repository.consent(call, admission.step, true);
+      const session = await repository.start(
+        call,
+        sid("VX"),
+        admission.step,
+        () => 30,
+      );
+      if (!session) throw new Error("Missing session");
+      expect(
+        await repository.withdrawConsent({ ...session, callSid: sid() }, 3),
+      ).toBe(false);
+      expect(
+        await repository.withdrawConsent(
+          { ...session, sessionSid: sid("VX") },
+          3,
+        ),
+      ).toBe(false);
+      expect(
+        await repository.withdrawConsent(
+          { ...session, interviewId: other.invite.interviewId },
+          3,
+        ),
+      ).toBe(false);
+      const withdrawal = repository.withdrawConsent(session, 4);
+      const close = () => otherInstance.end(call, "completed", "completed");
+      if (ordering === "concurrent") await Promise.all([withdrawal, close()]);
+      else {
+        expect(await withdrawal).toBe(true);
+        await close();
+      }
+      const metadata = () =>
+        pool.query(
+          "SELECT revision, state, withdrawn_at, withdrawal_event_id, withdrawal_session_sid, withdrawal_disclosure_version FROM handovr_m1.interviews WHERE id = $1",
+          [invite.interviewId],
+        );
+      const { rows: first } = await metadata();
+      expect(first[0]?.state).toMatchObject({
+        consentStatus: "withdrawn",
+        consentRecord: { scopeAccepted: true },
+      });
+      expect(first[0]).toMatchObject({
+        withdrawn_at: expect.any(Date),
+        withdrawal_session_sid: session.sessionSid,
+        withdrawal_disclosure_version: "m1-en-1",
+        withdrawal_event_id: "withdrawal:" + session.sessionSid + "_4",
+      });
+      expect(await otherInstance.withdrawConsent(session, 5)).toBe(true);
+      await close();
+      expect((await metadata()).rows).toEqual(first);
+      expect(await repository.isLive(session)).toBe(false);
+    },
+  );
+
+  it("enforces the requested duration independently of speech and skips models without enough budget", async () => {
+    const { call, admission, invite } = await inviteAndAdmit(repository, 1);
+    await repository.consent(call, admission.step, true);
+    expect(
+      await repository.start(call, sid("VX"), admission.step, () => 0),
+    ).toBeUndefined();
+    const model = vi.fn<VoiceModel>();
+    const { app, ws } = await application(model);
+    try {
+      const socket = await verifiedSetup(ws, call, admission.step);
+      const end = nextFrame(socket);
+      speak(socket, "This evidence does not extend the duration.");
+      expect(await end).toMatchObject({
+        type: "end",
+        handoffData: '{"reasonCode":"timeout"}',
+      });
+      expect((await state(call))?.state.terminationReason).toBe("timeout");
+      expect(model).not.toHaveBeenCalled();
+      const evidence = await pool.query(
+        "SELECT body FROM handovr_m1.turns WHERE interview_id = $1 AND role = 'user'",
+        [invite.interviewId],
+      );
+      expect(evidence.rows).toEqual([
+        { body: "This evidence does not extend the duration." },
+      ]);
+    } finally {
+      await app.close();
+    }
+  });
+
+  it("cancels outstanding model work at the fixed duration deadline", async () => {
+    const { call, admission } = await inviteAndAdmit(repository, 2);
+    await repository.consent(call, admission.step, true);
+    const work = abortAwareModel();
+    const { app, ws } = await application(work.model, 30, 300);
+    try {
+      const socket = await verifiedSetup(ws, call, admission.step);
+      const ended = nextFrame(socket);
+      speak(socket, "We check it.");
+      const signal = await work.started;
+      expect(await ended).toMatchObject({
+        type: "end",
+        handoffData: '{"reasonCode":"timeout"}',
+      });
+      expect(signal.aborted).toBe(true);
+    } finally {
+      await app.close();
+    }
+  });
+
+  function expectNonCacheable(headers: unknown) {
+    expect(headers).toMatchObject({
+      "cache-control": expect.stringContaining("no-store"),
+      "cdn-cache-control": "no-store",
+      "vercel-cdn-cache-control": "no-store",
+      vary: "Authorization",
+    });
+  }
+
+  it("dispatch always disables caching, rejects HEAD and fences concurrent authorized invocations", async () => {
+    const app = Fastify();
+    protectDispatch(app);
+    addDispatchRoute(app, pool, config.CRON_SECRET);
+    const id = await enqueueDemoJob(pool);
+    const authorized = { authorization: "Bearer " + config.CRON_SECRET };
+    try {
+      for (const [method, headers, status] of [
+        ["GET", {}, 401],
+        ["GET", { authorization: "Bearer incorrect" }, 401],
+        ["HEAD", authorized, 405],
+        ["POST", authorized, 405],
+      ] as const) {
+        const reply = await app.inject({ url: dispatchPath, method, headers });
+        expect(reply.statusCode).toBe(status);
+        expectNonCacheable(reply.headers);
+        expect(reply.body).not.toContain(config.CRON_SECRET);
+      }
+      const before = await pool.query(
+        "SELECT attempt, completed_at FROM handovr_m1.jobs WHERE id = $1",
+        [id],
+      );
+      expect(before.rows).toEqual([{ attempt: 0, completed_at: null }]);
+      const results = await Promise.all(
+        [1, 2].map(() =>
+          app.inject({ url: dispatchPath, headers: authorized }),
+        ),
+      );
+      expect(results.map((reply) => reply.json().completed).sort()).toEqual([
+        false,
+        true,
+      ]);
+      results.forEach((reply) => expectNonCacheable(reply.headers));
+      const completed = await pool.query(
+        "SELECT attempt, completed_at FROM handovr_m1.jobs WHERE id = $1",
+        [id],
+      );
+      expect(completed.rows).toEqual([
+        { attempt: 1, completed_at: expect.any(Date) },
+      ]);
+      const empty = await app.inject({
+        url: dispatchPath,
+        headers: authorized,
+      });
+      expect(empty.json()).toEqual({ completed: false });
+      expectNonCacheable(empty.headers);
+      expect(
+        (
+          await pool.query(
+            "SELECT attempt, completed_at FROM handovr_m1.jobs WHERE id = $1",
+            [id],
+          )
+        ).rows,
+      ).toEqual(completed.rows);
+    } finally {
+      await app.close();
+    }
+  });
+
+  it("dispatch SQL failures remain non-cacheable", async () => {
+    const app = Fastify();
+    const unavailable = openVoicePool(url!);
+    await unavailable.end();
+    protectDispatch(app);
+    addDispatchRoute(app, unavailable, config.CRON_SECRET);
+    try {
+      const reply = await app.inject({
+        url: dispatchPath,
+        headers: { authorization: "Bearer " + config.CRON_SECRET },
+      });
+      expect(reply.statusCode).toBe(503);
+      expectNonCacheable(reply.headers);
+      expect(reply.body).not.toContain(config.CRON_SECRET);
+    } finally {
+      await app.close();
+    }
+  });
+
   it("closes an unexpected disconnect, and the dispatch endpoint requires its bearer secret", async () => {
     const { call, admission } = await inviteAndAdmit();
     await repository.consent(call, admission.step, true);
@@ -549,7 +1369,9 @@ run("M1 real PostgreSQL and local WebSocket integration", () => {
       await vi.waitFor(async () =>
         expect((await state(call))?.state.status).toBe("interrupted"),
       );
-      expect((await app.inject(dispatchPath)).statusCode).toBe(401);
+      const unauthorized = await app.inject(dispatchPath);
+      expect(unauthorized.statusCode).toBe(401);
+      expect(unauthorized.headers["cache-control"]).toContain("no-store");
       const id = await enqueueDemoJob(pool);
       const headers = { authorization: "Bearer " + config.CRON_SECRET };
       expect((await app.inject({ url: dispatchPath, headers })).json()).toEqual(

@@ -19,6 +19,12 @@ import {
   newInvitationCode,
 } from "./invitation.js";
 import { transaction } from "./postgres.js";
+import {
+  evidenceDrainMs,
+  evidenceQueueLimit,
+  matchesEvidence,
+  type AcceptedEvidence,
+} from "./evidence.js";
 import { disclosureVersion } from "./settings.js";
 
 type Interview = z.infer<typeof interviewSchema>;
@@ -31,6 +37,7 @@ type CallRow = {
   last_step: string | null;
   attempts: number;
   closed: boolean;
+  closed_at: Date | null;
   expired: boolean;
 };
 type InterviewRow = {
@@ -42,6 +49,11 @@ type InterviewRow = {
   failed_attempts: number;
   invitation_locked: boolean;
   live_until: Date | null;
+  session_sid: string | null;
+  consent_step: string | null;
+  consent_decision: "accept" | "decline" | null;
+  consent_decision_version: string | null;
+  withdrawn_at: Date | null;
   verifier: Buffer;
   revision: number;
   state: Omit<Interview, "invitation" | "revision">;
@@ -102,6 +114,25 @@ async function findInterview(client: PoolClient, sid: string) {
   );
   return result.rows[0];
 }
+
+function ownsSession(row: InterviewRow, session: Session) {
+  return (
+    row.project_id === session.projectId &&
+    row.id === session.interviewId &&
+    row.session_sid === session.sessionSid &&
+    row.state.providerCall?.callId === session.callSid &&
+    row.state.providerCall.sessionId === session.sessionSid
+  );
+}
+
+async function closeCall(client: PoolClient, sid: string) {
+  await client.query(
+    "UPDATE handovr_m1.calls SET closed = true, closed_at = clock_timestamp() WHERE sid = $1 AND NOT closed",
+    [sid],
+  );
+}
+
+const discardEvidence = Symbol("discard uncommitted evidence");
 
 async function saveInterview(
   client: PoolClient,
@@ -339,8 +370,34 @@ export class VoiceStore {
       if (!row || row.state.status !== "awaiting_consent")
         return { kind: "ended" };
       const value = canonical(row);
-      if (value.consentStatus === "granted") return { kind: "connect", step };
+      if (value.consentStatus === "granted") {
+        const matchesGrant =
+          row.consent_step === step &&
+          row.consent_decision === "accept" &&
+          row.consent_decision_version ===
+            value.consentRecord?.disclosureVersion;
+        if (!matchesGrant) return { kind: "ended" };
+        if (accept) return { kind: "connect", step };
+        if (validateTransition(value.status, "cancelled").allowed) {
+          const at = new Date().toISOString();
+          await saveInterview(client, row, {
+            ...value,
+            status: "cancelled",
+            terminationReason: "cancelled",
+            endedAt: at,
+            updatedAt: at,
+          });
+          await closeCall(client, sid);
+        }
+        return { kind: "ended" };
+      }
+      if (value.consentStatus !== "pending" || row.consent_decision)
+        return { kind: "ended" };
       const at = new Date().toISOString();
+      await client.query(
+        "UPDATE handovr_m1.interviews SET consent_step = $2, consent_decision = $3, consent_decision_version = $4 WHERE call_sid = $1",
+        [sid, step, accept ? "accept" : "decline", disclosureVersion],
+      );
       if (!accept) {
         if (!validateTransition(value.status, "cancelled").allowed)
           return { kind: "ended" };
@@ -352,10 +409,7 @@ export class VoiceStore {
           updatedAt: at,
           terminationReason: "consent_declined",
         });
-        await client.query(
-          "UPDATE handovr_m1.calls SET closed = true WHERE sid = $1",
-          [sid],
-        );
+        await closeCall(client, sid);
         return { kind: "ended" };
       }
       const consentRecord = consentRecordSchema.parse({
@@ -380,7 +434,7 @@ export class VoiceStore {
     sid: string,
     relaySid: string,
     step: string,
-    availableSeconds: (maximum: number) => number,
+    availableSeconds: (requested: number, maximum: number) => number,
   ): Promise<Session | undefined> {
     return transaction(this.pool, async (client) => {
       const call = await findCall(client, sid);
@@ -396,8 +450,19 @@ export class VoiceStore {
         ).allowed
       )
         return;
+      await client.query(
+        "SELECT pg_advisory_xact_lock(hashtextextended($1, 0))",
+        [relaySid],
+      );
       const now = Date.now();
-      const liveUntil = now + availableSeconds(value.maxDurationSeconds) * 1000;
+      const liveUntil =
+        now +
+        Math.floor(
+          availableSeconds(
+            value.defaultDurationSeconds,
+            value.maxDurationSeconds,
+          ) * 1000,
+        );
       if (liveUntil <= now) return;
       const at = new Date(now).toISOString();
       const active: Interview = {
@@ -408,10 +473,6 @@ export class VoiceStore {
         providerCall: { provider: "twilio", callId: sid, sessionId: relaySid },
       };
       assertInterviewDiscoveryAllowed(active);
-      await client.query(
-        "SELECT pg_advisory_xact_lock(hashtextextended($1, 0))",
-        [relaySid],
-      );
       const claimed = await client.query(
         `
         UPDATE handovr_m1.interviews SET session_sid = $1, live_until = $2
@@ -446,16 +507,11 @@ export class VoiceStore {
         !row ||
         !row.live_until ||
         row.live_until.getTime() <= Date.now() ||
-        row.revision !== session.revision
+        row.revision !== session.revision ||
+        !ownsSession(row, session)
       )
         return;
       const value = canonical(row);
-      if (
-        value.projectId !== session.projectId ||
-        value.id !== session.interviewId ||
-        value.providerCall?.sessionId !== session.sessionSid
-      )
-        return;
       assertInterviewDiscoveryAllowed(value);
       return work(client, value);
     });
@@ -521,8 +577,196 @@ export class VoiceStore {
     });
   }
 
+  async persistAcceptedEvidence(
+    session: Session,
+    receipts: readonly AcceptedEvidence[],
+    mayCommit: () => boolean,
+  ): Promise<string[]> {
+    if (
+      !receipts.length ||
+      receipts.length > evidenceQueueLimit ||
+      receipts.some((receipt) => !matchesEvidence(receipt, session))
+    )
+      return [];
+    try {
+      return await transaction(this.pool, async (client) => {
+        const call = await findCall(client, session.callSid);
+        const row = call && (await findInterview(client, session.callSid));
+        if (
+          !call ||
+          !row ||
+          !ownsSession(row, session) ||
+          !row.live_until ||
+          !mayCommit()
+        )
+          return [];
+        const value = canonical(row);
+        if (
+          value.consentStatus !== "granted" ||
+          !value.consentRecord ||
+          !value.startedAt
+        )
+          return [];
+        if (call.closed) {
+          if (!call.closed_at || !value.endedAt || value.status === "active")
+            return [];
+        } else if (
+          value.status !== "active" ||
+          row.revision !== session.revision
+        ) {
+          return [];
+        }
+        const deadline = Math.min(
+          row.live_until.getTime(),
+          call.closed_at?.getTime() ?? Infinity,
+        );
+        const lastWrite = deadline + evidenceDrainMs;
+        if (Date.now() >= lastWrite) return [];
+        const eligibleAfter = Math.max(
+          Date.parse(value.consentRecord.consentedAt),
+          Date.parse(value.startedAt),
+        );
+        const eligible = [
+          ...new Map(
+            receipts.map((receipt) => [receipt.eventId, receipt]),
+          ).values(),
+        ]
+          .filter(
+            (receipt) =>
+              receipt.receivedAt >= eligibleAfter &&
+              receipt.receivedAt < deadline,
+          )
+          .sort((left, right) => left.sequence - right.sequence);
+        if (!eligible.length) return [];
+        const candidates = eligible.map((receipt, index) => {
+          const turn = persistFinalTurnInputSchema.parse({
+            projectId: value.projectId,
+            interviewId: value.id,
+            expectedInterviewRevision: session.revision,
+            idempotencyKey: receipt.eventId,
+            turn: {
+              id: "turn:" + randomUUID(),
+              projectId: value.projectId,
+              interviewId: value.id,
+              sequence: index + 1,
+              role: "user",
+              finalTranscript: true,
+              text: receipt.text,
+              timestamp: new Date(receipt.receivedAt).toISOString(),
+            },
+          }).turn;
+          return {
+            id: turn.id,
+            event_id: receipt.eventId,
+            body: turn.text,
+            at: turn.timestamp,
+            ordering: receipt.sequence,
+          };
+        });
+        const inserted = await client.query<{ event_id: string }>(
+          `
+          WITH new_turns AS (
+            SELECT input.*
+            FROM jsonb_to_recordset($4::jsonb)
+              AS input(id text, event_id text, body text, at timestamptz, ordering integer)
+            WHERE NOT EXISTS (
+              SELECT 1 FROM handovr_m1.turns existing
+              WHERE existing.session_sid = $3 AND existing.event_id = input.event_id
+            )
+          ), position AS (
+            SELECT coalesce(max(sequence), 0) AS last
+            FROM handovr_m1.turns WHERE project_id = $1 AND interview_id = $2
+          )
+          INSERT INTO handovr_m1.turns
+            (project_id, interview_id, session_sid, turn_id, event_id, sequence, role, body, recorded_at)
+          SELECT $1, $2, $3, id, event_id, position.last + row_number() OVER (ORDER BY ordering),
+            'user', body, at
+          FROM new_turns CROSS JOIN position
+          ON CONFLICT (session_sid, event_id) DO NOTHING
+          RETURNING event_id
+          `,
+          [
+            session.projectId,
+            session.interviewId,
+            session.sessionSid,
+            JSON.stringify(candidates),
+          ],
+        );
+        if (!mayCommit() || Date.now() >= lastWrite) throw discardEvidence;
+        return inserted.rows.map(({ event_id }) => event_id);
+      });
+    } catch (error) {
+      if (error === discardEvidence) return [];
+      throw error;
+    }
+  }
+
   async isLive(session: Session) {
-    return this.withLive(session, async () => true);
+    const {
+      rows: [row],
+    } = await this.pool.query<InterviewRow>(
+      `
+      SELECT i.* FROM handovr_m1.calls c
+      JOIN handovr_m1.interviews i ON i.call_sid = c.sid
+      WHERE c.sid = $1 AND NOT c.closed AND i.revision = $2
+        AND i.live_until > clock_timestamp()
+        AND i.state->>'status' = 'active' AND i.state->>'consentStatus' = 'granted'
+      `,
+      [session.callSid, session.revision],
+    );
+    if (!row || !ownsSession(row, session)) return false;
+    assertInterviewDiscoveryAllowed(canonical(row));
+    return true;
+  }
+
+  async withdrawConsent(session: Session, sequence: number) {
+    if (!Number.isSafeInteger(sequence) || sequence <= 0) return false;
+    return transaction(this.pool, async (client) => {
+      const call = await findCall(client, session.callSid);
+      const row = call && (await findInterview(client, session.callSid));
+      if (!call || !row || !ownsSession(row, session)) return false;
+      const value = canonical(row);
+      if (value.consentStatus === "withdrawn") return !!row.withdrawn_at;
+      if (
+        value.consentStatus !== "granted" ||
+        !value.consentRecord ||
+        (!call.closed && value.status !== "active") ||
+        (call.closed && (!value.endedAt || value.status === "active"))
+      )
+        return false;
+      const now = await client.query<{ at: Date }>(
+        "SELECT clock_timestamp() AS at",
+      );
+      const at = now.rows[0]?.at.toISOString();
+      if (!at) throw new Error("Missing withdrawal clock");
+      await saveInterview(client, row, {
+        ...value,
+        consentStatus: "withdrawn",
+        ...(call.closed
+          ? {}
+          : {
+              status: "cancelled",
+              terminationReason: "cancelled",
+              endedAt: at,
+            }),
+        updatedAt: at,
+      });
+      await client.query(
+        `
+        UPDATE handovr_m1.interviews SET withdrawn_at = $2, withdrawal_event_id = $3,
+          withdrawal_session_sid = $4, withdrawal_disclosure_version = $5 WHERE call_sid = $1
+        `,
+        [
+          session.callSid,
+          at,
+          "withdrawal:" + session.sessionSid + "_" + sequence,
+          session.sessionSid,
+          value.consentRecord.disclosureVersion,
+        ],
+      );
+      if (!call.closed) await closeCall(client, session.callSid);
+      return true;
+    });
   }
 
   async output(session: Session, eventId: string, send: () => boolean) {
@@ -564,7 +808,6 @@ export class VoiceStore {
     reason: Termination,
     session?: Session,
     callSeconds?: number,
-    withdraw = false,
   ) {
     return transaction(this.pool, async (client) => {
       const call = await findCall(client, sid);
@@ -580,7 +823,7 @@ export class VoiceStore {
       if (
         session &&
         (!row ||
-          row.state.providerCall?.sessionId !== session.sessionSid ||
+          !ownsSession(row, session) ||
           row.revision !== session.revision)
       )
         return;
@@ -600,14 +843,10 @@ export class VoiceStore {
             endedAt: at,
             updatedAt: at,
             terminationReason: next !== status ? "interruption" : reason,
-            consentStatus: withdraw ? "withdrawn" : value.consentStatus,
           });
         }
       }
-      await client.query(
-        "UPDATE handovr_m1.calls SET closed = true WHERE sid = $1",
-        [sid],
-      );
+      await closeCall(client, sid);
     });
   }
 }
@@ -619,6 +858,8 @@ export type VoiceRepository = Pick<
   | "consent"
   | "start"
   | "persistTurn"
+  | "persistAcceptedEvidence"
+  | "withdrawConsent"
   | "isLive"
   | "output"
   | "interrupt"

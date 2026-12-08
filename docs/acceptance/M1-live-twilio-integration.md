@@ -8,6 +8,7 @@ Effective baseline `ae5dfe973886df864ebd263ccc713ea293512184`. GitHub `main` mat
 
 M1 adds signed inbound, admission, consent, status and Connect end routes, the native Relay stream, durable PostgreSQL admission and turn evidence, the OpenAI Responses adapter, deployment packaging and bounded dispatch. Ordinary CI uses local PostgreSQL, fixture-signed HTTP and WSS frames and a mock OpenAI transport. The PostgreSQL cases also exercise independent pools, database uniqueness, consent revisions, duration and leases. The artifact smoke test runs the actual packaged Node server locally. The draft PR records the exact test candidate and workflow run.
 
+- [M1-R01 voice lifecycle, consent and evidence remediation](M1-R01-voice-lifecycle-consent-evidence.md)
 - [ADR 002 · Conversation Relay and model API](../architecture/adr-002-voice-integration.md)
 - [ADR 003 · Vercel Function architecture](../architecture/adr-003-vercel-runtime.md)
 - [M1 persistence scope](../architecture/m1-persistence-slice.md)

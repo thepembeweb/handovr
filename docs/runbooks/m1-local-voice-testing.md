@@ -18,6 +18,6 @@ git diff --check
 docker stop handovr-m1-pg
 ```
 
-Without `M1_TEST_DATABASE_URL`, the integration suite skips and deterministic HTTP, signature, protocol and model tests still run. The integration tests apply the migration, create synthetic data, use separate pools, and drive an actual local WebSocket with signed provider-shaped frames. They exercise timeout, interruption, withdrawal, disconnect and job leasing. The test URL guard requires a local database named `handovr_m1` or a suffixed variant.
+Without `M1_TEST_DATABASE_URL`, the integration suite skips and deterministic HTTP, signature, protocol and model tests still run. The integration suite applies both migrations on a fresh database and creates a separate disposable database to test upgrade from the original M1 migration. The fixture role needs permission to create this database. Tests use separate pools and actual local WebSocket connections with signed provider-shaped frames. They exercise timeout, interruption, withdrawal, disconnect and job leasing. The test URL guard requires a local database named `handovr_m1` or a suffixed variant.
 
 For baseline UI and API development, use `pnpm dev` with `VOICE_ENABLED=false` in the ignored root `.env`. No authentication bypass exists. Simulated Twilio signatures are generated using fixture secrets in tests.

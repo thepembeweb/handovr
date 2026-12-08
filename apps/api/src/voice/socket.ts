@@ -1,6 +1,13 @@
 import type { FastifyInstance, FastifyBaseLogger } from "fastify";
 import { WebSocket, WebSocketServer, type RawData } from "ws";
 import { voiceCommandSchema } from "@handovr/contracts";
+import { setTimeout as delay } from "node:timers/promises";
+import {
+  acceptEvidence,
+  evidenceDrainMs,
+  evidenceQueueLimit,
+  type AcceptedEvidence,
+} from "./evidence.js";
 import type { VoiceModel } from "./model.js";
 import {
   normalizeRelayEvent,
@@ -25,14 +32,23 @@ const closeReason = {
   shutdown: ["interrupted", "interruption"],
 } as const;
 
+type Generation = { controller: AbortController; timer?: NodeJS.Timeout };
+
 class RelayConnection {
   private session: Session | undefined;
   private queue: Promise<void> = Promise.resolve();
   private pending = 0;
   private ended = false;
+  private terminalSent = false;
   private sequence = 0;
   private epoch = 0;
-  private generation?: AbortController | undefined;
+  private generation: Generation | undefined;
+  private readonly monitoring = new Set<Promise<void>>();
+  private readonly receipts = new Map<number, AcceptedEvidence>();
+  private withdrawalSequence: number | undefined;
+  private liveDeadline = Infinity;
+  private drainDeadline = 0;
+  private shutdownDeadline = Infinity;
   private lastOutput?: string;
   private utterances: string[] = [];
   private modelRequests = 0;
@@ -76,13 +92,22 @@ class RelayConnection {
 
   private invalidate() {
     this.epoch++;
-    this.generation?.abort();
+    if (this.generation) {
+      clearTimeout(this.generation.timer);
+      this.generation.controller.abort();
+    }
     this.generation = undefined;
     return this.epoch;
   }
 
   private receive(data: RawData, binary: boolean) {
-    if (this.ended) return;
+    if (
+      this.ended &&
+      (!this.session ||
+        this.terminalSent ||
+        this.withdrawalSequence !== undefined)
+    )
+      return;
     let value: unknown;
     try {
       if (binary || !Buffer.isBuffer(data)) throw Error();
@@ -92,21 +117,43 @@ class RelayConnection {
       return;
     }
     const event = relayEventSchema.safeParse(value);
-    if (!event.success || this.pending >= 8 || this.sequence >= 1024) {
+    if (!event.success) {
       this.trace("voice_invalid_frame");
       this.finish("error");
       return;
     }
-    if (
-      event.data.type === "dtmf" &&
-      event.data.digit === "9" &&
-      this.session
-    ) {
+    if (event.data.type === "dtmf" && event.data.digit === "9") {
+      this.withdrawalSequence = ++this.sequence;
+      this.receipts.clear();
       this.finish("withdraw");
+      return;
+    }
+    if (this.ended) return;
+    if (performance.now() >= this.liveDeadline) {
+      this.finish("timeout");
+      return;
+    }
+    if (this.pending >= evidenceQueueLimit || this.sequence >= 1024) {
+      this.trace("voice_invalid_frame");
+      this.finish("error");
       return;
     }
     const arrival = Date.now();
     const sequence = ++this.sequence;
+    const prompt =
+      this.session && event.data.type === "prompt" && event.data.last
+        ? normalizeRelayEvent(
+            this.session,
+            sequence,
+            new Date(arrival).toISOString(),
+            event.data,
+          )
+        : undefined;
+    const receipt =
+      this.session && prompt?.type === "final_transcript"
+        ? acceptEvidence(this.session, prompt)
+        : undefined;
+    if (receipt) this.receipts.set(sequence, receipt);
     const epoch =
       event.data.type === "interrupt" ||
       (event.data.type === "prompt" && event.data.last)
@@ -117,8 +164,18 @@ class RelayConnection {
     this.pending++;
     this.queue = this.queue
       .then(async () => {
-        if (!this.ended)
-          await this.handle(event.data, sequence, arrival, epoch, interrupted);
+        if (
+          this.ended &&
+          !(
+            event.data.type === "setup" && this.withdrawalSequence !== undefined
+          )
+        )
+          return;
+        if (receipt && this.session) {
+          await this.handleEvidence(this.session, receipt, arrival, epoch);
+        } else {
+          await this.handle(event.data, sequence, arrival, interrupted);
+        }
       })
       .catch(() => this.finish("error"))
       .finally(() => {
@@ -130,7 +187,6 @@ class RelayConnection {
     event: RelayEvent,
     sequence: number,
     arrival: number,
-    epoch: number,
     interrupted: string | undefined,
   ) {
     const timestamp = new Date(arrival).toISOString();
@@ -147,9 +203,13 @@ class RelayConnection {
         event.callSid,
         event.sessionId,
         event.customParameters.binding,
-        (maximum) =>
-          effectiveSessionSeconds(this.options, maximum) -
-          Math.ceil((Date.now() - this.upgradedAt) / 1000),
+        (requested, maximum) =>
+          effectiveSessionSeconds(
+            this.options,
+            requested,
+            maximum,
+            performance.now() - this.upgradedAt,
+          ),
       );
       if (!this.session) {
         this.finish("error");
@@ -159,20 +219,15 @@ class RelayConnection {
       clearTimeout(this.authenticating);
       normalizeRelayEvent(this.session, sequence, timestamp, event);
       this.trace("voice_setup");
-      this.duration = setTimeout(
-        () => this.finish("timeout"),
-        Math.max(0, this.session.liveUntil - Date.now()),
-      );
+      const remaining = Math.max(0, this.session.liveUntil - Date.now());
+      this.liveDeadline = performance.now() + remaining;
+      this.duration = setTimeout(() => this.finish("timeout"), remaining);
       this.resetSilence();
       await this.speak(this.session, sequence, this.epoch, introduction);
       return;
     }
     if (!this.session) {
       this.finish("error");
-      return;
-    }
-    if (event.type === "dtmf" && event.digit === "9") {
-      this.finish("withdraw");
       return;
     }
     const session = this.session;
@@ -186,25 +241,42 @@ class RelayConnection {
       if (interrupted) await this.repository.interrupt(session, interrupted);
       this.resetSilence();
     }
-    if (normalized?.type !== "final_transcript") return;
-    this.resetSilence();
-    const persisted = await this.repository.persistTurn(
-      session,
-      normalized.eventId,
-      "user",
-      normalized.text,
-      normalized.timestamp,
+  }
+
+  private mayWriteEvidence() {
+    return (
+      this.withdrawalSequence === undefined &&
+      (!this.ended || performance.now() < this.drainDeadline)
     );
-    if (!persisted) return;
+  }
+
+  private async handleEvidence(
+    session: Session,
+    receipt: AcceptedEvidence,
+    arrival: number,
+    epoch: number,
+  ) {
+    this.resetSilence();
+    const persisted = await this.repository.persistAcceptedEvidence(
+      session,
+      [receipt],
+      () => this.mayWriteEvidence(),
+    );
+    this.receipts.delete(receipt.sequence);
+    if (!persisted.includes(receipt.eventId)) return;
+    const { sequence, text } = receipt;
     this.trace("voice_sme_turn", { sequence });
-    this.utterances = [...this.utterances.slice(-3), normalized.text];
+    if (this.ended) return;
+    this.utterances = [...this.utterances.slice(-3), text];
     if (!this.current(epoch)) return;
     if (this.modelRequests >= this.options.VOICE_MAX_MODEL_REQUESTS) {
       this.finish("budget");
       return;
     }
     void this.answer(session, sequence, arrival, epoch, this.utterances).catch(
-      () => this.finish("error"),
+      () => {
+        if (this.current(epoch)) this.finish("error");
+      },
     );
   }
 
@@ -219,6 +291,7 @@ class RelayConnection {
   private current(epoch: number) {
     return (
       !this.ended &&
+      performance.now() < this.liveDeadline &&
       this.epoch === epoch &&
       this.socket.readyState === WebSocket.OPEN
     );
@@ -231,10 +304,16 @@ class RelayConnection {
     epoch: number,
     utterances: readonly string[],
   ) {
-    if (!(await this.repository.isLive(session)) || !this.current(epoch))
+    if (!this.canStartModel(epoch)) return;
+    if (!(await this.repository.isLive(session))) {
+      if (this.current(epoch)) this.finish("disconnect");
       return;
-    const cancellation = new AbortController();
-    this.generation = cancellation;
+    }
+    if (!this.canStartModel(epoch)) return;
+
+    const generation: Generation = { controller: new AbortController() };
+    this.generation = generation;
+    this.watchEligibility(session, generation);
     this.modelRequests++;
     const started = Date.now();
     this.trace("voice_model_start", {
@@ -242,7 +321,13 @@ class RelayConnection {
       transcriptToRequestMs: started - arrival,
       modelRequestCount: this.modelRequests,
     });
-    const result = await this.model(utterances, cancellation.signal);
+    const result = await this.model(
+      utterances,
+      generation.controller.signal,
+    ).finally(() => {
+      clearTimeout(generation.timer);
+      if (this.generation === generation) this.generation = undefined;
+    });
     const responseAt = Date.now();
     if (result.ok) {
       const { inputTokens, outputTokens, estimatedMicroUsd } = result;
@@ -257,7 +342,6 @@ class RelayConnection {
       this.trace("voice_model_failure", { sequence, category: result.reason });
     }
     if (!this.current(epoch)) return;
-    this.generation = undefined;
     await this.speak(
       session,
       sequence,
@@ -265,6 +349,45 @@ class RelayConnection {
       result.ok ? result.speech : fallback,
       responseAt,
     );
+  }
+
+  private canStartModel(epoch: number) {
+    return (
+      this.current(epoch) &&
+      this.liveDeadline - performance.now() >
+        this.options.OPENAI_TIMEOUT_MS + 250
+    );
+  }
+
+  private watchEligibility(session: Session, generation: Generation) {
+    generation.timer = setTimeout(() => {
+      if (this.generation !== generation) return;
+      const check = this.repository
+        .isLive(session)
+        .then(
+          (live) => {
+            if (this.generation !== generation) return;
+            if (live) this.watchEligibility(session, generation);
+            else {
+              this.trace("voice_model_authority_lost");
+              this.finish(
+                performance.now() >= this.liveDeadline
+                  ? "timeout"
+                  : "disconnect",
+              );
+            }
+          },
+          () => {
+            if (this.generation !== generation) return;
+            this.trace("voice_model_authority_check_failure");
+            this.finish("disconnect");
+          },
+        )
+        .finally(() => {
+          this.monitoring.delete(check);
+        });
+      this.monitoring.add(check);
+    }, this.options.VOICE_ELIGIBILITY_CHECK_MS);
   }
 
   private async speak(
@@ -323,6 +446,17 @@ class RelayConnection {
   finish(reason: keyof typeof closeReason) {
     if (this.ended) return;
     this.ended = true;
+    this.trace("voice_input_closed", { reason });
+    this.shutdownDeadline = Math.min(
+      performance.now() + 10000,
+      this.upgradedAt + this.options.VOICE_RUNTIME_MAX_SECONDS * 1000 - 1000,
+    );
+    if (reason !== "withdraw" && reason !== "error")
+      this.drainDeadline = Math.min(
+        performance.now() + evidenceDrainMs,
+        this.liveDeadline + evidenceDrainMs,
+        this.shutdownDeadline,
+      );
     this.invalidate();
     clearTimeout(this.silence);
     clearTimeout(this.duration);
@@ -339,25 +473,62 @@ class RelayConnection {
               new Date().toISOString(),
               { type: "disconnected" },
             );
-          await this.repository.end(
-            this.session.callSid,
-            status,
-            termination,
-            this.session,
-            undefined,
-            reason === "withdraw",
-          );
+          if (this.withdrawalSequence === undefined) {
+            const batch = [...this.receipts.values()];
+            this.receipts.clear();
+            if (batch.length && this.mayWriteEvidence()) {
+              try {
+                const stored = await this.repository.persistAcceptedEvidence(
+                  this.session,
+                  batch,
+                  () => this.mayWriteEvidence(),
+                );
+                this.trace("voice_evidence_drain", {
+                  accepted: batch.length,
+                  stored: stored.length,
+                });
+              } catch {
+                this.trace("voice_evidence_drain_failure", {
+                  accepted: batch.length,
+                });
+              }
+            }
+            if (this.withdrawalSequence === undefined) {
+              if (performance.now() >= this.shutdownDeadline)
+                throw new Error("Closure budget exhausted");
+              try {
+                await this.repository.end(
+                  this.session.callSid,
+                  status,
+                  termination,
+                  this.session,
+                );
+              } catch (error) {
+                // A privacy event can arrive while the ordinary termination write is in flight.
+                if (this.withdrawalSequence === undefined) throw error;
+              }
+            }
+          }
+          const finalReason =
+            this.withdrawalSequence === undefined ? reason : "withdraw";
+          if (this.withdrawalSequence !== undefined) {
+            await this.recordWithdrawal(this.session, this.withdrawalSequence);
+          }
+          this.terminalSent = true;
           this.trace(
-            reason === "timeout" ? "voice_duration_cap" : "voice_closed",
-            { reason },
+            finalReason === "timeout" ? "voice_duration_cap" : "voice_closed",
+            { reason: finalReason },
           );
-          if (this.socket.readyState === WebSocket.OPEN) {
+          if (
+            this.socket.readyState === WebSocket.OPEN &&
+            performance.now() < this.shutdownDeadline
+          ) {
             this.send(
               this.session,
               "end_session",
               this.sequence + 1,
               "command:end",
-              reason,
+              finalReason,
             );
             // Twilio closes the relay after the end message and runs the Connect action.
             this.socketClose = setTimeout(() => this.socket.terminate(), 1000);
@@ -367,15 +538,41 @@ class RelayConnection {
       } catch {
         this.trace("voice_close_failure", { reason });
       }
-      if (this.socket.readyState === WebSocket.OPEN) this.socket.close(1008);
-      this.socketClose = setTimeout(() => this.socket.terminate(), 1000);
+      this.terminalSent = true;
+      if (this.socket.readyState === WebSocket.OPEN) {
+        this.socket.close(1008);
+        this.socketClose = setTimeout(() => this.socket.terminate(), 1000);
+      }
     };
     this.queue = this.queue.then(persist);
   }
 
+  private async recordWithdrawal(session: Session, sequence: number) {
+    for (
+      let attempt = 0;
+      attempt < 2 && performance.now() < this.shutdownDeadline;
+      attempt++
+    ) {
+      try {
+        if (await this.repository.withdrawConsent(session, sequence)) return;
+        break;
+      } catch {
+        if (attempt === 0) await delay(100);
+      }
+    }
+    this.trace("voice_withdrawal_unconfirmed");
+    throw new Error("Withdrawal persistence unconfirmed");
+  }
+
+  async settled() {
+    await this.queue;
+    await Promise.all(this.monitoring);
+  }
+
   async shutdown() {
     this.finish("shutdown");
-    await this.queue;
+    await this.settled();
+    clearTimeout(this.socketClose);
     this.socket.terminate();
   }
 }
@@ -393,7 +590,7 @@ export function addRelaySocket(
   });
   const connections = new Set<RelayConnection>();
   app.server.on("upgrade", (request, stream, head) => {
-    const upgradedAt = Date.now();
+    const upgradedAt = performance.now();
     const valid = validHandshake(
       options.PUBLIC_BASE_URL,
       options.TWILIO_AUTH_TOKEN,
@@ -419,7 +616,9 @@ export function addRelaySocket(
         upgradedAt,
       );
       connections.add(call);
-      socket.once("close", () => connections.delete(call));
+      socket.once("close", () => {
+        void call.settled().finally(() => connections.delete(call));
+      });
       app.log.info({ event: "voice_ws_connected" });
     });
   });

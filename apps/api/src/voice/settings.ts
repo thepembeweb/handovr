@@ -5,6 +5,7 @@ export const accountSid = z.string().regex(/^AC[0-9a-f]{32}$/i);
 export const sessionSid = z.string().regex(/^VX[0-9a-f]{32}$/i);
 export const ttl = z.coerce.number().int().min(60).max(1800).default(1800);
 export const secret = z.string().min(43).max(256);
+export const packagedVoiceRuntimeSeconds = 300;
 const positiveSeconds = z.coerce.number().int().min(1).max(1800);
 
 const httpsOrigin = z
@@ -47,6 +48,12 @@ export const voiceSettingsSchema = z
       .min(1)
       .max(40)
       .default(16),
+    VOICE_ELIGIBILITY_CHECK_MS: z.coerce
+      .number()
+      .int()
+      .min(100)
+      .max(2000)
+      .default(500),
     OPENAI_TIMEOUT_MS: z.coerce
       .number()
       .int()
@@ -76,11 +83,21 @@ export const callbackId = z.string().uuid();
 
 export function effectiveSessionSeconds(
   config: VoiceSettings,
+  requestedSeconds: number,
   interviewMaximum: number,
+  setupElapsedMs = 0,
 ) {
-  return Math.min(
-    interviewMaximum,
-    config.DEPLOYMENT_SESSION_MAX_SECONDS,
-    config.VOICE_RUNTIME_MAX_SECONDS - config.VOICE_RUNTIME_RESERVE_SECONDS,
+  const infrastructureRemaining =
+    config.VOICE_RUNTIME_MAX_SECONDS -
+    config.VOICE_RUNTIME_RESERVE_SECONDS -
+    setupElapsedMs / 1000;
+  return Math.max(
+    0,
+    Math.min(
+      requestedSeconds,
+      interviewMaximum,
+      config.DEPLOYMENT_SESSION_MAX_SECONDS,
+      infrastructureRemaining,
+    ),
   );
 }

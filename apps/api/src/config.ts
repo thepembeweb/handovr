@@ -1,5 +1,8 @@
 import { z } from "zod";
-import { voiceSettingsSchema } from "./voice/settings.js";
+import {
+  packagedVoiceRuntimeSeconds,
+  voiceSettingsSchema,
+} from "./voice/settings.js";
 
 export const environmentSchema = z
   .object({
@@ -61,6 +64,9 @@ export type Environment = z.infer<typeof environmentSchema>;
 
 export function loadEnvironment(
   input: NodeJS.ProcessEnv = process.env,
+  packagedMaximum = input.VERCEL === "1"
+    ? packagedVoiceRuntimeSeconds
+    : undefined,
 ): Environment {
   const enabled = z
     .enum(["true", "false"])
@@ -72,8 +78,8 @@ export function loadEnvironment(
     voice: enabled === "true" ? input : undefined,
   });
   if (
-    input.VERCEL === "1" &&
-    (environment.voice?.VOICE_RUNTIME_MAX_SECONDS ?? 0) > 300
+    packagedMaximum !== undefined &&
+    (environment.voice?.VOICE_RUNTIME_MAX_SECONDS ?? 0) > packagedMaximum
   ) {
     throw new Error(
       "Voice runtime limit exceeds the bundled Vercel Function maximum",

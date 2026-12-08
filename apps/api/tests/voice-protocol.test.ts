@@ -1,6 +1,7 @@
 import { randomUUID } from "node:crypto";
 import Fastify from "fastify";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
+import { loadEnvironment } from "../src/config.js";
 import { openAiVoiceModel } from "../src/voice/model.js";
 import {
   canonicalStreamUrl,
@@ -30,6 +31,9 @@ describe("Twilio signed voice ingress", () => {
     consent: vi.fn<VoiceRepository["consent"]>(),
     start: vi.fn<VoiceRepository["start"]>(),
     persistTurn: vi.fn<VoiceRepository["persistTurn"]>(),
+    persistAcceptedEvidence:
+      vi.fn<VoiceRepository["persistAcceptedEvidence"]>(),
+    withdrawConsent: vi.fn<VoiceRepository["withdrawConsent"]>(),
     isLive: vi.fn<VoiceRepository["isLive"]>(),
     output: vi.fn<VoiceRepository["output"]>(),
     interrupt: vi.fn<VoiceRepository["interrupt"]>(),
@@ -241,15 +245,55 @@ describe("Conversation Relay protocol", () => {
     expect(relayMessage({ ...envelope, type: "interrupt" })).toBeUndefined();
   });
 
-  it("derives the minimum of the infrastructure, deployment and interview limits", () => {
-    expect(effectiveSessionSeconds(config, 1800)).toBe(240);
-    expect(effectiveSessionSeconds(config, 120)).toBe(120);
-    expect(
-      effectiveSessionSeconds(
-        { ...config, VOICE_RUNTIME_MAX_SECONDS: 180 },
-        1800,
+  it.each([
+    [120, 240, 0, 120],
+    [900, 1800, 0, 240],
+    [240, 240, 30000, 210],
+    [60, 180, 0, 60],
+    [120, 240, 30000, 120],
+    [60, 180, 240100, 0],
+  ])(
+    "applies requested %ds and absolute %ds after %dms of setup",
+    (requested, maximum, elapsed, expected) => {
+      expect(effectiveSessionSeconds(config, requested, maximum, elapsed)).toBe(
+        expected,
+      );
+    },
+  );
+
+  it("deducts elapsed setup only from the Function lifetime using a fake monotonic clock", () => {
+    vi.useFakeTimers({ toFake: ["performance"] });
+    try {
+      const upgrade = performance.now();
+      vi.advanceTimersByTime(35000);
+      const elapsed = performance.now() - upgrade;
+      expect(effectiveSessionSeconds(config, 120, 240, elapsed)).toBe(120);
+      expect(effectiveSessionSeconds(config, 240, 240, elapsed)).toBe(205);
+    } finally {
+      vi.useRealTimers();
+    }
+  });
+
+  it("rejects invalid interview defaults and applies the packaged cap only to the deployment", () => {
+    expect(() =>
+      loadEnvironment({
+        INTERVIEW_DEFAULT_DURATION_SECONDS: "241",
+        INTERVIEW_MAX_DURATION_SECONDS: "240",
+      }),
+    ).toThrow();
+    const input = {
+      ...Object.fromEntries(
+        Object.entries(config).map(([name, value]) => [name, String(value)]),
       ),
-    ).toBe(120);
+      VOICE_ENABLED: "true",
+      VOICE_RUNTIME_MAX_SECONDS: "301",
+      DATABASE_URL:
+        "postgresql://ep-example-pooler.us-east-1.aws.neon.tech/handovr_m1?sslmode=verify-full",
+    };
+    expect(loadEnvironment(input).voice?.VOICE_RUNTIME_MAX_SECONDS).toBe(301);
+    expect(() => loadEnvironment({ ...input, VERCEL: "1" })).toThrow(
+      "bundled Vercel Function maximum",
+    );
   });
 });
 

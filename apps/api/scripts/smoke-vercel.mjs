@@ -33,6 +33,14 @@ try {
   assert.equal(health.status, 200);
   assert.equal((await health.json()).status, "ok");
 
+  const dispatch = await fetch(
+    "http://127.0.0.1:" + port + "/api/internal/voice-dispatch",
+  );
+  assert.equal(dispatch.status, 401);
+  assert.match(dispatch.headers.get("cache-control"), /no-store/);
+  assert.equal(dispatch.headers.get("vercel-cdn-cache-control"), "no-store");
+  await dispatch.arrayBuffer();
+
   const url = "ws://127.0.0.1:" + port + target;
   await assert.rejects(once(new WebSocket(url), "open"), /403/);
   const signature = twilio.getExpectedTwilioSignature(

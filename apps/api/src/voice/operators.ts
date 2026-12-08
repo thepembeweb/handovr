@@ -9,10 +9,13 @@ import { secret, ttl } from "./settings.js";
 import { VoiceStore } from "./store.js";
 
 export async function migrateVoice(pool: Pool) {
-  const migration = await readFile(
-    new URL("../../migrations/001_voice.sql", import.meta.url),
-    "utf8",
+  const [initial, lifecycle] = await Promise.all(
+    ["001_voice.sql", "002_voice_lifecycle.sql"].map((name) =>
+      readFile(new URL("../../migrations/" + name, import.meta.url), "utf8"),
+    ),
   );
+  if (initial === undefined || lifecycle === undefined)
+    throw new Error("Voice migration files are missing");
   await transaction(pool, async (client) => {
     await client.query("SELECT pg_advisory_xact_lock(68471001)");
     const {
@@ -20,7 +23,16 @@ export async function migrateVoice(pool: Pool) {
     } = await client.query<{ present: boolean }>(
       "SELECT to_regclass('handovr_m1.migrations') IS NOT NULL AS present",
     );
-    if (!existing?.present) await client.query(migration);
+    if (!existing?.present) await client.query(initial);
+    const { rowCount } = await client.query(
+      "SELECT version FROM handovr_m1.migrations WHERE version = 2",
+    );
+    if (rowCount === 0) {
+      await client.query(lifecycle);
+      await client.query(
+        "INSERT INTO handovr_m1.migrations (version) VALUES (2)",
+      );
+    }
   });
 }
 

@@ -5,6 +5,24 @@ import { transaction } from "./postgres.js";
 
 export const dispatchPath = "/api/internal/voice-dispatch";
 
+export function protectDispatch(app: FastifyInstance) {
+  app.addHook("onRequest", async (request, reply) => {
+    if (
+      request.routeOptions.url !== dispatchPath &&
+      request.raw.url?.split("?", 1)[0] !== dispatchPath
+    )
+      return;
+    reply.headers({
+      "cache-control": "private, no-store, max-age=0",
+      "cdn-cache-control": "no-store",
+      "vercel-cdn-cache-control": "no-store",
+      vary: "Authorization",
+    });
+    if (request.method !== "GET")
+      return reply.header("allow", "GET").code(405).send();
+  });
+}
+
 export async function enqueueDemoJob(pool: Pool) {
   const id = randomUUID();
   await transaction(pool, (client) =>
@@ -57,7 +75,7 @@ export function addDispatchRoute(
   secret: string,
 ) {
   const expected = Buffer.from("Bearer " + secret);
-  app.get(dispatchPath, async (request, reply) => {
+  app.get(dispatchPath, { exposeHeadRoute: false }, async (request, reply) => {
     const candidate = Buffer.from(request.headers.authorization ?? "");
     if (
       candidate.length !== expected.length ||
@@ -68,7 +86,7 @@ export function addDispatchRoute(
       const job = await claimDemoJob(pool);
       const completed = job ? await completeDemoJob(pool, job) : false;
       app.log.info({ event: "voice_dispatch", completed });
-      return reply.header("cache-control", "no-store").send({ completed });
+      return reply.send({ completed });
     } catch {
       app.log.error({ event: "voice_dispatch_failure" });
       return reply.code(503).send();

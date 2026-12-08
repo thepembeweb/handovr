@@ -1,11 +1,11 @@
 import { build } from "esbuild";
+import { packagedVoiceRuntimeSeconds } from "../src/voice/settings.ts";
 import { cp, mkdir, writeFile } from "node:fs/promises";
 import { join } from "node:path";
 import { fileURLToPath } from "node:url";
 
 const root = fileURLToPath(new URL("../../../", import.meta.url));
 const out = join(root, ".vercel", "output");
-const seconds = 300;
 const {
   outputFiles: [bundle],
 } = await build({
@@ -39,7 +39,7 @@ for (const path of endpoints) {
       runtime: "nodejs22.x",
       handler: "index.mjs",
       launcherType: "Nodejs",
-      maxDuration: path.endsWith("/stream") ? seconds : 15,
+      maxDuration: path.endsWith("/stream") ? packagedVoiceRuntimeSeconds : 15,
       regions: [process.env.M1_VERCEL_REGION || "iad1"],
     }),
   );

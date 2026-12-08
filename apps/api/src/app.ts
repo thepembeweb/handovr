@@ -6,7 +6,7 @@ import {
   type Environment,
 } from "./config.js";
 import { redactSensitiveFields } from "./logging.js";
-import { addDispatchRoute } from "./voice/jobs.js";
+import { addDispatchRoute, protectDispatch } from "./voice/jobs.js";
 import { openAiVoiceModel, type VoiceModel } from "./voice/model.js";
 import { openVoicePool } from "./voice/postgres.js";
 import { addVoiceRoutes } from "./voice/routes.js";
@@ -90,6 +90,7 @@ export async function buildApp(
     },
   }));
 
+  protectDispatch(app);
   if (environment.voice) {
     const options = environment.voice;
     const pool = openVoicePool(options.DATABASE_URL);
