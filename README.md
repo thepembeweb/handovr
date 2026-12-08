@@ -1,6 +1,6 @@
 # Handovr
 
-**handovr.**  
+**handovr.**
 _Human expertise. Captured._
 
 Handovr is a standalone, voice-first knowledge discovery application that interviews subject matter experts with adaptive questioning and turns their expertise into evidence-linked, human-reviewed business knowledge.
