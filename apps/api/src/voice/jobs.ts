@@ -1,0 +1,70 @@
+import { randomUUID, timingSafeEqual } from "node:crypto";
+import type { FastifyInstance } from "fastify";
+import type { Pool } from "pg";
+
+export const dispatchPath = "/api/internal/voice-dispatch";
+
+export async function enqueueDemoJob(pool: Pool) {
+  const id = randomUUID();
+  await pool.query("INSERT INTO handovr_m1.jobs (id) VALUES ($1)", [id]);
+  return id;
+}
+
+export async function claimDemoJob(pool: Pool) {
+  const token = randomUUID();
+  const result = await pool.query<{ id: string }>(
+    `
+    WITH candidate AS (
+      SELECT id FROM handovr_m1.jobs
+      WHERE completed_at IS NULL AND attempt < 3
+        AND (lease_until IS NULL OR lease_until <= clock_timestamp())
+      ORDER BY created_at, id LIMIT 1 FOR UPDATE SKIP LOCKED
+    )
+    UPDATE handovr_m1.jobs AS job
+    SET attempt = attempt + 1, lease_token = $1, lease_until = clock_timestamp() + interval '30 seconds'
+    FROM candidate WHERE job.id = candidate.id RETURNING job.id
+  `,
+    [token],
+  );
+  const job = result.rows[0];
+  return job ? { ...job, token } : undefined;
+}
+
+export async function completeDemoJob(
+  pool: Pool,
+  job: { id: string; token: string },
+) {
+  const result = await pool.query(
+    `
+    UPDATE handovr_m1.jobs SET completed_at = clock_timestamp()
+    WHERE id = $1 AND lease_token = $2 AND lease_until > clock_timestamp() AND completed_at IS NULL
+  `,
+    [job.id, job.token],
+  );
+  return result.rowCount === 1;
+}
+
+export function addDispatchRoute(
+  app: FastifyInstance,
+  pool: Pool,
+  secret: string,
+) {
+  const expected = Buffer.from("Bearer " + secret);
+  app.get(dispatchPath, async (request, reply) => {
+    const candidate = Buffer.from(request.headers.authorization ?? "");
+    if (
+      candidate.length !== expected.length ||
+      !timingSafeEqual(candidate, expected)
+    )
+      return reply.code(401).send();
+    try {
+      const job = await claimDemoJob(pool);
+      const completed = job ? await completeDemoJob(pool, job) : false;
+      app.log.info({ event: "voice_dispatch", completed });
+      return reply.header("cache-control", "no-store").send({ completed });
+    } catch {
+      app.log.error({ event: "voice_dispatch_failure" });
+      return reply.code(503).send();
+    }
+  });
+}

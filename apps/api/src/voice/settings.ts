@@ -1,0 +1,86 @@
+import { z } from "zod";
+
+export const callSid = z.string().regex(/^CA[0-9a-f]{32}$/i);
+export const accountSid = z.string().regex(/^AC[0-9a-f]{32}$/i);
+export const sessionSid = z.string().regex(/^VX[0-9a-f]{32}$/i);
+export const ttl = z.coerce.number().int().min(60).max(1800).default(1800);
+export const secret = z.string().min(43).max(256);
+const positiveSeconds = z.coerce.number().int().min(1).max(1800);
+
+const httpsOrigin = z
+  .string()
+  .url()
+  .refine((value) => {
+    if (!URL.canParse(value)) return false;
+    const url = new URL(value);
+    return url.protocol === "https:" && value === url.origin && !url.port;
+  }, "Use a canonical HTTPS origin without a port, credentials or path");
+
+export const voiceSettingsSchema = z
+  .object({
+    PUBLIC_BASE_URL: httpsOrigin,
+    DATABASE_URL: z
+      .string()
+      .url()
+      .refine((value) => /^postgres(ql)?:\/\//.test(value)),
+    TWILIO_ACCOUNT_SID: accountSid,
+    TWILIO_AUTH_TOKEN: z.string().min(16),
+    TWILIO_PHONE_NUMBER: z.string().regex(/^\+[1-9]\d{7,14}$/),
+    OPENAI_API_KEY: z.string().min(1),
+    OPENAI_MODEL: z
+      .enum(["gpt-4.1-mini-2025-04-14"])
+      .default("gpt-4.1-mini-2025-04-14"),
+    INVITATION_VERIFIER_SECRET: secret,
+    INVITATION_MAX_ATTEMPTS: z.coerce.number().int().min(1).max(5).default(5),
+    DEPLOYMENT_SESSION_MAX_SECONDS: positiveSeconds.default(240),
+    VOICE_RUNTIME_MAX_SECONDS: positiveSeconds,
+    VOICE_RUNTIME_RESERVE_SECONDS: z.coerce
+      .number()
+      .int()
+      .min(15)
+      .max(180)
+      .default(60),
+    VOICE_SILENCE_SECONDS: positiveSeconds.default(45),
+    VOICE_MAX_MODEL_REQUESTS: z.coerce
+      .number()
+      .int()
+      .min(1)
+      .max(40)
+      .default(16),
+    OPENAI_TIMEOUT_MS: z.coerce
+      .number()
+      .int()
+      .min(250)
+      .max(15000)
+      .default(6500),
+    CRON_SECRET: secret,
+  })
+  .superRefine((value, ctx) => {
+    if (
+      value.VOICE_RUNTIME_MAX_SECONDS <=
+      value.VOICE_RUNTIME_RESERVE_SECONDS + 10
+    ) {
+      ctx.addIssue({
+        code: z.ZodIssueCode.custom,
+        path: ["VOICE_RUNTIME_MAX_SECONDS"],
+        message:
+          "Runtime must cover the reserve and at least ten seconds of live time",
+      });
+    }
+  });
+
+export type VoiceSettings = z.infer<typeof voiceSettingsSchema>;
+export const disclosureVersion = "m1-en-1";
+export const streamPath = "/api/voice/stream";
+export const callbackId = z.string().uuid();
+
+export function effectiveSessionSeconds(
+  config: VoiceSettings,
+  interviewMaximum: number,
+) {
+  return Math.min(
+    interviewMaximum,
+    config.DEPLOYMENT_SESSION_MAX_SECONDS,
+    config.VOICE_RUNTIME_MAX_SECONDS - config.VOICE_RUNTIME_RESERVE_SECONDS,
+  );
+}

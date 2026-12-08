@@ -7,3 +7,4 @@ coverage/
 pnpm-lock.yaml
 spec/
 specs/
+.vercel/

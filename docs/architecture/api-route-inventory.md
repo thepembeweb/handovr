@@ -41,3 +41,16 @@ Voice:
 - `WS /api/voice/stream`
 
 M0 intentionally does not implement placeholder mutation routes or misleading success responses.
+
+## M1 implemented when voice is enabled
+
+- POST /api/voice/inbound
+- POST /api/voice/admission
+- POST /api/voice/consent
+- POST /api/voice/status
+- POST /api/voice/end
+- WSS /api/voice/stream
+- GET /api/internal/voice-dispatch (bearer authenticated)
+
+The voice paths use Twilio signatures. The operator CLI creates synthetic
+interviews and invites without exposing a public creation route.
