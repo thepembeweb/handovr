@@ -10,7 +10,7 @@ export type DomainId = z.infer<typeof domainIdSchema>;
 
 export const timestampSchema = z.string().datetime({ offset: true });
 export type Timestamp = z.infer<typeof timestampSchema>;
-export const revisionSchema = z.number().int().nonnegative();
+export const revisionSchema = z.number().int().nonnegative().safe();
 export type Revision = z.infer<typeof revisionSchema>;
 export const correlationIdSchema = z.string().min(8).max(128);
 export type CorrelationId = z.infer<typeof correlationIdSchema>;

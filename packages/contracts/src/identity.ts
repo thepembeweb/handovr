@@ -25,7 +25,7 @@ export type Participant = z.infer<typeof participantSchema>;
 export const consentRecordSchema = z.object({
   participantId: domainIdSchema,
   interviewId: domainIdSchema,
-  disclosureVersion: z.string().min(1).max(40),
+  disclosureVersion: z.string().trim().min(1).max(40),
   consentedAt: timestampSchema,
   scopeAccepted: z.boolean(),
   revision: revisionSchema,

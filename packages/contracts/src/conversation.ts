@@ -13,7 +13,7 @@ export const conversationTurnSchema = z.object({
   id: domainIdSchema,
   interviewId: domainIdSchema,
   projectId: domainIdSchema,
-  sequence: z.number().int().positive(),
+  sequence: z.number().int().positive().safe(),
   role: speakerRoleSchema,
   text: z.string().min(1),
   timestamp: timestampSchema,
@@ -23,3 +23,8 @@ export const conversationTurnSchema = z.object({
   interruptedAt: timestampSchema.optional(),
 });
 export type ConversationTurn = z.infer<typeof conversationTurnSchema>;
+export const eligibleSmeTurnSchema = conversationTurnSchema.extend({
+  role: z.literal("user"),
+  finalTranscript: z.literal(true),
+});
+export type EligibleSmeTurn = z.infer<typeof eligibleSmeTurnSchema>;

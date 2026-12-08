@@ -20,3 +20,9 @@ export const businessProcessDiscoveryProfile = {
 
 export type DiscoveryDimensionId =
   (typeof businessProcessDiscoveryProfile.dimensions)[number]["id"];
+
+for (const dimension of businessProcessDiscoveryProfile.dimensions) {
+  Object.freeze(dimension);
+}
+Object.freeze(businessProcessDiscoveryProfile.dimensions);
+Object.freeze(businessProcessDiscoveryProfile);

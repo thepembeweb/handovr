@@ -22,3 +22,7 @@ erDiagram
   projects ||--o{ usage_events : records
   jobs ||--o{ execution_events : emits
 ```
+
+`artifact_claims` stores the claim revision captured at artifact generation.
+Artifact versions are independent of claim revisions. Project and interview
+scope must be enforced through relational keys, not only identifier format.

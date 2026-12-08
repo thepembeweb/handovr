@@ -47,6 +47,105 @@ describe("domain contracts", () => {
       }).name,
     ).toBe("One");
   });
+
+  describe("model authority boundary", () => {
+    const proposal = {
+      proposalRef: "proposal:one",
+      type: "fact",
+      statement: "A fact",
+      sourceTurnIds: ["turn:one"],
+      confidence: 0.9,
+    };
+    const result = {
+      newClaims: [proposal],
+      confirmedClaimIds: ["claim:one"],
+      potentialContradictions: [],
+      newGaps: [],
+      resolvedGaps: [],
+      coverageUpdates: [],
+      proposedNextAction: "continue",
+      spokenResponse: "Continue.",
+    };
+    it("accepts proposals and conversational confirmation without approval", () => {
+      expect(analyzeTurnResultSchema.parse(result).confirmedClaimIds).toEqual([
+        "claim:one",
+      ]);
+    });
+    it.each([
+      { reviewStatus: "approved" },
+      { id: "claim:one" },
+      { projectId: "project:one" },
+      { interviewId: "interview:one" },
+      { revision: 1 },
+    ])("rejects server-owned claim field %o", (extra) => {
+      expect(
+        analyzeTurnResultSchema.safeParse({
+          ...result,
+          newClaims: [{ ...proposal, ...extra }],
+        }).success,
+      ).toBe(false);
+    });
+    it("rejects resolution and other nested authority", () => {
+      expect(
+        analyzeTurnResultSchema.safeParse({
+          ...result,
+          newGaps: [
+            {
+              dimensionId: "purpose",
+              description: "Missing",
+              followUpQuestion: "Why?",
+              suggestedPriority: "high",
+              relatedClaimRefs: [],
+              status: "resolved",
+            },
+          ],
+        }).success,
+      ).toBe(false);
+      expect(
+        analyzeTurnResultSchema.safeParse({
+          ...result,
+          potentialContradictions: [
+            {
+              claimRefs: ["claim:one", "proposal:one"],
+              description: "Conflict",
+              resolutionStatus: "resolved",
+            },
+          ],
+        }).success,
+      ).toBe(false);
+      expect(
+        analyzeTurnResultSchema.safeParse({
+          ...result,
+          coverageUpdates: [
+            {
+              dimensionId: "purpose",
+              state: "addressed",
+              evidenceTurnIds: ["turn:one"],
+              score: 100,
+            },
+          ],
+        }).success,
+      ).toBe(false);
+      expect(
+        analyzeTurnResultSchema.safeParse({ ...result, coverageScore: 100 })
+          .success,
+      ).toBe(false);
+      expect(
+        analyzeTurnResultSchema.safeParse({
+          ...result,
+          newGaps: [
+            {
+              dimensionId: "purpose",
+              description: "Missing",
+              followUpQuestion: "Why?",
+              suggestedPriority: "high",
+              relatedClaimRefs: ["proposal:missing"],
+            },
+          ],
+        }).success,
+      ).toBe(false);
+    });
+  });
   it("requires max duration to be at least default duration", () => {
     expect(() =>
       interviewSchema.parse({
@@ -96,14 +195,19 @@ describe("domain contracts", () => {
         projectId: "project:one",
         interviewId: "interview:one",
         version: 1,
-        sourceClaimIds: ["claim:one"],
+        claimDependencies: [{ claimId: "claim:one", claimRevision: 0 }],
         reviewStatus: "draft",
         generation: { generatedAt: timestamp },
         staleness: { stale: false },
         createdAt: timestamp,
         updatedAt: timestamp,
-        content: "Document",
-        inferredSections: [],
+        sections: [
+          {
+            content: "Document",
+            support: "direct",
+            sourceClaimIds: ["claim:one"],
+          },
+        ],
       }).type,
     ).toBe("knowledge_document");
   });
@@ -117,7 +221,7 @@ describe("domain contracts", () => {
         confirmedClaimIds: [],
         potentialContradictions: [],
         newGaps: [],
-        resolvedGapIds: [],
+        resolvedGaps: [],
         coverageUpdates: [],
         proposedNextAction: "continue",
         spokenResponse: "Continue.",

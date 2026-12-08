@@ -53,4 +53,27 @@ describe("Handovr API", () => {
   it("validates default environment", () => {
     expect(loadEnvironment({}).INTERVIEW_DEFAULT_DURATION_SECONDS).toBe(900);
   });
+
+  it.each([
+    { PORT: "65536" },
+    { PORT: "0" },
+    { INTERVIEW_DEFAULT_DURATION_SECONDS: "0" },
+    { INTERVIEW_MAX_DURATION_SECONDS: "-1" },
+    { INTERVIEW_DEFAULT_DURATION_SECONDS: "9007199254740992" },
+    {
+      INTERVIEW_DEFAULT_DURATION_SECONDS: "1801",
+      INTERVIEW_MAX_DURATION_SECONDS: "1800",
+    },
+  ])("rejects invalid environment %o", (input) => {
+    expect(() => loadEnvironment(input)).toThrow();
+  });
+  it("applies the same validation to explicit overrides", async () => {
+    await expect(buildApp({ PORT: 65536 })).rejects.toThrow();
+    await expect(
+      buildApp({
+        INTERVIEW_DEFAULT_DURATION_SECONDS: 1801,
+        INTERVIEW_MAX_DURATION_SECONDS: 1800,
+      }),
+    ).rejects.toThrow();
+  });
 });

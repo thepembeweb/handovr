@@ -1,6 +1,7 @@
 import { z } from "zod";
 import { domainIdSchema, revisionSchema, timestampSchema } from "./common.js";
 import { reviewStatusSchema } from "./artifacts.js";
+import { claimTypeSchema } from "./claims.js";
 
 export const reviewActionSchema = z
   .discriminatedUnion("action", [
@@ -13,7 +14,18 @@ export const reviewActionSchema = z
       action: z.literal("edit"),
       targetId: domainIdSchema,
       expectedRevision: revisionSchema,
-      editedValue: z.record(z.unknown()),
+      editedValue: z
+        .object({
+          statement: z.string().trim().min(1).max(4000).optional(),
+          type: claimTypeSchema.optional(),
+          sourceTurnIds: z.array(domainIdSchema).min(1).optional(),
+          uncertainty: z.string().max(1000).optional(),
+        })
+        .strict()
+        .refine(
+          (value) => Object.keys(value).length > 0,
+          "An edit must change at least one field",
+        ),
     }),
     z.object({
       action: z.literal("reject"),
@@ -41,4 +53,17 @@ export const reviewResultSchema = z.object({
   reviewerId: domainIdSchema,
   timestamp: timestampSchema,
   staleArtifacts: z.array(domainIdSchema),
+});
+
+export const claimReviewAuditEventSchema = z.object({
+  id: domainIdSchema,
+  projectId: domainIdSchema,
+  interviewId: domainIdSchema,
+  claimId: domainIdSchema,
+  reviewerId: domainIdSchema,
+  action: z.enum(["approve", "edit", "reject", "request_clarification"]),
+  expectedRevision: revisionSchema,
+  resultingRevision: revisionSchema,
+  timestamp: timestampSchema,
+  explanation: z.string().max(2000).optional(),
 });

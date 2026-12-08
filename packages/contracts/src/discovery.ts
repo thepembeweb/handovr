@@ -27,6 +27,7 @@ export const dimensionAssessmentSchema = z.object({
   evidenceTurnIds: z.array(domainIdSchema),
   reason: z.string().max(1000).optional(),
 });
+export type DimensionAssessment = z.infer<typeof dimensionAssessmentSchema>;
 export const discoveryStateSchema = z.object({
   projectId: domainIdSchema,
   interviewId: domainIdSchema,

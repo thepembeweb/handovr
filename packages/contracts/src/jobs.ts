@@ -24,8 +24,8 @@ export const durableJobSchema = z.object({
   status: jobStatusSchema,
   subjectId: domainIdSchema,
   idempotencyKey: idempotencyKeySchema,
-  attemptCount: z.number().int().nonnegative(),
-  maxAttempts: z.number().int().positive(),
+  attemptCount: z.number().int().nonnegative().safe(),
+  maxAttempts: z.number().int().positive().safe(),
   retryPolicy: z.object({
     maxAttempts: z.number().int().positive(),
     backoffMs: z.number().int().nonnegative(),

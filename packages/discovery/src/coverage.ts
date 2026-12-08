@@ -1,19 +1,11 @@
+import { z } from "zod";
 import {
-  businessProcessDiscoveryProfile,
-  type DiscoveryDimensionId,
-} from "./profile.js";
-
-export type DimensionState =
-  | "unexplored"
-  | "partial"
-  | "addressed"
-  | "not_applicable";
-export interface DimensionAssessment {
-  dimensionId: DiscoveryDimensionId;
-  state: DimensionState;
-  evidenceTurnIds: string[];
-  reason?: string;
-}
+  dimensionAssessmentSchema,
+  domainIdSchema,
+  type DimensionAssessment,
+} from "@handovr/contracts";
+import { businessProcessDiscoveryProfile } from "./profile.js";
+import { validateSourceTurns, type TurnRef } from "./evidence.js";
 
 export class DiscoveryDomainError extends Error {
   constructor(
@@ -24,12 +16,22 @@ export class DiscoveryDomainError extends Error {
   }
 }
 
+const coverageInputSchema = z.object({
+  projectId: domainIdSchema,
+  interviewId: domainIdSchema,
+  assessments: z.array(dimensionAssessmentSchema),
+});
+
 export function calculateCoverage(
-  assessments: DimensionAssessment[],
+  input: {
+    projectId: string;
+    interviewId: string;
+    assessments: DimensionAssessment[];
+  },
+  turns: readonly TurnRef[],
 ): number | undefined {
-  const profileIds = new Set(
-    businessProcessDiscoveryProfile.dimensions.map((item) => item.id),
-  );
+  const { projectId, interviewId, assessments } =
+    coverageInputSchema.parse(input);
   if (
     new Set(assessments.map((item) => item.dimensionId)).size !==
     assessments.length
@@ -39,51 +41,34 @@ export function calculateCoverage(
       "Duplicate discovery dimensions are not allowed",
     );
   }
-
-  const assessmentIds = new Set(assessments.map((item) => item.dimensionId));
-  if (assessmentIds.size > businessProcessDiscoveryProfile.dimensions.length) {
-    throw new DiscoveryDomainError(
-      "UNKNOWN_DIMENSION",
-      "Unknown discovery dimension",
-    );
-  }
   for (const assessment of assessments) {
-    if (!profileIds.has(assessment.dimensionId)) {
+    if (assessment.state === "not_applicable" && !assessment.reason?.trim()) {
       throw new DiscoveryDomainError(
-        "UNKNOWN_DIMENSION",
-        `Unknown discovery dimension: ${assessment.dimensionId}`,
+        "NOT_APPLICABLE_MISSING_REASON",
+        "N/A requires a reason",
       );
     }
-    if (assessment.state === "not_applicable") {
-      if (
-        assessment.evidenceTurnIds.length === 0 ||
-        !assessment.reason?.trim()
-      ) {
-        throw new DiscoveryDomainError(
-          "NOT_APPLICABLE_MISSING_EVIDENCE",
-          "N/A requires evidence and a reason",
-        );
-      }
+    if (
+      assessment.state !== "unexplored" ||
+      assessment.evidenceTurnIds.length > 0
+    ) {
+      validateSourceTurns(
+        { projectId, interviewId },
+        assessment.evidenceTurnIds,
+        turns,
+      );
     }
   }
-
   let numerator = 0;
   let denominator = 0;
   for (const dimension of businessProcessDiscoveryProfile.dimensions) {
     const assessment = assessments.find(
       (item) => item.dimensionId === dimension.id,
     );
-    if (!assessment) continue;
-    if (assessment.state === "not_applicable") continue;
-    const score =
-      assessment.state === "addressed"
-        ? 1
-        : assessment.state === "partial"
-          ? 0.5
-          : 0;
-    numerator += dimension.weight * score;
+    if (assessment?.state === "not_applicable") continue;
     denominator += dimension.weight;
+    if (assessment?.state === "addressed") numerator += dimension.weight;
+    if (assessment?.state === "partial") numerator += dimension.weight * 0.5;
   }
-  if (denominator === 0) return undefined;
-  return (numerator / denominator) * 100;
+  return denominator === 0 ? undefined : (numerator / denominator) * 100;
 }

@@ -1,3 +1,16 @@
+import {
+  artifactSchema,
+  conversationTurnSchema,
+  knowledgeClaimSchema,
+  revisionSchema,
+  type Artifact,
+  type ConversationTurn,
+  type KnowledgeClaim,
+  type KnowledgeGap,
+  type PotentialContradiction,
+} from "@handovr/contracts";
+import { ZodError } from "zod";
+
 export class EvidencePolicyError extends Error {
   constructor(
     public readonly code: string,
@@ -7,12 +20,17 @@ export class EvidencePolicyError extends Error {
   }
 }
 
-export interface TurnRef {
-  id: string;
-  projectId: string;
-  interviewId: string;
-  finalTranscript: boolean;
-}
+export type TurnRef = Pick<
+  ConversationTurn,
+  | "id"
+  | "projectId"
+  | "interviewId"
+  | "finalTranscript"
+  | "role"
+  | "deliveryStatus"
+  | "interrupted"
+  | "interruptedAt"
+>;
 export interface ClaimRef {
   id: string;
   projectId: string;
@@ -20,40 +38,74 @@ export interface ClaimRef {
   sourceTurnIds: string[];
   revision: number;
 }
-export interface ArtifactClaimRef {
-  artifactId: string;
-  claimIds: string[];
-}
+export type ArtifactSourceClaim = KnowledgeClaim & { superseded: boolean };
 
 export function validateClaimEvidence(
   claim: ClaimRef,
   turns: TurnRef[],
   completedClaimRevision: number,
 ): void {
-  if (claim.revision !== completedClaimRevision) {
+  if (
+    !revisionSchema.safeParse(claim.revision).success ||
+    !revisionSchema.safeParse(completedClaimRevision).success ||
+    claim.revision !== completedClaimRevision
+  ) {
     throw new EvidencePolicyError(
       "CLAIM_REVISION_CONFLICT",
       "Claim revision does not match the expected revision",
     );
   }
-  if (claim.sourceTurnIds.length === 0) {
+  validateSourceTurns(claim, claim.sourceTurnIds, turns);
+}
+
+export function validateSourceTurns(
+  scope: { projectId: string; interviewId: string },
+  sourceTurnIds: readonly string[],
+  turns: readonly TurnRef[],
+): void {
+  if (sourceTurnIds.length === 0) {
     throw new EvidencePolicyError(
       "MISSING_SOURCE_TURNS",
       "An asserted claim must cite source turns",
     );
   }
-  if (new Set(claim.sourceTurnIds).size !== claim.sourceTurnIds.length) {
+  if (new Set(sourceTurnIds).size !== sourceTurnIds.length) {
     throw new EvidencePolicyError(
       "DUPLICATE_EVIDENCE",
       "Duplicate evidence references are not allowed",
     );
   }
-  for (const turnId of claim.sourceTurnIds) {
-    const turn = turns.find((candidate) => candidate.id === turnId);
+  for (const turnId of sourceTurnIds) {
+    const matches = turns.filter((candidate) => candidate.id === turnId);
+    if (matches.length > 1)
+      throw new EvidencePolicyError(
+        "AMBIGUOUS_SOURCE_TURN",
+        `Ambiguous source turn: ${turnId}`,
+      );
+    const rawTurn = matches[0];
+    const turn =
+      rawTurn &&
+      conversationTurnSchema
+        .pick({
+          id: true,
+          projectId: true,
+          interviewId: true,
+          finalTranscript: true,
+          role: true,
+          deliveryStatus: true,
+          interrupted: true,
+          interruptedAt: true,
+        })
+        .parse(rawTurn);
     if (!turn)
       throw new EvidencePolicyError(
         "MISSING_SOURCE_TURN",
         `Source turn not found: ${turnId}`,
+      );
+    if (turn.role !== "user")
+      throw new EvidencePolicyError(
+        "INELIGIBLE_SOURCE_ROLE",
+        `Source turn is not SME input: ${turnId}`,
       );
     if (!turn.finalTranscript)
       throw new EvidencePolicyError(
@@ -61,8 +113,8 @@ export function validateClaimEvidence(
         `Source turn is not a completed transcript: ${turnId}`,
       );
     if (
-      turn.projectId !== claim.projectId ||
-      turn.interviewId !== claim.interviewId
+      turn.projectId !== scope.projectId ||
+      turn.interviewId !== scope.interviewId
     ) {
       throw new EvidencePolicyError(
         "SOURCE_SCOPE_MISMATCH",
@@ -73,32 +125,93 @@ export function validateClaimEvidence(
 }
 
 export function validateArtifactClaimReferences(
-  artifact: ArtifactClaimRef,
-  claims: ClaimRef[],
+  artifact: Artifact,
+  claims: readonly ArtifactSourceClaim[],
+  context: {
+    turns: readonly TurnRef[];
+    gaps: readonly KnowledgeGap[];
+    contradictions: readonly PotentialContradiction[];
+  },
 ): void {
-  if (new Set(artifact.claimIds).size !== artifact.claimIds.length) {
-    throw new EvidencePolicyError(
-      "DUPLICATE_ARTIFACT_CLAIM",
-      "Duplicate artifact claim references are not allowed",
-    );
-  }
-  for (const claimId of artifact.claimIds) {
-    if (!claims.some((claim) => claim.id === claimId)) {
+  artifactSchema.parse(artifact);
+  for (const dependency of artifact.claimDependencies) {
+    const matches = claims.filter((claim) => claim.id === dependency.claimId);
+    if (matches.length !== 1)
       throw new EvidencePolicyError(
         "INVALID_CLAIM_REFERENCE",
-        `Artifact references unknown claim: ${claimId}`,
+        `Missing or ambiguous claim: ${dependency.claimId}`,
       );
+    const claim = matches[0];
+    if (
+      !claim ||
+      claim.projectId !== artifact.projectId ||
+      claim.interviewId !== artifact.interviewId
+    )
+      throw new EvidencePolicyError(
+        "CLAIM_SCOPE_MISMATCH",
+        `Claim outside artifact scope: ${dependency.claimId}`,
+      );
+    knowledgeClaimSchema.parse(claim);
+    validateClaimEvidence(claim, [...context.turns], claim.revision);
+  }
+  if (artifact.type === "interview_summary")
+    validateSourceTurns(artifact, artifact.sourceTurnIds, context.turns);
+  if (artifact.type === "knowledge_gap_report") {
+    for (const [ids, records] of [
+      [artifact.gapIds, context.gaps],
+      [artifact.contradictionIds, context.contradictions],
+    ] as const) {
+      if (new Set(ids).size !== ids.length)
+        throw new EvidencePolicyError(
+          "DUPLICATE_REFERENCE",
+          "Duplicate report reference",
+        );
+      for (const id of ids) {
+        const matches = records.filter((record) => record.id === id);
+        const record = matches[0];
+        if (
+          matches.length !== 1 ||
+          !record ||
+          record.projectId !== artifact.projectId ||
+          record.interviewId !== artifact.interviewId
+        )
+          throw new EvidencePolicyError(
+            "INVALID_REPORT_REFERENCE",
+            `Invalid report reference: ${id}`,
+          );
+      }
     }
   }
 }
 
 export function shouldMarkArtifactStale(
-  claimRevisionBefore: number,
-  claimRevisionAfter: number,
-  artifactVersion: number,
+  artifact: Artifact,
+  claims: readonly ArtifactSourceClaim[],
+  turns: readonly TurnRef[],
 ): boolean {
-  return (
-    claimRevisionAfter !== claimRevisionBefore ||
-    claimRevisionAfter > artifactVersion
-  );
+  if (artifact.staleness.stale || artifact.reviewStatus === "stale")
+    return true;
+  if (!artifactSchema.safeParse(artifact).success) return true;
+  return artifact.claimDependencies.some((dependency) => {
+    const matches = claims.filter((claim) => claim.id === dependency.claimId);
+    const claim = matches[0];
+    const invalid =
+      matches.length !== 1 ||
+      !claim ||
+      !knowledgeClaimSchema.safeParse(claim).success ||
+      claim.projectId !== artifact.projectId ||
+      claim.interviewId !== artifact.interviewId ||
+      claim.revision !== dependency.claimRevision ||
+      claim.reviewStatus === "rejected" ||
+      claim.superseded;
+    if (invalid || !claim) return true;
+    try {
+      validateClaimEvidence(claim, [...turns], claim.revision);
+      return false;
+    } catch (error) {
+      if (error instanceof EvidencePolicyError || error instanceof ZodError)
+        return true;
+      throw error;
+    }
+  });
 }

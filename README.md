@@ -21,6 +21,11 @@ M0 establishes the contract and engineering foundation. The API and web shell ru
 
 Contracts do not depend on application packages or provider SDKs. Model and provider data are untrusted proposals until validated by application code.
 
+Coverage calculation takes project/interview scope, assessments and eligible
+completed SME turns. Missing dimensions count as unexplored. Artifacts record
+claim revision snapshots separately from artifact versions; structural parsing
+must be followed by scoped reference validation.
+
 ## Prerequisites
 
 - Node.js 22
@@ -34,6 +39,8 @@ pnpm install --frozen-lockfile
 ```
 
 Copy `.env.example` to `.env` only for local overrides. Provider variables are optional in M0.
+Explicit API factory overrides use the same schema and defaults as environment
+loading, but do not merge with the process environment.
 
 ## Development
 

@@ -8,3 +8,7 @@ Rejected alternatives:
 
 - HTTP-only database clients: not suitable by themselves for interactive transaction boundaries.
 - MongoDB, Redis and graph/vector databases: outside the confirmed architecture.
+
+M0-R01 retains this proposal. Its scoped ports and revision-snapshot contracts
+are provider-independent; transaction-capable driver selection and actual
+database constraints remain M3 decisions and are not verified here.

@@ -1,5 +1,10 @@
 # M0 — Foundation and Contracts
 
+**Remediation in progress:** M0-R01 changes public contracts and corrects
+defects in this original report. See
+[M0-R01 remediation](M0-R01-domain-contract-hardening.md) for current status;
+the original readiness assessment below is not independent acceptance.
+
 ## Effective baseline
 
 - Planning baseline and latest fetched `main`: `e8e2fe4461f9139fdbabab43f520f8ba391e72c4`

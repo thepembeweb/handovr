@@ -29,15 +29,9 @@ export const allowedTransitions: Record<
   readonly InterviewStatus[]
 > = {
   created: ["connecting", "awaiting_consent", "cancelled", "failed"],
-  connecting: [
-    "awaiting_consent",
-    "active",
-    "failed",
-    "cancelled",
-    "interrupted",
-  ],
+  connecting: ["awaiting_consent", "failed", "cancelled", "interrupted"],
   awaiting_consent: ["active", "cancelled", "failed", "interrupted"],
-  active: ["completed", "interrupted", "processing", "failed", "cancelled"],
+  active: ["completed", "interrupted", "failed", "cancelled"],
   completed: ["processing"],
   interrupted: ["processing", "failed", "cancelled"],
   processing: ["review_ready", "failed"],
@@ -58,9 +52,23 @@ export function validateTransition(
 ): LifecycleResult {
   if (
     from === to &&
-    ["completed", "failed", "cancelled", "review_ready"].includes(from)
+    [
+      "completed",
+      "interrupted",
+      "failed",
+      "cancelled",
+      "review_ready",
+    ].includes(from)
   ) {
     return { allowed: true, code: "TERMINAL_DUPLICATE" };
+  }
+  if (
+    (from === "processing" &&
+      ["completed", "interrupted", "cancelled"].includes(to)) ||
+    (from === "review_ready" &&
+      ["completed", "interrupted", "cancelled", "failed"].includes(to))
+  ) {
+    return { allowed: false, code: "TERMINAL_DUPLICATE" };
   }
   if (to === "active" && !consentGranted) {
     return { allowed: false, code: "CONSENT_REQUIRED" };
@@ -69,4 +77,26 @@ export function validateTransition(
     return { allowed: true, code: "OK" };
   }
   return { allowed: false, code: "INVALID_TRANSITION" };
+}
+
+export function validateTerminalNotification(
+  current: InterviewStatus,
+  notification: "completed" | "interrupted" | "failed" | "cancelled",
+): { action: "close" | "ignore" | "reject"; code: LifecycleResult["code"] } {
+  if (
+    [
+      "processing",
+      "review_ready",
+      "completed",
+      "interrupted",
+      "failed",
+      "cancelled",
+    ].includes(current)
+  ) {
+    return { action: "ignore", code: "TERMINAL_DUPLICATE" };
+  }
+  const result = validateTransition(current, notification);
+  return result.allowed
+    ? { action: "close", code: result.code }
+    : { action: "reject", code: result.code };
 }

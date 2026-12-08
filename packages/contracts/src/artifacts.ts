@@ -7,12 +7,28 @@ export const reviewStatusSchema = z.enum([
   "stale",
   "rejected",
 ]);
-export const artifactBaseSchema = z.object({
+export const supportSchema = z.enum(["direct", "inferred", "unknown"]);
+export const artifactClaimDependencySchema = z
+  .object({
+    claimId: domainIdSchema,
+    claimRevision: revisionSchema,
+  })
+  .strict();
+export type ArtifactClaimDependency = z.infer<
+  typeof artifactClaimDependencySchema
+>;
+
+const supportFields = {
+  support: supportSchema,
+  sourceClaimIds: z.array(domainIdSchema),
+};
+const text = z.string().trim().min(1);
+const artifactBaseSchema = z.object({
   id: domainIdSchema,
   projectId: domainIdSchema,
   interviewId: domainIdSchema,
   version: revisionSchema,
-  sourceClaimIds: z.array(domainIdSchema),
+  claimDependencies: z.array(artifactClaimDependencySchema),
   reviewStatus: reviewStatusSchema,
   generation: z.object({
     model: z.string().optional(),
@@ -27,90 +43,187 @@ export const artifactBaseSchema = z.object({
   createdAt: timestampSchema,
   updatedAt: timestampSchema,
 });
-
-export const knowledgeDocumentArtifactSchema = artifactBaseSchema.extend({
+const sectionSchema = z
+  .object({
+    content: text,
+    uncertainty: z.string().optional(),
+    sourceClaimIds: z.array(domainIdSchema),
+    support: z.enum(["direct", "inferred"]),
+  })
+  .strict();
+const knowledgeDocumentArtifactSchema = artifactBaseSchema.extend({
   type: z.literal("knowledge_document"),
-  content: z.string().min(1),
-  inferredSections: z.array(z.string()).default([]),
+  sections: z.array(sectionSchema).min(1),
 });
-export const businessRulesArtifactSchema = artifactBaseSchema.extend({
+const businessRulesArtifactSchema = artifactBaseSchema.extend({
   type: z.literal("business_rules"),
   rules: z.array(
-    z.object({
-      id: domainIdSchema,
-      statement: z.string(),
-      sourceClaimIds: z.array(domainIdSchema).min(1),
-      executable: z.literal(false),
-      support: z.enum(["direct", "inferred"]),
-    }),
+    z
+      .object({
+        id: domainIdSchema,
+        conditions: z.array(text),
+        obligation: text,
+        thresholds: z.array(
+          z.object({ value: z.number(), unit: text }).strict(),
+        ),
+        exceptions: z.array(text),
+        executable: z.literal(false),
+        ...supportFields,
+      })
+      .strict(),
   ),
 });
-export const workflowArtifactSchema = artifactBaseSchema.extend({
+const workflowArtifactSchema = artifactBaseSchema.extend({
   type: z.literal("process_workflow"),
   nodes: z.array(
-    z.object({
-      id: domainIdSchema,
-      label: z.string(),
-      kind: z.enum([
-        "activity",
-        "actor",
-        "decision",
-        "unknown",
-        "start",
-        "end",
-      ]),
-      sourceClaimIds: z.array(domainIdSchema),
-      support: z.enum(["direct", "inferred", "unknown"]),
-    }),
+    z
+      .object({
+        id: domainIdSchema,
+        label: text,
+        kind: z.enum([
+          "activity",
+          "actor",
+          "decision",
+          "unknown",
+          "start",
+          "end",
+        ]),
+        ...supportFields,
+      })
+      .strict(),
   ),
   edges: z.array(
-    z.object({
-      id: domainIdSchema,
-      from: domainIdSchema,
-      to: domainIdSchema,
-      condition: z.string().optional(),
-      sourceClaimIds: z.array(domainIdSchema),
-    }),
+    z
+      .object({
+        id: domainIdSchema,
+        from: domainIdSchema,
+        to: domainIdSchema,
+        condition: z.string().optional(),
+        ...supportFields,
+      })
+      .strict(),
   ),
   unknownBranches: z.array(
-    z.object({ nodeId: domainIdSchema, description: z.string() }),
+    z.object({ nodeId: domainIdSchema, description: text }).strict(),
   ),
 });
-export const knowledgeGraphArtifactSchema = artifactBaseSchema.extend({
+const knowledgeGraphArtifactSchema = artifactBaseSchema.extend({
   type: z.literal("knowledge_graph"),
   nodes: z.array(
-    z.object({
-      id: domainIdSchema,
-      label: z.string(),
-      sourceClaimIds: z.array(domainIdSchema),
-    }),
+    z.object({ id: domainIdSchema, label: text, ...supportFields }).strict(),
   ),
   edges: z.array(
-    z.object({
-      id: domainIdSchema,
-      from: domainIdSchema,
-      to: domainIdSchema,
-      sourceClaimIds: z.array(domainIdSchema),
-    }),
+    z
+      .object({
+        id: domainIdSchema,
+        from: domainIdSchema,
+        to: domainIdSchema,
+        label: text,
+        ...supportFields,
+      })
+      .strict(),
   ),
 });
-export const gapReportArtifactSchema = artifactBaseSchema.extend({
+const gapReportArtifactSchema = artifactBaseSchema.extend({
   type: z.literal("knowledge_gap_report"),
   gapIds: z.array(domainIdSchema),
   contradictionIds: z.array(domainIdSchema),
 });
-export const interviewSummaryArtifactSchema = artifactBaseSchema.extend({
+const interviewSummaryArtifactSchema = artifactBaseSchema.extend({
   type: z.literal("interview_summary"),
-  content: z.string().min(1),
+  sections: z.array(sectionSchema).min(1),
   sourceTurnIds: z.array(domainIdSchema).min(1),
 });
 
-export const artifactSchema = z.discriminatedUnion("type", [
-  knowledgeDocumentArtifactSchema,
-  businessRulesArtifactSchema,
-  workflowArtifactSchema,
-  knowledgeGraphArtifactSchema,
-  gapReportArtifactSchema,
-  interviewSummaryArtifactSchema,
+export const artifactProposalSchema = z.discriminatedUnion("type", [
+  knowledgeDocumentArtifactSchema.pick({ type: true, sections: true }).strict(),
+  businessRulesArtifactSchema.pick({ type: true, rules: true }).strict(),
+  workflowArtifactSchema
+    .pick({ type: true, nodes: true, edges: true, unknownBranches: true })
+    .strict(),
+  knowledgeGraphArtifactSchema
+    .pick({ type: true, nodes: true, edges: true })
+    .strict(),
+  gapReportArtifactSchema
+    .pick({ type: true, gapIds: true, contradictionIds: true })
+    .strict(),
+  interviewSummaryArtifactSchema
+    .pick({ type: true, sections: true, sourceTurnIds: true })
+    .strict(),
 ]);
+export type ArtifactProposal = z.infer<typeof artifactProposalSchema>;
+
+export const artifactSchema = z
+  .discriminatedUnion("type", [
+    knowledgeDocumentArtifactSchema,
+    businessRulesArtifactSchema,
+    workflowArtifactSchema,
+    knowledgeGraphArtifactSchema,
+    gapReportArtifactSchema,
+    interviewSummaryArtifactSchema,
+  ])
+  .superRefine((artifact, ctx) => {
+    const issue = (message: string) =>
+      ctx.addIssue({ code: z.ZodIssueCode.custom, message });
+    const dependencies = artifact.claimDependencies.map((item) => item.claimId);
+    if (new Set(dependencies).size !== dependencies.length)
+      issue("Duplicate claim dependency");
+    const elements =
+      artifact.type === "business_rules"
+        ? artifact.rules
+        : artifact.type === "process_workflow" ||
+            artifact.type === "knowledge_graph"
+          ? [...artifact.nodes, ...artifact.edges]
+          : artifact.type === "knowledge_document" ||
+              artifact.type === "interview_summary"
+            ? artifact.sections
+            : [];
+    for (const element of elements) {
+      if (
+        new Set(element.sourceClaimIds).size !== element.sourceClaimIds.length
+      )
+        issue("Duplicate element claim reference");
+      if (
+        (element.support === "direct" || element.support === "inferred") &&
+        element.sourceClaimIds.length === 0
+      )
+        issue("Direct and inferred content requires supporting claims");
+      if (element.support === "unknown" && element.sourceClaimIds.length !== 0)
+        issue("Unknown content cannot assert claim support");
+      for (const id of element.sourceClaimIds)
+        if (!dependencies.includes(id)) issue(`Missing dependency: ${id}`);
+    }
+    if (artifact.type !== "knowledge_gap_report") {
+      const referenced = new Set(
+        elements.flatMap((element) => element.sourceClaimIds),
+      );
+      for (const id of dependencies)
+        if (!referenced.has(id)) issue(`Unused dependency: ${id}`);
+    }
+    if (
+      artifact.type === "process_workflow" ||
+      artifact.type === "knowledge_graph"
+    ) {
+      const nodeIds = artifact.nodes.map((node) => node.id);
+      const edgeIds = artifact.edges.map((edge) => edge.id);
+      if (new Set(nodeIds).size !== nodeIds.length) issue("Duplicate node");
+      if (new Set(edgeIds).size !== edgeIds.length) issue("Duplicate edge");
+      for (const edge of artifact.edges)
+        if (!nodeIds.includes(edge.from) || !nodeIds.includes(edge.to))
+          issue("Dangling edge");
+      if (artifact.type === "process_workflow") {
+        for (const branch of artifact.unknownBranches)
+          if (!nodeIds.includes(branch.nodeId)) issue("Invalid unknown branch");
+        for (const node of artifact.nodes) {
+          if (
+            (node.kind === "start" ||
+              node.kind === "end" ||
+              node.kind === "unknown") &&
+            node.support !== "unknown"
+          )
+            issue("Structural or unknown nodes must be marked unknown");
+        }
+      }
+    }
+  });
 export type Artifact = z.infer<typeof artifactSchema>;
