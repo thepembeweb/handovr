@@ -1,0 +1,97 @@
+@import "tailwindcss";
+
+:root {
+  font-family: Inter, system-ui, sans-serif;
+  color: #162033;
+  background: #f5f7fb;
+}
+* {
+  box-sizing: border-box;
+}
+body {
+  margin: 0;
+}
+.app-shell {
+  min-height: 100vh;
+  display: grid;
+  grid-template-columns: 240px 1fr;
+}
+aside {
+  background: #101828;
+  color: white;
+  padding: 28px 20px;
+}
+.brand {
+  font-size: 28px;
+  font-weight: 800;
+  margin-bottom: 36px;
+}
+nav {
+  display: grid;
+  gap: 8px;
+}
+nav a {
+  color: #cbd5e1;
+  text-decoration: none;
+  padding: 10px 12px;
+  border-radius: 8px;
+}
+nav a.active,
+nav a:hover {
+  background: #24324a;
+  color: white;
+}
+main {
+  padding: 44px;
+}
+header p {
+  color: #667085;
+  margin: 0 0 8px;
+}
+header h1 {
+  margin: 0 0 28px;
+  font-size: 36px;
+}
+.status-card {
+  background: white;
+  border: 1px solid #e4e7ec;
+  border-radius: 12px;
+  padding: 18px;
+  display: grid;
+  gap: 6px;
+}
+.status-card strong {
+  font-size: 22px;
+}
+.status-card span {
+  color: #667085;
+}
+.capability-grid {
+  display: grid;
+  grid-template-columns: repeat(3, 1fr);
+  gap: 16px;
+  margin-top: 24px;
+}
+.capability-grid article {
+  background: white;
+  border: 1px solid #e4e7ec;
+  border-radius: 12px;
+  padding: 20px;
+}
+.capability-grid h2 {
+  margin-top: 0;
+}
+@media (max-width: 800px) {
+  .app-shell {
+    grid-template-columns: 1fr;
+  }
+  aside {
+    min-height: auto;
+  }
+  nav {
+    grid-template-columns: repeat(2, 1fr);
+  }
+  .capability-grid {
+    grid-template-columns: 1fr;
+  }
+}
