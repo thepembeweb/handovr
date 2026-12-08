@@ -12,7 +12,7 @@ import {
 } from "../src/voice/jobs.js";
 import type { ModelResult, VoiceModel } from "../src/voice/model.js";
 import { migrateVoice } from "../src/voice/operators.js";
-import { openVoicePool } from "../src/voice/postgres.js";
+import { openVoicePool, transaction } from "../src/voice/postgres.js";
 import { canonicalStreamUrl } from "../src/voice/protocol.js";
 import { streamPath } from "../src/voice/settings.js";
 import { VoiceStore } from "../src/voice/store.js";
@@ -99,6 +99,15 @@ run("M1 real PostgreSQL and local WebSocket integration", () => {
     );
     return result.rows[0];
   }
+
+  it("applies timeout settings only within a PostgreSQL transaction", async () => {
+    const read =
+      "SELECT current_setting('statement_timeout') AS statement, current_setting('lock_timeout') AS lock";
+    const baseline = (await pool.query(read)).rows;
+    const scoped = await transaction(pool, (client) => client.query(read));
+    expect(scoped.rows).toEqual([{ statement: "3s", lock: "1500ms" }]);
+    expect((await pool.query(read)).rows).toEqual(baseline);
+  });
 
   it("applies the migration and enforces scoped participant references", async () => {
     const invite = await repository.createSyntheticInterview(

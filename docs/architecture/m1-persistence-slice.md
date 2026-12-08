@@ -1,6 +1,6 @@
 # M1 PostgreSQL persistence
 
-`apps/api/migrations/001_voice.sql` owns the isolated `handovr_m1` schema. The operator migration uses a direct TLS connection and a transaction with a migration lock. Runtime uses a TLS-verified pooled Neon endpoint. PostgreSQL must support interactive transactions for row locks and related writes. The `pg` Node driver and scoped, parameterized SQL implement this slice directly. M3 can consolidate the schema and migration ownership when it introduces the full repositories and preferred ORM.
+`apps/api/migrations/001_voice.sql` owns the isolated `handovr_m1` schema. The operator migration uses a direct TLS connection and a transaction with a migration lock. Timeouts are transaction-local so they work through Neon PgBouncer and do not bleed into later transactions. Runtime uses a TLS-verified pooled Neon endpoint. PostgreSQL must support interactive transactions for row locks and related writes. The `pg` Node driver and scoped, parameterized SQL implement this slice directly. M3 can consolidate the schema and migration ownership when it introduces the full repositories and preferred ORM.
 
 - Projects and participants are synthetic. Scope is enforced using composed keys and scoped foreign keys. Each interview stores its canonical lifecycle and consent record with an optimistic revision.
 - Calls initiate one short-lived Gather sequence. A twelve-digit code has six random selector digits and six random verifier digits. The database retains a keyed selector and a separate HMAC-SHA256 verifier, never plaintext digits. The server secret is required to test guesses offline. Both the call and the invitation enforce up to five unsuccessful attempts. The Gather challenge rotates after a processed attempt. Duplicate callbacks are fenced by that challenge and the call row. Invitation use and CallSid binding are committed in one transaction.
@@ -12,3 +12,4 @@ M2 can consume eligible turns through the accepted evidence boundaries. M3 owns 
 
 - [Neon pooled connections and transaction mode](https://neon.com/docs/connect/connection-pooling)
 - [Neon serverless driver and transaction options](https://neon.com/docs/serverless/serverless-driver)
+- [Neon startup parameter restrictions](https://neon.com/docs/connect/connection-errors#unsupported-startup-parameter)

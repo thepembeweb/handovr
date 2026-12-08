@@ -1,19 +1,23 @@
 import { randomUUID, timingSafeEqual } from "node:crypto";
 import type { FastifyInstance } from "fastify";
 import type { Pool } from "pg";
+import { transaction } from "./postgres.js";
 
 export const dispatchPath = "/api/internal/voice-dispatch";
 
 export async function enqueueDemoJob(pool: Pool) {
   const id = randomUUID();
-  await pool.query("INSERT INTO handovr_m1.jobs (id) VALUES ($1)", [id]);
+  await transaction(pool, (client) =>
+    client.query("INSERT INTO handovr_m1.jobs (id) VALUES ($1)", [id]),
+  );
   return id;
 }
 
 export async function claimDemoJob(pool: Pool) {
   const token = randomUUID();
-  const result = await pool.query<{ id: string }>(
-    `
+  const result = await transaction(pool, (client) =>
+    client.query<{ id: string }>(
+      `
     WITH candidate AS (
       SELECT id FROM handovr_m1.jobs
       WHERE completed_at IS NULL AND attempt < 3
@@ -24,7 +28,8 @@ export async function claimDemoJob(pool: Pool) {
     SET attempt = attempt + 1, lease_token = $1, lease_until = clock_timestamp() + interval '30 seconds'
     FROM candidate WHERE job.id = candidate.id RETURNING job.id
   `,
-    [token],
+      [token],
+    ),
   );
   const job = result.rows[0];
   return job ? { ...job, token } : undefined;
@@ -34,12 +39,14 @@ export async function completeDemoJob(
   pool: Pool,
   job: { id: string; token: string },
 ) {
-  const result = await pool.query(
-    `
+  const result = await transaction(pool, (client) =>
+    client.query(
+      `
     UPDATE handovr_m1.jobs SET completed_at = clock_timestamp()
     WHERE id = $1 AND lease_token = $2 AND lease_until > clock_timestamp() AND completed_at IS NULL
   `,
-    [job.id, job.token],
+      [job.id, job.token],
+    ),
   );
   return result.rowCount === 1;
 }
