@@ -12,6 +12,9 @@ import {
 } from "@handovr/contracts";
 import {
   calculateCoverage,
+  prepareValidatedTurnChanges,
+  readValidatedTurnApplication,
+  validateArtifactAdmission,
   validateArtifactClaimReferences,
   validateClaimEvidence,
 } from "@handovr/discovery";
@@ -48,5 +51,49 @@ describe("synthetic supplier fixture", () => {
       claims.map((claim) => ({ ...claim, superseded: false })),
       { turns, gaps, contradictions: [contradiction] },
     );
+    validateArtifactAdmission(
+      artifact,
+      claims.map((claim) => ({ ...claim, superseded: false })),
+      { turns, gaps, contradictions: [contradiction] },
+    );
+    const command = prepareValidatedTurnChanges(
+      {
+        newClaims: [
+          {
+            proposalRef: "proposal:sap",
+            type: "control",
+            statement: "Finance checks SAP for duplicates.",
+            sourceTurnIds: ["turn:002"],
+            confidence: 0.9,
+          },
+        ],
+        confirmedClaimIds: [],
+        potentialContradictions: [],
+        newGaps: [],
+        resolvedGaps: [],
+        coverageUpdates: [],
+        proposedNextAction: "continue",
+        spokenResponse: "Continue.",
+      },
+      {
+        project,
+        interview,
+        currentTurnId: "turn:003",
+        idempotencyKey: "fixture:application",
+        turns,
+        claims,
+        gaps,
+        contradictions: [contradiction],
+        discovery,
+      },
+      {
+        now: () => "2026-12-08T09:04:00Z",
+        generateId: (prefix) => `${prefix}:fixture-new`,
+      },
+    );
+    expect(
+      readValidatedTurnApplication(command).input.changes.discovery
+        .coverageScore,
+    ).toBe(7.5);
   });
 });

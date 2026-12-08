@@ -1,7 +1,13 @@
 import { describe, expect, it } from "vitest";
-import { artifactSchema, type Artifact } from "@handovr/contracts";
+import {
+  artifactSchema,
+  knowledgeClaimSchema,
+  type Artifact,
+} from "@handovr/contracts";
 import {
   shouldMarkArtifactStale,
+  validateArtifactAdmission,
+  inspectHistoricalArtifact,
   validateArtifactClaimReferences,
   type ArtifactSourceClaim,
 } from "../src/evidence.js";
@@ -75,6 +81,90 @@ describe("artifact structure and scope", () => {
     expect(() =>
       validateArtifactClaimReferences(parse(workflow), [claim], ctx),
     ).not.toThrow();
+  });
+
+  describe("new artifact admission", () => {
+    it("accepts a current draft and preserves historical snapshots", () => {
+      const artifact = parse(workflow);
+      expect(() =>
+        validateArtifactAdmission(artifact, [claim], ctx),
+      ).not.toThrow();
+      const changed = { ...claim, revision: 6 };
+      expect(() =>
+        validateArtifactClaimReferences(artifact, [changed], ctx),
+      ).not.toThrow();
+      expect(() =>
+        validateArtifactAdmission(artifact, [changed], ctx),
+      ).toThrow();
+      expect(shouldMarkArtifactStale(artifact, [changed], ctx.turns)).toBe(
+        true,
+      );
+      expect(inspectHistoricalArtifact(artifact, [changed], ctx)).toMatchObject(
+        {
+          stale: true,
+          dependencies: [
+            {
+              claimId: claim.id,
+              recordedRevision: 5,
+              currentRevision: 6,
+              status: "stale",
+            },
+          ],
+        },
+      );
+      expect(
+        inspectHistoricalArtifact(artifact, [], ctx).dependencies[0]?.status,
+      ).toBe("unavailable");
+      expect(artifact.claimDependencies[0]?.claimRevision).toBe(5);
+    });
+    it.each([
+      ["older", [{ ...claim, revision: 6 }]],
+      ["newer", [{ ...claim, revision: 4 }]],
+      ["missing", []],
+      ["rejected", [{ ...claim, reviewStatus: "rejected" as const }]],
+      ["superseded", [{ ...claim, superseded: true }]],
+      ["project", [{ ...claim, projectId: "project:other" }]],
+      ["interview", [{ ...claim, interviewId: "interview:other" }]],
+      ["ambiguous", [claim, claim]],
+    ])("rejects %s dependency and marks it stale", (_label, claims) => {
+      const artifact = parse(workflow);
+      expect(() => validateArtifactAdmission(artifact, claims, ctx)).toThrow();
+      expect(shouldMarkArtifactStale(artifact, claims, ctx.turns)).toBe(true);
+    });
+    it("rejects invalid evidence, reviewed state, and one invalid dependency among several", () => {
+      const artifact = parse(workflow);
+      const withoutSupersessionState = knowledgeClaimSchema.parse(claim);
+      expect(() =>
+        // @ts-expect-error Runtime admission must reject missing authoritative supersession state.
+        validateArtifactAdmission(artifact, [withoutSupersessionState], ctx),
+      ).toThrow();
+      expect(() =>
+        validateArtifactAdmission(artifact, [claim], { ...ctx, turns: [] }),
+      ).toThrow();
+      expect(() =>
+        validateArtifactAdmission(
+          parse({ ...workflow, reviewStatus: "reviewed" }),
+          [claim],
+          ctx,
+        ),
+      ).toThrow();
+      const second = { ...claim, id: "claim:two", revision: 3 };
+      const multiple = parse({
+        ...workflow,
+        claimDependencies: [
+          ...base.claimDependencies,
+          { claimId: second.id, claimRevision: 3 },
+        ],
+        nodes: [{ ...node, sourceClaimIds: ["claim:one", "claim:two"] }],
+      });
+      expect(() =>
+        validateArtifactAdmission(
+          multiple,
+          [claim, { ...second, revision: 4 }],
+          ctx,
+        ),
+      ).toThrow();
+    });
   });
   it("rejects unsupported direct nodes and edges", () => {
     expect(

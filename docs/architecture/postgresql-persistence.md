@@ -59,3 +59,58 @@ Job claim and completion use durable rows, atomic leases, attempt limits and
 conditional fenced updates. A lost or expired lease cannot complete a job.
 No permanent process is required. These rules describe future M3 enforcement;
 no database implementation exists in M0.
+
+## M0-R02 application and admission boundaries
+
+```text
+Untrusted model output
+        |
+        v
+Strict proposal parsing
+        |
+        v
+Authoritative context validation
+        |
+        v
+Deterministic state preparation
+        |
+        v
+Validated application command
+        |
+        v
+Atomic repository boundary (M3, not implemented)
+```
+
+`prepareValidatedTurnChanges` owns command issuance. It parses proposals,
+checks scoped source turns and references, resolves response-local proposal
+IDs, assigns new IDs, revision zero, draft/open states and trusted timestamps,
+and recalculates coverage. Existing coverage scores are replaced. A proposed
+conversational confirmation remains uncommitted; it never approves a claim.
+Structural source eligibility does not establish semantic support.
+
+The issued command stores a private cloned snapshot, returns copies on read,
+and rejects construction without its module-private issuer. The repository
+must use `readValidatedTurnApplication` and must not accept a parsed
+`ApplyTurnChangesInput` as proof. Serialized or reconstructed objects are not
+issued commands; reload trusted context and prepare again after serialization.
+
+M3 must enforce all preconditions inside one transaction, including scope,
+interview and discovery revisions, immutable current/source turn snapshots,
+claim and gap revisions, contradiction state, idempotency, entity state,
+generated ID uniqueness and scoped foreign keys. Recheck evidence and
+coverage in the transaction; `validateTurnApplicationPreconditions` is a
+pure preflight, not a transaction, lock or durable idempotency mechanism.
+Reject stale commands. Compare the complete locked contradiction records.
+
+Artifact proposals undergo shared shape and graph/support validation, but
+proposal-local node and edge IDs are not authoritative persisted entity IDs.
+Before a new candidate becomes current, M4/M3 must call
+`validateArtifactAdmission` using trusted records and recheck its exact claim
+revision snapshots, scope, eligibility, uniqueness and initial draft/current
+state in the persistence transaction. Draft, approved, edited and
+clarification-requested claims are eligible if otherwise valid; rejected and
+superseded claims are not. Artifact versions remain separate from claim
+revisions. `inspectHistoricalArtifact` preserves snapshots and reports stale or
+unavailable dependencies; it cannot reconstruct prior claim content from the
+latest record. Read authorization remains a separate application concern.
+No artifact creation repository is implemented in M0.

@@ -17,7 +17,6 @@ import {
   type JobClaimInput,
   type JobCompletionInput,
   type PersistFinalTurnInput,
-  type ApplyTurnChangesInput,
   type ClaimReviewInput,
   type TurnChanges,
   interviewSchema,
@@ -30,6 +29,7 @@ import {
   executionEventSchema,
   claimReviewAuditEventSchema,
 } from "@handovr/contracts";
+import type { ValidatedTurnApplication } from "./turn-application.js";
 
 type Interview = z.infer<typeof interviewSchema>;
 type Invitation = z.infer<typeof invitationSchema>;
@@ -115,7 +115,7 @@ export interface ConversationTurnRepository {
 }
 export interface ClaimRepository {
   applyTurnChanges(
-    input: ApplyTurnChangesInput,
+    input: ValidatedTurnApplication,
   ): Promise<OperationResult<TurnChanges>>;
   reviewAndInvalidate(input: ClaimReviewInput): Promise<
     OperationResult<{

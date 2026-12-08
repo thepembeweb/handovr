@@ -26,6 +26,13 @@ completed SME turns. Missing dimensions count as unexplored. Artifacts record
 claim revision snapshots separately from artifact versions; structural parsing
 must be followed by scoped reference validation.
 
+Turn proposals require `prepareValidatedTurnChanges` with trusted scoped
+context; parsed operation DTOs are not validated commands. Repositories must
+read the issued command and recheck its preconditions inside the future atomic
+transaction. New artifact candidates require `validateArtifactAdmission`;
+`inspectHistoricalArtifact` reports stale or unavailable dependencies without
+replacing recorded revisions. Neither policy establishes semantic truth.
+
 ## Prerequisites
 
 - Node.js 22

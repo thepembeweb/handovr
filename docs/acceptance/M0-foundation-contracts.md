@@ -4,6 +4,8 @@
 defects in this original report. See
 [M0-R01 remediation](M0-R01-domain-contract-hardening.md) for current status;
 the original readiness assessment below is not independent acceptance.
+The subsequent [M0-R02 report](M0-R02-authoritative-boundary-artifact-admission.md)
+records the additional authoritative application and artifact admission work.
 
 ## Effective baseline
 

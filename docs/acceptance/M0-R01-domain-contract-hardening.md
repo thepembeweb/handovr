@@ -9,6 +9,11 @@
 
 ## Traceability
 
+This table records the original M0-R01 assessment, including the then-open
+M0-007. The subsequent
+[M0-R02 report](M0-R02-authoritative-boundary-artifact-admission.md) records
+the follow-up and its current review status; it does not erase this history.
+
 | Finding | Resolution                                                                                                   | Source files                                                                                                                   | Regression tests                                                                                                          | Status                                                                                  |
 | ------- | ------------------------------------------------------------------------------------------------------------ | ------------------------------------------------------------------------------------------------------------------------------ | ------------------------------------------------------------------------------------------------------------------------- | --------------------------------------------------------------------------------------- |
 | M0-001  | Missing dimensions count as unexplored; frozen canonical profile                                             | `packages/discovery/src/coverage.ts`, `profile.ts`                                                                             | `packages/discovery/tests/discovery.test.ts`: business process coverage                                                   | Implemented; final CI pending                                                           |

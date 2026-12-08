@@ -4,12 +4,13 @@ import {
   knowledgeClaimSchema,
   revisionSchema,
   type Artifact,
+  type ArtifactClaimDependency,
   type ConversationTurn,
   type KnowledgeClaim,
   type KnowledgeGap,
   type PotentialContradiction,
 } from "@handovr/contracts";
-import { ZodError } from "zod";
+import { z, ZodError } from "zod";
 
 export class EvidencePolicyError extends Error {
   constructor(
@@ -39,6 +40,14 @@ export interface ClaimRef {
   revision: number;
 }
 export type ArtifactSourceClaim = KnowledgeClaim & { superseded: boolean };
+const artifactSourceClaimSchema = knowledgeClaimSchema.extend({
+  superseded: z.boolean(),
+});
+export interface ArtifactReferenceContext {
+  turns: readonly TurnRef[];
+  gaps: readonly KnowledgeGap[];
+  contradictions: readonly PotentialContradiction[];
+}
 
 export function validateClaimEvidence(
   claim: ClaimRef,
@@ -127,11 +136,7 @@ export function validateSourceTurns(
 export function validateArtifactClaimReferences(
   artifact: Artifact,
   claims: readonly ArtifactSourceClaim[],
-  context: {
-    turns: readonly TurnRef[];
-    gaps: readonly KnowledgeGap[];
-    contradictions: readonly PotentialContradiction[];
-  },
+  context: ArtifactReferenceContext,
 ): void {
   artifactSchema.parse(artifact);
   for (const dependency of artifact.claimDependencies) {
@@ -151,9 +156,16 @@ export function validateArtifactClaimReferences(
         "CLAIM_SCOPE_MISMATCH",
         `Claim outside artifact scope: ${dependency.claimId}`,
       );
-    knowledgeClaimSchema.parse(claim);
+    artifactSourceClaimSchema.parse(claim);
     validateClaimEvidence(claim, [...context.turns], claim.revision);
   }
+  validateArtifactNonClaimReferences(artifact, context);
+}
+
+function validateArtifactNonClaimReferences(
+  artifact: Artifact,
+  context: ArtifactReferenceContext,
+): void {
   if (artifact.type === "interview_summary")
     validateSourceTurns(artifact, artifact.sourceTurnIds, context.turns);
   if (artifact.type === "knowledge_gap_report") {
@@ -184,6 +196,122 @@ export function validateArtifactClaimReferences(
   }
 }
 
+export interface HistoricalArtifactInspection {
+  dependencies: {
+    claimId: string;
+    recordedRevision: number;
+    currentRevision?: number;
+    status: "current" | "stale" | "unavailable";
+  }[];
+  stale: boolean;
+}
+
+export function inspectHistoricalArtifact(
+  artifact: Artifact,
+  claims: readonly ArtifactSourceClaim[],
+  context: ArtifactReferenceContext,
+): HistoricalArtifactInspection {
+  artifactSchema.parse(artifact);
+  validateArtifactNonClaimReferences(artifact, context);
+  const dependencies = artifact.claimDependencies.map((dependency) => {
+    const matches = claims.filter((claim) => claim.id === dependency.claimId);
+    if (matches.length > 1)
+      throw new EvidencePolicyError(
+        "INVALID_CLAIM_REFERENCE",
+        `Ambiguous claim: ${dependency.claimId}`,
+      );
+    const claim = matches[0];
+    if (!claim)
+      return {
+        claimId: dependency.claimId,
+        recordedRevision: dependency.claimRevision,
+        status: "unavailable" as const,
+      };
+    if (
+      claim.projectId !== artifact.projectId ||
+      claim.interviewId !== artifact.interviewId
+    )
+      throw new EvidencePolicyError(
+        "CLAIM_SCOPE_MISMATCH",
+        `Claim outside artifact scope: ${dependency.claimId}`,
+      );
+    let status: "current" | "stale" = "current";
+    try {
+      validateCurrentDependency(artifact, dependency, claims, context.turns);
+    } catch (error) {
+      if (!(error instanceof EvidencePolicyError || error instanceof ZodError))
+        throw error;
+      status = "stale";
+    }
+    return {
+      claimId: dependency.claimId,
+      recordedRevision: dependency.claimRevision,
+      currentRevision: claim.revision,
+      status,
+    };
+  });
+  return {
+    dependencies,
+    stale:
+      artifact.staleness.stale ||
+      artifact.reviewStatus === "stale" ||
+      dependencies.some((item) => item.status !== "current"),
+  };
+}
+
+function validateCurrentDependency(
+  artifact: Artifact,
+  dependency: ArtifactClaimDependency,
+  claims: readonly ArtifactSourceClaim[],
+  turns: readonly TurnRef[],
+): void {
+  const matches = claims.filter((claim) => claim.id === dependency.claimId);
+  const claim = matches[0];
+  if (matches.length !== 1 || !claim)
+    throw new EvidencePolicyError(
+      "INVALID_CLAIM_REFERENCE",
+      `Missing or ambiguous claim: ${dependency.claimId}`,
+    );
+  artifactSourceClaimSchema.parse(claim);
+  if (
+    claim.projectId !== artifact.projectId ||
+    claim.interviewId !== artifact.interviewId
+  )
+    throw new EvidencePolicyError(
+      "CLAIM_SCOPE_MISMATCH",
+      `Claim outside artifact scope: ${dependency.claimId}`,
+    );
+  if (claim.reviewStatus === "rejected" || claim.superseded)
+    throw new EvidencePolicyError(
+      "INELIGIBLE_CLAIM",
+      `Ineligible claim: ${dependency.claimId}`,
+    );
+  validateClaimEvidence(claim, [...turns], dependency.claimRevision);
+}
+
+export function validateArtifactAdmission(
+  artifact: Artifact,
+  claims: readonly ArtifactSourceClaim[],
+  context: ArtifactReferenceContext,
+): void {
+  validateArtifactClaimReferences(artifact, claims, context);
+  if (
+    artifact.version < 1 ||
+    artifact.reviewStatus !== "draft" ||
+    artifact.staleness.stale ||
+    artifact.staleness.reason !== undefined ||
+    artifact.staleness.detectedAt !== undefined ||
+    artifact.generation.generatedAt !== artifact.createdAt ||
+    artifact.updatedAt !== artifact.createdAt
+  )
+    throw new EvidencePolicyError(
+      "INVALID_ARTIFACT_INITIAL_STATE",
+      "A new artifact must be a current draft with consistent generation metadata",
+    );
+  for (const dependency of artifact.claimDependencies)
+    validateCurrentDependency(artifact, dependency, claims, context.turns);
+}
+
 export function shouldMarkArtifactStale(
   artifact: Artifact,
   claims: readonly ArtifactSourceClaim[],
@@ -193,20 +321,8 @@ export function shouldMarkArtifactStale(
     return true;
   if (!artifactSchema.safeParse(artifact).success) return true;
   return artifact.claimDependencies.some((dependency) => {
-    const matches = claims.filter((claim) => claim.id === dependency.claimId);
-    const claim = matches[0];
-    const invalid =
-      matches.length !== 1 ||
-      !claim ||
-      !knowledgeClaimSchema.safeParse(claim).success ||
-      claim.projectId !== artifact.projectId ||
-      claim.interviewId !== artifact.interviewId ||
-      claim.revision !== dependency.claimRevision ||
-      claim.reviewStatus === "rejected" ||
-      claim.superseded;
-    if (invalid || !claim) return true;
     try {
-      validateClaimEvidence(claim, [...turns], claim.revision);
+      validateCurrentDependency(artifact, dependency, claims, turns);
       return false;
     } catch (error) {
       if (error instanceof EvidencePolicyError || error instanceof ZodError)

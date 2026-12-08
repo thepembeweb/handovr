@@ -135,7 +135,7 @@ const interviewSummaryArtifactSchema = artifactBaseSchema.extend({
   sourceTurnIds: z.array(domainIdSchema).min(1),
 });
 
-export const artifactProposalSchema = z.discriminatedUnion("type", [
+const artifactProposalShape = z.discriminatedUnion("type", [
   knowledgeDocumentArtifactSchema.pick({ type: true, sections: true }).strict(),
   businessRulesArtifactSchema.pick({ type: true, rules: true }).strict(),
   workflowArtifactSchema
@@ -151,79 +151,103 @@ export const artifactProposalSchema = z.discriminatedUnion("type", [
     .pick({ type: true, sections: true, sourceTurnIds: true })
     .strict(),
 ]);
-export type ArtifactProposal = z.infer<typeof artifactProposalSchema>;
 
-export const artifactSchema = z
-  .discriminatedUnion("type", [
-    knowledgeDocumentArtifactSchema,
-    businessRulesArtifactSchema,
-    workflowArtifactSchema,
-    knowledgeGraphArtifactSchema,
-    gapReportArtifactSchema,
-    interviewSummaryArtifactSchema,
-  ])
-  .superRefine((artifact, ctx) => {
-    const issue = (message: string) =>
-      ctx.addIssue({ code: z.ZodIssueCode.custom, message });
-    const dependencies = artifact.claimDependencies.map((item) => item.claimId);
-    if (new Set(dependencies).size !== dependencies.length)
-      issue("Duplicate claim dependency");
-    const elements =
-      artifact.type === "business_rules"
-        ? artifact.rules
-        : artifact.type === "process_workflow" ||
-            artifact.type === "knowledge_graph"
-          ? [...artifact.nodes, ...artifact.edges]
-          : artifact.type === "knowledge_document" ||
-              artifact.type === "interview_summary"
-            ? artifact.sections
-            : [];
-    for (const element of elements) {
-      if (
-        new Set(element.sourceClaimIds).size !== element.sourceClaimIds.length
-      )
-        issue("Duplicate element claim reference");
-      if (
-        (element.support === "direct" || element.support === "inferred") &&
-        element.sourceClaimIds.length === 0
-      )
-        issue("Direct and inferred content requires supporting claims");
-      if (element.support === "unknown" && element.sourceClaimIds.length !== 0)
-        issue("Unknown content cannot assert claim support");
-      for (const id of element.sourceClaimIds)
-        if (!dependencies.includes(id)) issue(`Missing dependency: ${id}`);
-    }
-    if (artifact.type !== "knowledge_gap_report") {
-      const referenced = new Set(
-        elements.flatMap((element) => element.sourceClaimIds),
-      );
-      for (const id of dependencies)
-        if (!referenced.has(id)) issue(`Unused dependency: ${id}`);
-    }
+const artifactShape = z.discriminatedUnion("type", [
+  knowledgeDocumentArtifactSchema,
+  businessRulesArtifactSchema,
+  workflowArtifactSchema,
+  knowledgeGraphArtifactSchema,
+  gapReportArtifactSchema,
+  interviewSummaryArtifactSchema,
+]);
+
+type ArtifactContent = z.infer<typeof artifactProposalShape>;
+
+function validateArtifactStructure(
+  artifact: ArtifactContent,
+  ctx: z.RefinementCtx,
+): void {
+  const issue = (message: string) =>
+    ctx.addIssue({ code: z.ZodIssueCode.custom, message });
+  const elements =
+    artifact.type === "business_rules"
+      ? artifact.rules
+      : artifact.type === "process_workflow" ||
+          artifact.type === "knowledge_graph"
+        ? [...artifact.nodes, ...artifact.edges]
+        : artifact.type === "knowledge_document" ||
+            artifact.type === "interview_summary"
+          ? artifact.sections
+          : [];
+  for (const element of elements) {
+    if (new Set(element.sourceClaimIds).size !== element.sourceClaimIds.length)
+      issue("Duplicate element claim reference");
     if (
-      artifact.type === "process_workflow" ||
-      artifact.type === "knowledge_graph"
-    ) {
-      const nodeIds = artifact.nodes.map((node) => node.id);
-      const edgeIds = artifact.edges.map((edge) => edge.id);
-      if (new Set(nodeIds).size !== nodeIds.length) issue("Duplicate node");
-      if (new Set(edgeIds).size !== edgeIds.length) issue("Duplicate edge");
-      for (const edge of artifact.edges)
-        if (!nodeIds.includes(edge.from) || !nodeIds.includes(edge.to))
-          issue("Dangling edge");
-      if (artifact.type === "process_workflow") {
-        for (const branch of artifact.unknownBranches)
-          if (!nodeIds.includes(branch.nodeId)) issue("Invalid unknown branch");
-        for (const node of artifact.nodes) {
-          if (
-            (node.kind === "start" ||
-              node.kind === "end" ||
-              node.kind === "unknown") &&
-            node.support !== "unknown"
-          )
-            issue("Structural or unknown nodes must be marked unknown");
-        }
+      (element.support === "direct" || element.support === "inferred") &&
+      element.sourceClaimIds.length === 0
+    )
+      issue("Direct and inferred content requires supporting claims");
+    if (element.support === "unknown" && element.sourceClaimIds.length !== 0)
+      issue("Unknown content cannot assert claim support");
+  }
+  if (
+    artifact.type === "process_workflow" ||
+    artifact.type === "knowledge_graph"
+  ) {
+    const nodeIds = artifact.nodes.map((node) => node.id);
+    const edgeIds = artifact.edges.map((edge) => edge.id);
+    if (new Set(nodeIds).size !== nodeIds.length) issue("Duplicate node");
+    if (new Set(edgeIds).size !== edgeIds.length) issue("Duplicate edge");
+    for (const edge of artifact.edges)
+      if (!nodeIds.includes(edge.from) || !nodeIds.includes(edge.to))
+        issue("Dangling edge");
+    if (artifact.type === "process_workflow") {
+      for (const branch of artifact.unknownBranches)
+        if (!nodeIds.includes(branch.nodeId)) issue("Invalid unknown branch");
+      for (const node of artifact.nodes) {
+        if (
+          (node.kind === "start" ||
+            node.kind === "end" ||
+            node.kind === "unknown") &&
+          node.support !== "unknown"
+        )
+          issue("Structural or unknown nodes must be marked unknown");
       }
     }
-  });
+  }
+}
+
+export const artifactProposalSchema = artifactProposalShape.superRefine(
+  validateArtifactStructure,
+);
+export type ArtifactProposal = z.infer<typeof artifactProposalSchema>;
+
+export const artifactSchema = artifactShape.superRefine((artifact, ctx) => {
+  validateArtifactStructure(artifact, ctx);
+  const issue = (message: string) =>
+    ctx.addIssue({ code: z.ZodIssueCode.custom, message });
+  const dependencies = artifact.claimDependencies.map((item) => item.claimId);
+  if (new Set(dependencies).size !== dependencies.length)
+    issue("Duplicate claim dependency");
+  const elements =
+    artifact.type === "business_rules"
+      ? artifact.rules
+      : artifact.type === "process_workflow" ||
+          artifact.type === "knowledge_graph"
+        ? [...artifact.nodes, ...artifact.edges]
+        : artifact.type === "knowledge_document" ||
+            artifact.type === "interview_summary"
+          ? artifact.sections
+          : [];
+  for (const element of elements)
+    for (const id of element.sourceClaimIds)
+      if (!dependencies.includes(id)) issue(`Missing dependency: ${id}`);
+  if (artifact.type !== "knowledge_gap_report") {
+    const referenced = new Set(
+      elements.flatMap((element) => element.sourceClaimIds),
+    );
+    for (const id of dependencies)
+      if (!referenced.has(id)) issue(`Unused dependency: ${id}`);
+  }
+});
 export type Artifact = z.infer<typeof artifactSchema>;
