@@ -2,16 +2,16 @@ import { randomUUID } from "node:crypto";
 import { once } from "node:events";
 import { setTimeout as delay } from "node:timers/promises";
 import { readFile } from "node:fs/promises";
+import { request as httpRequest } from "node:http";
 import type { AddressInfo } from "node:net";
 import { Pool, type PoolClient, type QueryResult } from "pg";
+import Fastify from "fastify";
 import { afterAll, beforeAll, describe, expect, it, vi } from "vitest";
 import { WebSocket } from "ws";
 import {
   artifactSchema,
   type AnalyzeTurnResult,
   type KnowledgeClaim,
-  type JobClaimInput,
-  type JobCompletionInput,
   type Artifact,
 } from "@handovr/contracts";
 import {
@@ -44,7 +44,10 @@ import {
   emptyArtifactSynthesis,
   prepareArtifactBatch,
 } from "../src/discovery/artifact-preparation.js";
-import { generationDispatchPath } from "../src/discovery/generation-dispatch.js";
+import {
+  addGenerationDispatch,
+  generationDispatchPath,
+} from "../src/discovery/generation-dispatch.js";
 import { PostgresDiscoveryRepository } from "../src/discovery/postgres-adapter.js";
 import { readQuestionControl } from "../src/discovery/questions.js";
 import {
@@ -75,14 +78,7 @@ import {
   signedForm,
 } from "./voice-fixtures.js";
 
-class HistoricalM3GenerationFixtures extends PostgresGenerationJobs {
-  override claim(input: JobClaimInput) {
-    return this.claimHistoricalFixture(input);
-  }
-  publishFixture(input: JobCompletionInput, artifacts: readonly Artifact[]) {
-    return this.completeHistoricalFixture(input, artifacts);
-  }
-}
+import { HistoricalM3GenerationFixtures } from "./historical-m3-generation-fixtures.js";
 
 const url = process.env.M1_TEST_DATABASE_URL;
 const run = url ? describe : describe.skip;
@@ -960,6 +956,9 @@ run("M3 disposable PostgreSQL persistence", () => {
     };
     const attacks = [
       forged((batch) => {
+        batch[5] = structuredClone(batch[0]!);
+      }),
+      forged((batch) => {
         batch[0]!.id = "artifact:forged";
       }),
       forged((batch) => {
@@ -1742,6 +1741,184 @@ run("M3 disposable PostgreSQL persistence", () => {
       ).rowCount,
     ).toBe(1);
   }, 14000);
+
+  it("keeps the reduced writer out of the production repository runtime", async () => {
+    const { active, id, claim } = await m4Source();
+    const repo = new PostgresGenerationJobs(pool, active);
+    const authority = lease(id);
+    value(await repo.claim(authority));
+    const raw = completion(id, authority.leaseToken);
+    const fixture = fixtureArtifact(active, claim);
+    const erasedPrivateMethod: unknown = Reflect.get(repo, "publish");
+    if (typeof erasedPrivateMethod === "function")
+      await Reflect.apply(erasedPrivateMethod, repo, [
+        raw,
+        {
+          kind: "artifact",
+          digest: "0".repeat(64),
+          records: () => [fixture],
+        },
+      ]);
+    expect(await m4Artifacts(active)).toEqual([]);
+    expect(
+      await repo.reconcileCompletion(raw, {} as PreparedArtifactBatch),
+    ).toEqual({
+      ok: false,
+      code: "invalid_state",
+    });
+    expect(Reflect.has(repo, "run")).toBe(false);
+    expect(Reflect.has(repo, "claimHistoricalFixture")).toBe(false);
+    expect(Reflect.has(repo, "completeHistoricalFixture")).toBe(false);
+    expect(typeof erasedPrivateMethod).toBe("undefined");
+  });
+
+  it("does not enter the adapter when database lease time cannot preserve the completion reserve", async () => {
+    const { active, id, candidate } = await m4Source();
+    const model = m4Model();
+    const generate = vi.fn(model.generate);
+    const currentTime = Date.now.bind(Date);
+    // The application clock requests an absolute expiry that is only ten
+    // seconds in the database's future, although the worker sees 120 seconds.
+    const skew = vi
+      .spyOn(Date, "now")
+      .mockImplementation(() => currentTime() - 110_000);
+    try {
+      await generateOneArtifactJob(pool, { ...model, generate }, candidate);
+    } finally {
+      skew.mockRestore();
+    }
+    expect(generate).not.toHaveBeenCalled();
+    expect(await m4Artifacts(active)).toEqual([]);
+    expect(
+      await new PostgresGenerationJobs(second, active).readExecution(id),
+    ).toMatchObject([{ invocation_entered_at: null }]);
+  });
+
+  it("resamples database lease authority before durably entering synthesis", async () => {
+    const { active, id, candidate } = await m4Source();
+    const model = m4Model();
+    const generate = vi.fn(model.generate);
+    let loaded = false;
+    let shortened = false;
+    const restore = interceptGenerationSql(pool, async (sql, submit) => {
+      const result = await submit();
+      if (sql.includes("AND status = 'leased' AND lease_token = $4"))
+        loaded = true;
+      if (sql === "COMMIT" && loaded && !shortened) {
+        await second.query(
+          "UPDATE handovr_m1.generation_jobs SET lease_until=clock_timestamp()+interval '5 seconds' WHERE id=$1",
+          [id],
+        );
+        shortened = true;
+      }
+      return result;
+    });
+    try {
+      expect(
+        await generateOneArtifactJob(pool, { ...model, generate }, candidate),
+      ).toEqual({
+        status: "failed",
+      });
+    } finally {
+      restore();
+    }
+    expect(shortened).toBe(true);
+    expect(generate).not.toHaveBeenCalled();
+    expect(await m4Artifacts(active)).toEqual([]);
+    expect(
+      await new PostgresGenerationJobs(second, active).readExecution(id),
+    ).toMatchObject([
+      { invocation_entered_at: null, trace: { actualInvocations: 0 } },
+    ]);
+  });
+
+  it("charges time spent in request hooks to the dispatch worker budget", async () => {
+    const app = Fastify();
+    app.addHook("onRequest", async () => {
+      await delay(80);
+    });
+    const model = m4Model();
+    const generate = vi.fn(model.generate);
+    const routePool = openVoicePool(databaseUrl);
+    addGenerationDispatch(
+      app,
+      routePool,
+      config.CRON_SECRET,
+      { ...model, generate },
+      { deadlineMs: 30 },
+    );
+    let checkouts = 0;
+    routePool.on("acquire", () => {
+      checkouts += 1;
+    });
+    try {
+      const response = await app.inject({
+        method: "POST",
+        url: generationDispatchPath,
+        headers: { authorization: "Bearer " + config.CRON_SECRET },
+      });
+      expect(response.statusCode).toBe(200);
+      expect(response.json()).toEqual({ status: "budget_exhausted" });
+      expect(checkouts).toBe(0);
+      expect(generate).not.toHaveBeenCalled();
+    } finally {
+      await app.close();
+      await routePool.end();
+    }
+  });
+
+  it("rejects body framing before waiting for a dispatch payload", async () => {
+    const model = m4Model();
+    const generate = vi.fn(model.generate);
+    const app = await buildApp(
+      {
+        NODE_ENV: "test",
+        LOG_LEVEL: "silent",
+        voice: {
+          ...config,
+          DATABASE_URL: databaseUrl,
+          VOICE_DISCOVERY_MODE: "durable",
+          ARTIFACT_GENERATION_ENABLED: "true",
+        },
+      },
+      undefined,
+      undefined,
+      undefined,
+      { ...model, generate },
+    );
+    try {
+      await app.listen({ host: "127.0.0.1", port: 0 });
+      const address = app.server.address() as AddressInfo;
+      const response = await new Promise<number | undefined>(
+        (resolve, reject) => {
+          const req = httpRequest(
+            {
+              host: "127.0.0.1",
+              port: address.port,
+              path: generationDispatchPath,
+              method: "POST",
+              headers: {
+                authorization: "Bearer " + config.CRON_SECRET,
+                "content-type": "application/json",
+                "content-length": "1",
+              },
+              signal: AbortSignal.timeout(1_000),
+            },
+            (response) => {
+              response.resume();
+              resolve(response.statusCode);
+            },
+          );
+          req.on("error", reject);
+          req.flushHeaders();
+        },
+      );
+      expect(response).toBe(400);
+      expect(generate).not.toHaveBeenCalled();
+    } finally {
+      await app.close();
+    }
+  });
 
   it("protects M4 dispatch and returns only bounded job status", async () => {
     const { active } = await m4Source();

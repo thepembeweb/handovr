@@ -6,7 +6,6 @@ import {
   qualifyGenerationSource,
 } from "./generation-qualification.js";
 import {
-  artifactSchema,
   domainIdSchema,
   revisionSchema,
   userContextSchema,
@@ -19,7 +18,6 @@ import {
   type OperationFailure,
 } from "@handovr/contracts";
 import {
-  validateArtifactAdmission,
   EvidencePolicyError,
   type JobRepository,
   type OperationResult,
@@ -32,9 +30,13 @@ import {
   type VoiceTransaction,
 } from "../voice/postgres.js";
 import { remainingMs, type VoiceDeadline } from "../voice/deadline.js";
-import { generationDbBudget } from "./generation-budget.js";
 import {
-  canonicalArtifactDigest,
+  generationDbBudget,
+  minimumProviderWindowMs,
+} from "./generation-budget.js";
+import { artifactLimits } from "./artifact-context.js";
+import { artifactKinds } from "./artifact-preparation.js";
+import {
   issuedArtifactBatch,
   revalidateArtifactBatch,
   type PreparedArtifactBatch,
@@ -294,12 +296,18 @@ export type GenerationInput = Awaited<ReturnType<typeof generationInput>>;
 export class PostgresGenerationJobs
   implements Pick<JobRepository, "claim" | "fail">
 {
-  constructor(
-    private readonly pool: Pool,
-    private readonly scope: Scope,
-  ) {}
+  readonly #pool: Pool;
+  readonly #scope: Scope;
 
-  private async run<T>(
+  constructor(pool: Pool, scope: Scope) {
+    this.#pool = pool;
+    this.#scope = {
+      projectId: scope.projectId,
+      interviewId: scope.interviewId,
+    };
+  }
+
+  async #run<T>(
     id: string,
     work: (
       client: VoiceTransaction,
@@ -314,16 +322,16 @@ export class PostgresGenerationJobs
     const workerLockLimit =
       cappedByWorker && remainingMs(operationDeadline) <= 1500;
     return transaction(
-      this.pool,
+      this.#pool,
       async (client) => {
-        const state = await lockInterview(client, this.scope);
+        const state = await lockInterview(client, this.#scope);
         if (!state) return failure("not_found");
         const {
           rows: [row],
         } = await client.query<JobRow>(
           `SELECT *, clock_timestamp() AS now FROM handovr_m1.generation_jobs
           WHERE project_id = $1 AND interview_id = $2 AND id = $3 FOR UPDATE`,
-          [...scopeValues(this.scope), id],
+          [...scopeValues(this.#scope), id],
         );
         if (!row) return failure("not_found");
         const readableHistory =
@@ -370,7 +378,7 @@ export class PostgresGenerationJobs
 
   async readExecution(jobId: string) {
     return transaction(
-      this.pool,
+      this.#pool,
       async (client) => {
         const { rows } = await client.query<{
           status: Job["status"];
@@ -391,7 +399,7 @@ export class PostgresGenerationJobs
         WHERE j.project_id=$1 AND j.interview_id=$2 AND j.id=$3
           AND i.withdrawn_at IS NULL AND i.state->>'consentStatus'='granted'
         ORDER BY a.attempt`,
-          [...scopeValues(this.scope), jobId],
+          [...scopeValues(this.#scope), jobId],
         );
         return rows.map(({ trace, ...row }) => ({
           ...row,
@@ -404,7 +412,7 @@ export class PostgresGenerationJobs
 
   async listRegenerationRequirements() {
     return transaction(
-      this.pool,
+      this.#pool,
       async (client) => {
         const { rows } = await client.query<{
           discovery_revision: number;
@@ -424,7 +432,7 @@ export class PostgresGenerationJobs
             authorized_job_id, authorized_by, authorized_at
           FROM handovr_m1.generation_requirements WHERE project_id = $1 AND interview_id = $2
           ORDER BY review_revision DESC LIMIT 100`,
-          scopeValues(this.scope),
+          scopeValues(this.#scope),
         );
         return rows;
       },
@@ -440,14 +448,14 @@ export class PostgresGenerationJobs
     if (
       !parsed.success ||
       parsed.data.actor.role !== "knowledge_manager" ||
-      !parsed.data.actor.projectIds.includes(this.scope.projectId)
+      !parsed.data.actor.projectIds.includes(this.#scope.projectId)
     )
       return failure("scope_mismatch");
     const input = parsed.data;
     return transaction<OperationResult<{ jobId: string }>>(
-      this.pool,
+      this.#pool,
       async (client) => {
-        const state = await lockInterview(client, this.scope);
+        const state = await lockInterview(client, this.#scope);
         if (!state) return failure("not_found");
         if (
           state.row.withdrawn_at ||
@@ -457,7 +465,7 @@ export class PostgresGenerationJobs
         if (state.row.review_revision !== input.reviewRevision)
           return failure("revision_conflict");
         const bind = [
-          ...scopeValues(this.scope),
+          ...scopeValues(this.#scope),
           input.discoveryRevision,
           input.reviewRevision,
         ];
@@ -502,7 +510,7 @@ export class PostgresGenerationJobs
           return failure("invalid_state");
         const { rowCount: active } = await client.query(
           "SELECT 1 FROM handovr_m1.generation_jobs WHERE project_id=$1 AND interview_id=$2 AND status IN ('pending','leased') LIMIT 1",
-          scopeValues(this.scope),
+          scopeValues(this.#scope),
         );
         if (active) return failure("duplicate");
 
@@ -548,27 +556,12 @@ export class PostgresGenerationJobs
   async claim(
     raw: JobClaimInput,
     deadline?: VoiceDeadline,
-  ): Promise<OperationResult<Job>> {
-    return this.claimJob(raw, "artifact", deadline);
-  }
-
-  protected async claimHistoricalFixture(
-    raw: JobClaimInput,
-  ): Promise<OperationResult<Job>> {
-    if (process.env.NODE_ENV !== "test") return failure("invalid_state");
-    return this.claimJob(raw, "fixture");
-  }
-
-  private async claimJob(
-    raw: JobClaimInput,
-    mode: "artifact" | "fixture",
-    deadline?: VoiceDeadline,
-  ): Promise<OperationResult<Job>> {
+  ): Promise<OperationResult<Job & { leaseRemainingMs: number }>> {
     const parsed = jobClaimInputSchema.safeParse(raw);
     if (!parsed.success || parsed.data.type !== "generate_artifacts")
       return failure("invalid_state");
     const input = parsed.data;
-    return this.run(
+    return this.#run(
       input.jobId,
       async (client, row) => {
         if (row.status !== "pending" && row.status !== "leased")
@@ -587,7 +580,7 @@ export class PostgresGenerationJobs
           row.lease_token === input.leaseToken
         )
           return failure("lease_lost");
-        const scope = [...scopeValues(this.scope), row.id];
+        const scope = [...scopeValues(this.#scope), row.id];
         if (row.status === "leased") {
           const uncertain = await client.query(
             `UPDATE handovr_m1.generation_job_attempts SET trace = trace || '{"outcome":"invocation_unconfirmed"}'::jsonb
@@ -615,20 +608,31 @@ export class PostgresGenerationJobs
         }
         const {
           rows: [claimed],
-        } = await client.query<JobRow>(
+        } = await client.query<JobRow & { lease_remaining_ms: number }>(
           `UPDATE handovr_m1.generation_jobs SET status = 'leased', attempt = attempt + 1, lease_owner = $4,
-          lease_token = $5, lease_until = $6, updated_at = clock_timestamp()
-          WHERE project_id = $1 AND interview_id = $2 AND id = $3 AND $6::timestamptz > clock_timestamp() RETURNING *`,
-          [...scope, input.leaseOwner, input.leaseToken, leaseUntil],
+          lease_token = $5, lease_until = least($6::timestamptz, clock_timestamp() + ($7::integer * interval '1 millisecond')),
+          updated_at = clock_timestamp()
+          WHERE project_id = $1 AND interview_id = $2 AND id = $3 AND $6::timestamptz > clock_timestamp()
+          RETURNING *, greatest(0, floor(extract(epoch FROM (lease_until - clock_timestamp())) * 1000))::integer AS lease_remaining_ms`,
+          [
+            ...scope,
+            input.leaseOwner,
+            input.leaseToken,
+            leaseUntil,
+            artifactLimits.leaseMs,
+          ],
         );
         if (!claimed) return failure("lease_lost");
         const attempt = await client.query(
           `INSERT INTO handovr_m1.generation_job_attempts (project_id, interview_id, job_id, attempt, lease_token, artifact_worker)
-          VALUES ($1,$2,$3,$4,$5,$6) ON CONFLICT (lease_token) DO NOTHING`,
-          [...scope, claimed.attempt, input.leaseToken, mode === "artifact"],
+          VALUES ($1,$2,$3,$4,$5,true) ON CONFLICT (lease_token) DO NOTHING`,
+          [...scope, claimed.attempt, input.leaseToken],
         );
         if (!attempt.rowCount) throw leaseExpiredDuringCompletion;
-        return success(canonicalJob(claimed));
+        return success({
+          ...canonicalJob(claimed),
+          leaseRemainingMs: claimed.lease_remaining_ms,
+        });
       },
       deadline,
     );
@@ -639,15 +643,15 @@ export class PostgresGenerationJobs
     token: string,
     deadline?: VoiceDeadline,
   ): Promise<OperationResult<GenerationInput>> {
-    return this.run(
+    return this.#run(
       jobId,
       async (client, job, state) => {
         if (!ownsLease(job, token)) return failure("lease_lost");
-        const source = await generationInput(client, this.scope, state, job);
+        const source = await generationInput(client, this.#scope, state, job);
         const live = await client.query(
           `SELECT 1 FROM handovr_m1.generation_jobs WHERE project_id = $1 AND interview_id = $2 AND id = $3
           AND status = 'leased' AND lease_token = $4 AND lease_until > clock_timestamp()`,
-          [...scopeValues(this.scope), job.id, token],
+          [...scopeValues(this.#scope), job.id, token],
         );
         return live.rowCount ? success(source) : failure("lease_lost");
       },
@@ -656,7 +660,7 @@ export class PostgresGenerationJobs
   }
 
   async checkAuthority(jobId: string, token: string, deadline?: VoiceDeadline) {
-    return this.run(
+    return this.#run(
       jobId,
       async (_client, job) =>
         ownsLease(job, token) ? success(undefined) : failure("lease_lost"),
@@ -671,11 +675,13 @@ export class PostgresGenerationJobs
     deadline?: VoiceDeadline,
   ) {
     const metadata = generationTraceSchema.parse(trace);
-    return this.run(
+    return this.#run(
       jobId,
       async (client, job) => {
         if (!ownsLease(job, token)) return failure("lease_lost");
-        const result = await client.query(
+        const {
+          rows: [admitted],
+        } = await client.query<{ lease_remaining_ms: number }>(
           `UPDATE handovr_m1.generation_job_attempts a
         SET invocation_entered_at=clock_timestamp(), trace=trace || $5::jsonb
         FROM handovr_m1.generation_jobs j JOIN handovr_m1.generation_sources s
@@ -684,10 +690,20 @@ export class PostgresGenerationJobs
           AND s.source_sequence=j.source_sequence
         WHERE a.project_id=$1 AND a.interview_id=$2 AND a.job_id=$3 AND a.lease_token=$4
           AND a.project_id=j.project_id AND a.interview_id=j.interview_id AND a.job_id=j.id
-          AND a.artifact_worker AND a.invocation_entered_at IS NULL AND j.lease_until > clock_timestamp()`,
-          [...scopeValues(this.scope), jobId, token, metadata],
+          AND a.artifact_worker AND a.invocation_entered_at IS NULL
+          AND j.lease_until > clock_timestamp() + ($6::integer * interval '1 millisecond')
+        RETURNING greatest(0, floor(extract(epoch FROM (j.lease_until - clock_timestamp())) * 1000))::integer AS lease_remaining_ms`,
+          [
+            ...scopeValues(this.#scope),
+            jobId,
+            token,
+            metadata,
+            artifactLimits.completionReserveMs + minimumProviderWindowMs,
+          ],
         );
-        return result.rowCount ? success(undefined) : failure("lease_lost");
+        return admitted
+          ? success({ leaseRemainingMs: admitted.lease_remaining_ms })
+          : failure("lease_lost");
       },
       deadline,
     );
@@ -702,14 +718,14 @@ export class PostgresGenerationJobs
     const metadata = generationTraceSchema.parse(trace);
     // The original attempt can report redacted observations even after its lease is fenced.
     return transaction(
-      this.pool,
+      this.#pool,
       async (client) => {
         const result = await client.query(
           `UPDATE handovr_m1.generation_job_attempts
         SET trace=trace || CASE WHEN trace->>'publication'='committed' THEN $5::jsonb - 'publication' ELSE $5::jsonb END
         WHERE project_id=$1 AND interview_id=$2 AND job_id=$3 AND lease_token=$4
           AND artifact_worker`,
-          [...scopeValues(this.scope), jobId, token, metadata],
+          [...scopeValues(this.#scope), jobId, token, metadata],
         );
         return result.rowCount === 1;
       },
@@ -729,7 +745,7 @@ export class PostgresGenerationJobs
       receipt.leaseToken !== input.leaseToken
     )
       return failure("invalid_state");
-    return this.run(
+    return this.#run(
       input.jobId,
       async (_client, job) => {
         if (job.lease_token !== input.leaseToken) return failure("lease_lost");
@@ -752,75 +768,27 @@ export class PostgresGenerationJobs
     batch: PreparedArtifactBatch,
     deadline?: VoiceDeadline,
   ): Promise<OperationResult<Job>> {
+    const parsed = jobCompletionInputSchema.safeParse(raw);
     const receipt = issuedArtifactBatch(batch);
     if (
-      !receipt ||
-      receipt.jobId !== raw.jobId ||
-      receipt.leaseToken !== raw.leaseToken
-    )
-      return failure("invalid_state");
-    return this.publish(
-      raw,
-      {
-        kind: "artifact",
-        digest: receipt.digest,
-        records: (source) => revalidateArtifactBatch(source, batch),
-      },
-      deadline,
-    );
-  }
-
-  protected async completeHistoricalFixture(
-    raw: JobCompletionInput,
-    artifacts: readonly Artifact[],
-  ): Promise<OperationResult<Job>> {
-    if (process.env.NODE_ENV !== "test") return failure("invalid_state");
-    const parsed = artifactSchema.array().min(1).max(6).safeParse(artifacts);
-    if (
       !parsed.success ||
-      parsed.data.some((artifact) => artifact.generation.source !== undefined)
+      !receipt ||
+      receipt.jobId !== parsed.data.jobId ||
+      receipt.leaseToken !== parsed.data.leaseToken
     )
       return failure("invalid_state");
-    if (
-      new Set(parsed.data.map(({ type }) => type)).size !== parsed.data.length
-    )
-      return failure("duplicate");
-    return this.publish(raw, {
-      kind: "fixture",
-      digest: canonicalArtifactDigest(parsed.data),
-      records: () => parsed.data,
-    });
-  }
-
-  private async publish(
-    raw: JobCompletionInput,
-    publication: {
-      kind: "artifact" | "fixture";
-      digest: string;
-      records: (source: GenerationInput) => Artifact[] | undefined;
-    },
-    deadline?: VoiceDeadline,
-  ): Promise<OperationResult<Job>> {
-    const parsed = jobCompletionInputSchema.safeParse(raw);
-    if (!parsed.success) return failure("invalid_state");
     const input = parsed.data;
-    const { digest } = publication;
-    return this.run(
+    const { digest } = receipt;
+    return this.#run(
       input.jobId,
       async (client, job, state) => {
         if (job.lease_token !== input.leaseToken) return failure("lease_lost");
-        const {
-          rows: [attempt],
-        } = await client.query<{ artifact_worker: boolean }>(
-          `SELECT artifact_worker FROM handovr_m1.generation_job_attempts
-        WHERE project_id=$1 AND interview_id=$2 AND job_id=$3 AND lease_token=$4`,
-          [...scopeValues(this.scope), job.id, input.leaseToken],
+        const attempt = await client.query(
+          `SELECT 1 FROM handovr_m1.generation_job_attempts
+            WHERE project_id=$1 AND interview_id=$2 AND job_id=$3 AND lease_token=$4 AND artifact_worker`,
+          [...scopeValues(this.#scope), job.id, input.leaseToken],
         );
-        if (
-          !attempt ||
-          attempt.artifact_worker !== (publication.kind === "artifact")
-        )
-          return failure("invalid_state");
+        if (!attempt.rowCount) return failure("invalid_state");
         if (job.status === "succeeded") {
           return job.completion_key === input.idempotencyKey &&
             job.completion_hash === digest
@@ -828,30 +796,24 @@ export class PostgresGenerationJobs
             : failure("duplicate");
         }
         if (!ownsLease(job, input.leaseToken)) return failure("lease_lost");
-        const source = await generationInput(client, this.scope, state, job);
-        const records = publication.records(source);
-        if (!records) return failure("invalid_state");
-        if (publication.kind === "fixture") {
-          for (const artifact of records) {
-            if (
-              artifact.projectId !== this.scope.projectId ||
-              artifact.interviewId !== this.scope.interviewId
-            )
-              return failure("scope_mismatch");
-            try {
-              validateArtifactAdmission(artifact, source.claims, source);
-            } catch {
-              return failure("invalid_state");
-            }
-          }
-        }
+        const source = await generationInput(client, this.#scope, state, job);
+        const records = revalidateArtifactBatch(source, batch);
+        if (
+          !records ||
+          records.length !== artifactKinds.length ||
+          artifactKinds.some(
+            (type) =>
+              records.filter((artifact) => artifact.type === type).length !== 1,
+          )
+        )
+          return failure("invalid_state");
 
         for (const artifact of records) {
           await client.query(
             `INSERT INTO handovr_m1.artifacts (project_id, interview_id, id, job_id, kind, version, status, payload)
             VALUES ($1,$2,$3,$4,$5,$6,'draft',$7)`,
             [
-              ...scopeValues(this.scope),
+              ...scopeValues(this.#scope),
               artifact.id,
               job.id,
               artifact.type,
@@ -864,7 +826,7 @@ export class PostgresGenerationJobs
             SELECT $1,$2,$3,reference."claimId",reference."claimRevision"
               FROM jsonb_to_recordset($4::jsonb) AS reference("claimId" text, "claimRevision" integer)`,
             [
-              ...scopeValues(this.scope),
+              ...scopeValues(this.#scope),
               artifact.id,
               JSON.stringify(artifact.claimDependencies),
             ],
@@ -878,7 +840,7 @@ export class PostgresGenerationJobs
           WHERE project_id = $1 AND interview_id = $2 AND id = $3 AND lease_token = $4 AND lease_until > clock_timestamp()
           RETURNING *`,
           [
-            ...scopeValues(this.scope),
+            ...scopeValues(this.#scope),
             job.id,
             input.leaseToken,
             input.idempotencyKey,
@@ -886,12 +848,11 @@ export class PostgresGenerationJobs
           ],
         );
         if (!completed) throw leaseExpiredDuringCompletion;
-        if (attempt?.artifact_worker)
-          await client.query(
-            `UPDATE handovr_m1.generation_job_attempts SET trace=trace || '{"publication":"committed"}'::jsonb
+        await client.query(
+          `UPDATE handovr_m1.generation_job_attempts SET trace=trace || '{"publication":"committed"}'::jsonb
           WHERE project_id=$1 AND interview_id=$2 AND job_id=$3 AND lease_token=$4`,
-            [...scopeValues(this.scope), job.id, input.leaseToken],
-          );
+          [...scopeValues(this.#scope), job.id, input.leaseToken],
+        );
         return success(canonicalJob(completed));
       },
       deadline,
@@ -907,7 +868,7 @@ export class PostgresGenerationJobs
     if (!parsed.success || !["retryable", "permanent"].includes(classification))
       return failure("invalid_state");
     const input = parsed.data;
-    return this.run(
+    return this.#run(
       input.jobId,
       async (client, job) => {
         if (!ownsLease(job, input.leaseToken)) return failure("lease_lost");
@@ -923,7 +884,7 @@ export class PostgresGenerationJobs
           WHERE project_id = $1 AND interview_id = $2 AND id = $3 AND lease_token = $4 AND lease_until > clock_timestamp()
           RETURNING *`,
           [
-            ...scopeValues(this.scope),
+            ...scopeValues(this.#scope),
             job.id,
             input.leaseToken,
             retry ? "pending" : "failed",

@@ -152,6 +152,7 @@ export async function generateOneArtifactJob(
   const { id } = next;
   const token = randomUUID();
   const now = () => new Date().toISOString();
+  const claimStarted = performance.now();
   const claim = await jobs.claim(
     {
       jobId: id,
@@ -175,13 +176,11 @@ export async function generateOneArtifactJob(
           : "idle",
     } as const;
   }
-  const leaseExpiresAt = Date.parse(claim.value.leaseExpiresAt ?? "");
+  // Anchor PostgreSQL's sampled duration before sending the query so time
+  // spent acquiring locks or awaiting acknowledgement cannot extend authority.
   const execution = {
     ...deadline,
-    at: Math.min(
-      deadline.at,
-      performance.now() + Math.max(0, leaseExpiresAt - Date.now()),
-    ),
+    at: Math.min(deadline.at, claimStarted + claim.value.leaseRemainingMs),
   };
   const completion = {
     jobId: id,
@@ -254,6 +253,7 @@ export async function generateOneArtifactJob(
       observations = { ...observations, actualInvocations: 0 };
       return fail("budget_exhausted");
     }
+    const reservationStarted = performance.now();
     const begun = await jobs.beginInvocation(
       id,
       token,
@@ -264,11 +264,15 @@ export async function generateOneArtifactJob(
       observations = { ...observations, actualInvocations: 0 };
       return fail(begun.code);
     }
+    execution.at = Math.min(
+      execution.at,
+      reservationStarted + begun.value.leaseRemainingMs,
+    );
     const start = performance.now();
     const providerWindow = {
       ...execution,
       at: Math.min(
-        synthesisEndsAt,
+        execution.at - artifactLimits.completionReserveMs,
         start +
           Math.min(
             budget.providerMs ?? artifactLimits.providerMs,

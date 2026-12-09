@@ -21,14 +21,14 @@ import {
   permitsUnknownContent,
 } from "./artifact-unknown.js";
 
-export const artifactKinds = [
+export const artifactKinds = Object.freeze([
   "knowledge_document",
   "business_rules",
   "process_workflow",
   "knowledge_graph",
   "knowledge_gap_report",
   "interview_summary",
-] as const satisfies readonly Artifact["type"][];
+] as const satisfies readonly Artifact["type"][]);
 
 type Element = {
   support: "direct" | "inferred" | "unknown";

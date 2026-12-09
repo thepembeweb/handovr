@@ -270,6 +270,14 @@ async function durableInterview(url, signature) {
       await settings(new URL(relativePath + ".vc-config.json", root), "utf8"),
     );
     assert.equal(functionConfig.maxDuration, 120);
+    const dispatchBundle = await settings(
+      new URL(relativePath + "index.mjs", root),
+      "utf8",
+    );
+    assert.doesNotMatch(
+      dispatchBundle,
+      /\b(?:claimHistoricalFixture|completeHistoricalFixture|HistoricalM3GenerationFixtures)\b/,
+    );
     const { default: dispatchServer } = await import(
       new URL(relativePath + "index.mjs", root)
     );
