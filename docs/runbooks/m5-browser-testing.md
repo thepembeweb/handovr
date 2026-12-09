@@ -18,4 +18,4 @@ The browser signs in, creates a scoped project, adds an SME and issues a code. T
 
 The screenshot command accepts `STUDIO_SCREENSHOTS_DIR`. Set it to an absolute directory to retain the 14 synthetic screenshots. The invitation screenshot masks the code. Routine runs store screenshots under ignored Playwright test results. Keep credential-bearing browser storage, network captures, and raw invitation codes out of reports.
 
-Chromium is the tested browser. Cross-browser compatibility requires separate verification. The suite uses the local application API and PostgreSQL with scripted providers.
+CI uses the Ubuntu 24.04 runner with the locked Playwright version. Chromium is the tested browser. Cross-browser compatibility requires separate verification. The suite uses the local application API and PostgreSQL with scripted providers.
