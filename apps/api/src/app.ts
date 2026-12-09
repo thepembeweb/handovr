@@ -16,12 +16,19 @@ import type { CompletedTurnDiscovery } from "./discovery/voice-adapter.js";
 import type { DiscoveryAnalysisModel } from "@handovr/discovery/runtime";
 import { createDurableVoiceDiscovery } from "./discovery/durable-runtime.js";
 import { databaseBudget } from "./discovery/records.js";
+import {
+  addGenerationDispatch,
+  generationDispatchPath,
+} from "./discovery/generation-dispatch.js";
+import type { ArtifactGenerationModel } from "./discovery/artifact-context.js";
+import { openAiArtifactModel } from "./discovery/artifact-model-adapter.js";
 
 export async function buildApp(
   environmentInput?: Partial<Environment>,
   voiceModel?: VoiceModel,
   localDiscovery?: CompletedTurnDiscovery,
   localDurableModel?: DiscoveryAnalysisModel,
+  localArtifactModel?: ArtifactGenerationModel,
 ): Promise<FastifyInstance> {
   const environment = environmentInput
     ? environmentSchema.parse(environmentInput)
@@ -97,24 +104,31 @@ export async function buildApp(
   }));
 
   protectDispatch(app);
+  protectDispatch(app, generationDispatchPath, "POST");
   if (environment.voice) {
     const options = environment.voice;
     const pool = openVoicePool(options.DATABASE_URL);
     const durable = options.VOICE_DISCOVERY_MODE === "durable";
+    const generation = options.ARTIFACT_GENERATION_ENABLED === "true";
     if (durable) {
       try {
         const ready = await transaction(
           pool,
           (client) =>
             client.query(
-              "SELECT version FROM handovr_m1.migrations WHERE version = 5",
+              "SELECT version FROM handovr_m1.migrations WHERE version = $1",
+              [generation ? 6 : 5],
             ),
           databaseBudget(),
         );
         if (!ready.rowCount) throw new Error("Missing migration");
       } catch {
         await pool.end();
-        throw new Error("Durable voice requires the M3 PostgreSQL migrations");
+        throw new Error(
+          generation
+            ? "Artifact dispatch requires the M4 PostgreSQL migration"
+            : "Durable voice requires the M3 PostgreSQL migrations",
+        );
       }
     }
     const store = new VoiceStore(
@@ -142,6 +156,26 @@ export async function buildApp(
           : localDiscovery,
     );
     addDispatchRoute(app, pool, options.CRON_SECRET);
+    if (generation) {
+      const local =
+        environment.NODE_ENV === "production" ? undefined : localArtifactModel;
+      addGenerationDispatch(
+        app,
+        pool,
+        options.CRON_SECRET,
+        local ??
+          openAiArtifactModel({
+            apiKey: options.OPENAI_API_KEY,
+            timeoutMs: options.ARTIFACT_MODEL_TIMEOUT_MS,
+            outputTokens: options.ARTIFACT_MAX_OUTPUT_TOKENS,
+          }),
+        {
+          inputBytes: options.ARTIFACT_MAX_INPUT_BYTES,
+          deadlineMs: options.ARTIFACT_MAX_RUNTIME_MS,
+          providerMs: options.ARTIFACT_MODEL_TIMEOUT_MS,
+        },
+      );
+    }
     app.addHook("onClose", async () => pool.end());
   }
 

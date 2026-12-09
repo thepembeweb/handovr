@@ -11,7 +11,8 @@
     "test": "vitest run",
     "lint": "eslint src tests",
     "voice:operator": "node --env-file-if-exists=../../.env --import tsx src/voice/operators.ts",
-    "voice:vercel": "node scripts/build-vercel.mjs"
+    "voice:vercel": "node scripts/build-vercel.mjs",
+    "artifacts:evaluate": "node --import tsx tests/artifact-evaluation-cli.ts"
   },
   "dependencies": {
     "@handovr/contracts": "workspace:*",

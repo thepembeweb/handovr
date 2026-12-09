@@ -6,6 +6,7 @@ import {
   claimReviewAuditEventSchema,
   claimReviewInputSchema,
   knowledgeClaimSchema,
+  type Artifact,
   type ClaimReviewInput,
   type OperationFailure,
 } from "@handovr/contracts";
@@ -147,9 +148,12 @@ export class PostgresClaimReview
         );
         const { rows } = await client.query<{ id: string }>(
           `UPDATE handovr_m1.artifacts a SET status = 'stale', payload = a.payload || $4::jsonb
-          FROM handovr_m1.artifact_claims d WHERE d.project_id = $1 AND d.interview_id = $2 AND d.claim_id = $3
-            AND a.project_id = d.project_id AND a.interview_id = d.interview_id AND a.id = d.artifact_id
-            AND a.status <> 'stale' RETURNING a.id`,
+          WHERE a.project_id = $1 AND a.interview_id = $2 AND a.status <> 'stale'
+            AND (a.kind = 'knowledge_gap_report' AND a.payload->'generation' ? 'source'
+              OR EXISTS (
+                SELECT 1 FROM handovr_m1.artifact_claims d WHERE d.project_id = a.project_id
+                  AND d.interview_id = a.interview_id AND d.artifact_id = a.id AND d.claim_id = $3
+              )) RETURNING a.id`,
           [
             ...scope,
             claim.id,
@@ -191,6 +195,32 @@ export class PostgresClaimReview
 
 export class PostgresArtifacts implements ArtifactRepository {
   constructor(private readonly pool: Pool) {}
+
+  async history(
+    scope: Parameters<ArtifactRepository["find"]>[0],
+    kind: Artifact["type"],
+    beforeVersion = 2147483648,
+  ) {
+    return transaction(
+      this.pool,
+      async (client) => {
+        const { rows } = await client.query<{ payload: unknown }>(
+          `
+        SELECT a.payload FROM handovr_m1.artifacts a JOIN handovr_m1.interviews i
+          ON i.project_id = a.project_id AND i.id = a.interview_id
+        WHERE a.project_id=$1 AND a.interview_id=$2 AND a.kind=$3 AND a.version < $4::bigint
+          AND i.state->>'consentStatus' = 'granted' AND i.withdrawn_at IS NULL
+        ORDER BY a.version DESC LIMIT 20`,
+          [...scopeValues(scope), kind, beforeVersion],
+        );
+        return {
+          ok: true,
+          value: rows.map(({ payload }) => artifactSchema.parse(payload)),
+        } as const;
+      },
+      databaseBudget(),
+    ).catch(() => failure("persistence_failure"));
+  }
 
   async find(scope: Parameters<ArtifactRepository["find"]>[0], id: string) {
     return transaction(

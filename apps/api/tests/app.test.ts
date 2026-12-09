@@ -2,8 +2,39 @@ import { describe, expect, it } from "vitest";
 import { buildApp } from "../src/app.js";
 import { loadEnvironment } from "../src/config.js";
 import { redactSensitiveFields } from "../src/logging.js";
+import { voiceSettingsSchema } from "../src/voice/settings.js";
+import { config } from "./voice-fixtures.js";
 
 describe("Handovr API", () => {
+  it("requires the configured provider and completion windows to fit the artifact deadline", () => {
+    expect(
+      voiceSettingsSchema.safeParse({
+        ...config,
+        VOICE_DISCOVERY_MODE: "durable",
+        ARTIFACT_GENERATION_ENABLED: "true",
+        ARTIFACT_MAX_RUNTIME_MS: 20000,
+        ARTIFACT_MODEL_TIMEOUT_MS: 10000,
+      }).success,
+    ).toBe(false);
+    expect(
+      voiceSettingsSchema.safeParse({
+        ...config,
+        VOICE_DISCOVERY_MODE: "durable",
+        ARTIFACT_GENERATION_ENABLED: "true",
+        ARTIFACT_MAX_RUNTIME_MS: 20000,
+        ARTIFACT_MODEL_TIMEOUT_MS: 4500,
+      }).success,
+    ).toBe(true);
+    expect(
+      voiceSettingsSchema.safeParse({
+        ...config,
+        VOICE_DISCOVERY_MODE: "durable",
+        ARTIFACT_GENERATION_ENABLED: "true",
+        ARTIFACT_MAX_RUNTIME_MS: 120000,
+      }).success,
+    ).toBe(false);
+  });
+
   it("returns health", async () => {
     const app = await buildApp({ NODE_ENV: "test" });
     const response = await app.inject({ method: "GET", url: "/health" });

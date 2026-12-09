@@ -1,4 +1,18 @@
 import { z } from "zod";
+import { domainIdSchema as completionIdSchema } from "./common.js";
+
+export const discoveryCompletionAssessmentSchema = z
+  .object({
+    disposition: z.enum(["sufficient", "incomplete"]),
+    coverageScore: z.number().min(0).max(100).optional(),
+    unresolvedCriticalGapIds: z.array(completionIdSchema),
+    unresolvedContradictionIds: z.array(completionIdSchema),
+    exhaustedObjectiveKeys: z.array(z.string().min(1).max(500)),
+  })
+  .strict();
+export type DiscoveryCompletionAssessment = z.infer<
+  typeof discoveryCompletionAssessmentSchema
+>;
 import { domainIdSchema, revisionSchema, timestampSchema } from "./common.js";
 
 export const discoveryDimensionIdSchema = z.enum([

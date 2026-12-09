@@ -1,14 +1,18 @@
 import { randomUUID } from "node:crypto";
 import { once } from "node:events";
+import { setTimeout as delay } from "node:timers/promises";
 import { readFile } from "node:fs/promises";
+import { request as httpRequest } from "node:http";
 import type { AddressInfo } from "node:net";
 import { Pool, type PoolClient, type QueryResult } from "pg";
+import Fastify from "fastify";
 import { afterAll, beforeAll, describe, expect, it, vi } from "vitest";
 import { WebSocket } from "ws";
 import {
   artifactSchema,
   type AnalyzeTurnResult,
   type KnowledgeClaim,
+  type Artifact,
 } from "@handovr/contracts";
 import {
   businessProcessDiscoveryProfile,
@@ -25,6 +29,25 @@ import type {
 import { buildApp } from "../src/app.js";
 import { createDurableVoiceDiscovery } from "../src/discovery/durable-runtime.js";
 import { PostgresGenerationJobs } from "../src/discovery/generation-jobs.js";
+import {
+  issueArtifactBatch,
+  type PreparedArtifactBatch,
+} from "../src/discovery/artifact-batch-authority.js";
+import { generateOneArtifactJob } from "../src/discovery/artifact-worker.js";
+import {
+  buildArtifactContext,
+  type ArtifactContext,
+  type ArtifactGenerationModel,
+} from "../src/discovery/artifact-context.js";
+import {
+  artifactKinds,
+  emptyArtifactSynthesis,
+  prepareArtifactBatch,
+} from "../src/discovery/artifact-preparation.js";
+import {
+  addGenerationDispatch,
+  generationDispatchPath,
+} from "../src/discovery/generation-dispatch.js";
 import { PostgresDiscoveryRepository } from "../src/discovery/postgres-adapter.js";
 import { readQuestionControl } from "../src/discovery/questions.js";
 import {
@@ -54,6 +77,8 @@ import {
   signature,
   signedForm,
 } from "./voice-fixtures.js";
+
+import { HistoricalM3GenerationFixtures } from "./historical-m3-generation-fixtures.js";
 
 const url = process.env.M1_TEST_DATABASE_URL;
 const run = url ? describe : describe.skip;
@@ -319,6 +344,1632 @@ run("M3 disposable PostgreSQL persistence", () => {
     now: at(),
     leaseExpiresAt: new Date(Date.now() + 60000).toISOString(),
   });
+  function m4Model(
+    callback?: ArtifactGenerationModel["generate"],
+  ): ArtifactGenerationModel {
+    return {
+      modelId: "scripted-m4-integration",
+      generate:
+        callback ??
+        (async (context) => ({
+          ok: true,
+          proposal: m4Proposal(context),
+          usage: { inputTokens: 80, outputTokens: 30 },
+        })),
+    };
+  }
+
+  function m4Proposal(context: ArtifactContext) {
+    const claims = (
+      JSON.parse(context.json) as {
+        eligibleClaims: { id: string; statement: string }[];
+      }
+    ).eligibleClaims;
+    const proposal = emptyArtifactSynthesis();
+    if (claims.length)
+      proposal.document.sections = claims.map(({ id, statement }) => ({
+        content: statement,
+        support: "direct",
+        sourceClaimIds: [id],
+      }));
+    return proposal;
+  }
+
+  async function m4Source() {
+    const active = await session();
+    const input = await admit(active);
+    // Exercise the accepted discovery runtime against a real durable repository.
+    const engine = createDurableVoiceDiscovery(pool, config, {
+      modelId: "scripted-m4-discovery",
+      async analyzeTurn() {
+        return { ok: true, value: proposal(input.turnId) };
+      },
+    });
+    await engine(
+      { session: active, eventId: input.idempotencyKey },
+      {
+        signal: signal(),
+        questions: [],
+        requestsRemaining: 4,
+        consecutiveFailures: 0,
+      },
+    );
+    const stored = await dbClaims(active);
+    expect(stored).toHaveLength(1);
+    await voice.end(active.callSid, "completed", "completed", active);
+    const id = await readyJob(active);
+    return { active, claim: stored[0]!, id, candidate: { ...active, id } };
+  }
+
+  async function dbClaims(active: Session): Promise<KnowledgeClaim[]> {
+    const { rows } = await pool.query<{ payload: KnowledgeClaim }>(
+      "SELECT payload FROM handovr_m1.claims WHERE project_id=$1 AND interview_id=$2 ORDER BY id",
+      bind(active),
+    );
+    return rows.map(({ payload }) => payload);
+  }
+
+  async function m4Review(
+    active: Session,
+    claim: KnowledgeClaim,
+    action: "approve" | "reject",
+  ) {
+    const reviewer = actor(active.projectId);
+    return value(
+      await new PostgresClaimReview(second).reviewAndInvalidate({
+        projectId: active.projectId,
+        interviewId: active.interviewId,
+        claimId: claim.id,
+        expectedRevision: claim.revision,
+        reviewer,
+        action: {
+          action,
+          targetId: claim.id,
+          expectedRevision: claim.revision,
+          reviewerId: reviewer.userId,
+          timestamp: at(),
+        },
+      }),
+    );
+  }
+
+  async function m4Artifacts(active: Session) {
+    return (
+      await second.query<{ payload: unknown }>(
+        "SELECT payload FROM handovr_m1.artifacts WHERE project_id=$1 AND interview_id=$2 ORDER BY kind, version",
+        bind(active),
+      )
+    ).rows.map(({ payload }) => artifactSchema.parse(payload));
+  }
+
+  it("publishes all six M4 artifacts once through two independent dispatch workers", async () => {
+    const { active, claim, candidate, id } = await m4Source();
+    const base = m4Model();
+    const generate = vi.fn(base.generate);
+    const results = await Promise.all(
+      [pool, second].map((connection) =>
+        generateOneArtifactJob(connection, { ...base, generate }, candidate),
+      ),
+    );
+    expect(results.map(({ status }) => status).sort()).toEqual([
+      "idle",
+      "succeeded",
+    ]);
+    expect(generate).toHaveBeenCalledTimes(1);
+    const output = await m4Artifacts(active);
+    expect(output.map(({ type }) => type).sort()).toEqual(
+      [...artifactKinds].sort(),
+    );
+    const document = output.find(({ type }) => type === "knowledge_document")!;
+    expect(document).toMatchObject({
+      version: 1,
+      reviewStatus: "draft",
+      generation: { source: { jobId: id, reviewRevision: 0 } },
+      claimEvidence: [
+        {
+          claimId: claim.id,
+          claimRevision: 0,
+          reviewStatus: "draft",
+          sourceTurnIds: claim.sourceTurnIds,
+        },
+      ],
+    });
+    expect(
+      value(await new PostgresArtifacts(second).find(active, document.id)).id,
+    ).toBe(document.id);
+    expect(
+      output.find(({ type }) => type === "interview_summary"),
+    ).toMatchObject({
+      transcript: [
+        {
+          id: claim.sourceTurnIds[0],
+          text: statement,
+          role: "user",
+          finalTranscript: true,
+        },
+      ],
+    });
+    expect(
+      await new PostgresGenerationJobs(second, active).readExecution(id),
+    ).toMatchObject([
+      {
+        status: "succeeded",
+        trace: {
+          providerResponse: "confirmed",
+          actualInvocations: 1,
+          usage: "known",
+          inputTokens: 80,
+          outputTokens: 30,
+          artifacts: 6,
+          publication: "committed",
+        },
+      },
+    ]);
+  });
+
+  it("rejects unknown and historical factual support and leaves actionable failure traces", async () => {
+    const { active, claim, candidate, id } = await m4Source();
+    const model = m4Model(async (context) => {
+      const proposal = m4Proposal(context);
+      proposal.document.sections[0]!.sourceClaimIds = ["claim:not-in-source"];
+      return { ok: true, proposal };
+    });
+    expect(await generateOneArtifactJob(pool, model, candidate)).toEqual({
+      status: "failed",
+    });
+    expect(await m4Artifacts(active)).toEqual([]);
+    expect(
+      await new PostgresGenerationJobs(second, active).readExecution(id),
+    ).toMatchObject([
+      {
+        trace: { outcome: "invalid_evidence", validation: "failed" },
+      },
+    ]);
+    await m4Review(active, claim, "reject");
+    const replacement = (
+      await second.query<{ id: string }>(
+        "SELECT id FROM handovr_m1.generation_jobs WHERE project_id=$1 AND interview_id=$2 AND status='pending'",
+        bind(active),
+      )
+    ).rows[0]!;
+    await second.query(
+      "UPDATE handovr_m1.generation_jobs SET available_at=clock_timestamp() WHERE id=$1",
+      [replacement.id],
+    );
+    const generate = vi.fn(model.generate);
+    expect(
+      await generateOneArtifactJob(
+        pool,
+        { ...model, generate },
+        { ...active, id: replacement.id },
+      ),
+    ).toEqual({ status: "succeeded" });
+    expect(generate).not.toHaveBeenCalled();
+    const output = await m4Artifacts(active);
+    expect(
+      output.flatMap(({ claimDependencies }) => claimDependencies),
+    ).toEqual([]);
+    expect(
+      output.find(({ type }) => type === "knowledge_gap_report"),
+    ).toMatchObject({
+      details: {
+        historicalDependencies: [
+          { claimId: claim.id, eligibility: "rejected" },
+        ],
+      },
+    });
+  });
+
+  it.each(["review", "withdrawal"] as const)(
+    "fences active M4 publication after %s",
+    async (change) => {
+      const { active, claim, candidate, id } = await m4Source();
+      let start!: () => void;
+      let cancelled!: () => void;
+      const started = new Promise<void>((resolve) => {
+        start = resolve;
+      });
+      const aborted = new Promise<void>((resolve) => {
+        cancelled = resolve;
+      });
+      const model = m4Model(
+        (context, signal) =>
+          new Promise((resolve) => {
+            signal.addEventListener(
+              "abort",
+              () => {
+                cancelled();
+                resolve({ ok: true, proposal: m4Proposal(context) });
+              },
+              { once: true },
+            );
+            start();
+          }),
+      );
+      const running = generateOneArtifactJob(pool, model, candidate);
+      await Promise.race([
+        started,
+        running.then(() => {
+          throw new Error("M4 model did not start");
+        }),
+      ]);
+      if (change === "review") await m4Review(active, claim, "approve");
+      else await voice.withdrawConsent(active, 5);
+      await aborted;
+      expect(await running).toEqual({ status: "authority_lost" });
+      expect(await m4Artifacts(active)).toEqual([]);
+      expect(
+        (
+          await second.query(
+            "SELECT status,failure FROM handovr_m1.generation_jobs WHERE id=$1",
+            [id],
+          )
+        ).rows,
+      ).toEqual([
+        {
+          status: "cancelled",
+          failure: change === "review" ? "source_changed" : "withdrawn",
+        },
+      ]);
+      expect(
+        (
+          await second.query(
+            "SELECT trace FROM handovr_m1.generation_job_attempts WHERE job_id=$1",
+            [id],
+          )
+        ).rows,
+      ).toMatchObject([{ trace: { actualInvocations: 1, usage: "unknown" } }]);
+    },
+  );
+
+  it("reconciles a real M4 COMMIT with a lost acknowledgement without repeating inference", async () => {
+    const { active, id, candidate } = await m4Source();
+    let lost = false;
+    // Pin the fault only to the connection that submits the artifact INSERT.
+    const injectFault = (client: PoolClient) => {
+      let publishing = false;
+      const original = client.query;
+      const query = original.bind(client) as (
+        sql: string,
+        values?: unknown[],
+      ) => Promise<QueryResult>;
+      client.query = (async (sql: string, values?: unknown[]) => {
+        if (sql === "COMMIT" || sql === "ROLLBACK") client.query = original;
+        const result = await query(sql, values);
+        if (sql.includes("INSERT INTO handovr_m1.artifacts")) publishing = true;
+        if (sql === "COMMIT" && publishing && !lost) {
+          lost = true;
+          throw new Error("Synthetic lost acknowledgement after real commit");
+        }
+        return result;
+      }) as PoolClient["query"];
+      // The wrapper restores itself at transaction settlement.
+    };
+    pool.on("acquire", injectFault);
+    const base = m4Model();
+    const generate = vi.fn(base.generate);
+    try {
+      expect(
+        await generateOneArtifactJob(pool, { ...base, generate }, candidate),
+      ).toEqual({ status: "succeeded" });
+    } finally {
+      pool.off("acquire", injectFault);
+    }
+    expect(lost).toBe(true);
+    expect(generate).toHaveBeenCalledTimes(1);
+    expect(await m4Artifacts(active)).toHaveLength(6);
+    expect(
+      await new PostgresGenerationJobs(second, active).readExecution(id),
+    ).toMatchObject([
+      {
+        trace: { reconciliation: "confirmed", publication: "committed" },
+      },
+    ]);
+  });
+
+  it("makes only the bounded retries for confirmed throttling and preserves unknown usage", async () => {
+    const { active, id, candidate } = await m4Source();
+    const generate = vi
+      .fn<ArtifactGenerationModel["generate"]>()
+      .mockResolvedValue({
+        ok: false,
+        code: "rate_limit",
+        responseConfirmed: true,
+      });
+    for (const status of ["retry_scheduled", "retry_scheduled", "failed"]) {
+      expect(
+        await generateOneArtifactJob(
+          pool,
+          { modelId: "scripted", generate },
+          candidate,
+        ),
+      ).toEqual({ status });
+      await pool.query(
+        "UPDATE handovr_m1.generation_jobs SET available_at=clock_timestamp() WHERE id=$1",
+        [id],
+      );
+    }
+    expect(generate).toHaveBeenCalledTimes(3);
+    expect(await m4Artifacts(active)).toEqual([]);
+    const trace = await new PostgresGenerationJobs(
+      second,
+      active,
+    ).readExecution(id);
+    expect(trace).toHaveLength(3);
+    expect(
+      trace.every(
+        ({ trace }) =>
+          trace.outcome === "rate_limit" && trace.usage === "unknown",
+      ),
+    ).toBe(true);
+  });
+
+  it("rolls back every artifact and dependency when the final publication write fails", async () => {
+    const { active, id, candidate } = await m4Source();
+    let injected = false;
+    const intercept = (client: PoolClient) => {
+      const original = client.query;
+      const query = original.bind(client) as (
+        sql: string,
+        values?: unknown[],
+      ) => Promise<QueryResult>;
+      client.query = (async (sql: string, values?: unknown[]) => {
+        if (sql === "COMMIT" || sql === "ROLLBACK") client.query = original;
+        const result = await query(sql, values);
+        if (sql.includes("SET status = 'succeeded'") && !injected) {
+          injected = true;
+          throw new Error(
+            "Synthetic failure after writes in publication transaction",
+          );
+        }
+        return result;
+      }) as PoolClient["query"];
+    };
+    pool.on("acquire", intercept);
+    try {
+      expect(await generateOneArtifactJob(pool, m4Model(), candidate)).toEqual({
+        status: "failed",
+      });
+    } finally {
+      pool.off("acquire", intercept);
+    }
+    expect(injected).toBe(true);
+    expect(await m4Artifacts(active)).toEqual([]);
+    expect(
+      (
+        await second.query(
+          "SELECT 1 FROM handovr_m1.artifact_claims WHERE project_id=$1 AND interview_id=$2",
+          bind(active),
+        )
+      ).rowCount,
+    ).toBe(0);
+    expect(
+      await new PostgresGenerationJobs(second, active).readExecution(id),
+    ).toMatchObject([
+      {
+        status: "failed",
+        trace: { publication: "rejected", outcome: "persistence_failure" },
+      },
+    ]);
+  });
+
+  it("admits only issued, canonical M4 publications against the current qualified PostgreSQL snapshot", async () => {
+    const active = await session();
+    const statements = [
+      "Finance verification happens before SAP duplicate checking.",
+      "For emergency suppliers only, Finance and Procurement must approve.",
+      "Emergency approval expires after 30 days.",
+      "An older instruction says emergency approval expires after 60 days.",
+    ];
+    const input = await admit(
+      active,
+      2,
+      statements.join(" ") + " I don't know who enforces expiry.",
+    );
+    const engine = createDurableVoiceDiscovery(pool, config, {
+      modelId: "scripted-m4-r01",
+      async analyzeTurn() {
+        return {
+          ok: true,
+          value: {
+            ...proposal(input.turnId),
+            newClaims: statements.map((statement, index) => ({
+              proposalRef: "proposal:r01_" + index,
+              statement,
+              sourceTurnIds: [input.turnId],
+              confidence: 0.8,
+              type: index === 0 ? "process_step" : "business_rule",
+            })),
+            newGaps: [
+              {
+                dimensionId: "ownership",
+                description: "Expiry ownership is unknown.",
+                followUpQuestion:
+                  "Who verifies that emergency approval has expired?",
+                suggestedPriority: "critical",
+                relatedClaimRefs: ["proposal:r01_2"],
+              },
+            ],
+            potentialContradictions: [
+              {
+                description: "Accounts differ about expiry.",
+                claimRefs: ["proposal:r01_2", "proposal:r01_3"],
+              },
+            ],
+          },
+        };
+      },
+    });
+    await engine(
+      { session: active, eventId: input.idempotencyKey },
+      {
+        signal: signal(),
+        questions: [],
+        requestsRemaining: 4,
+        consecutiveFailures: 0,
+      },
+    );
+    await admit(active, 3, "I still do not know who enforces expiry.");
+    await voice.end(active.callSid, "completed", "completed", active);
+    const rejected = (await dbClaims(active)).find(
+      ({ statement }) => statement === statements[3],
+    )!;
+    expect(rejected).toBeDefined();
+    await m4Review(active, rejected, "reject");
+    const {
+      rows: [job],
+    } = await pool.query<{ id: string }>(
+      "UPDATE handovr_m1.generation_jobs SET available_at=clock_timestamp() WHERE project_id=$1 AND interview_id=$2 AND status='pending' RETURNING id",
+      bind(active),
+    );
+    if (!job) throw new Error("Missing refreshed generation job");
+    const worker = new PostgresGenerationJobs(pool, active);
+    const ticket = lease(job.id);
+    value(await worker.claim(ticket));
+    const source = value(await worker.loadInput(job.id, ticket.leaseToken));
+    const finish = completion(job.id, ticket.leaseToken);
+    expect(source.turns).toHaveLength(2);
+    expect(source.gaps).toMatchObject([
+      { followUpQuestion: "Who verifies that emergency approval has expired?" },
+    ]);
+    expect(source.contradictions).toMatchObject([
+      {
+        generationDisposition: "historical_support_changed",
+        resolutionStatus: "open",
+      },
+    ]);
+    const ordering = source.claims.find(
+      ({ statement }) => statement === statements[0],
+    )!;
+    const rule = source.claims.find(
+      ({ statement }) => statement === statements[1],
+    )!;
+    const draft = emptyArtifactSynthesis();
+    draft.document.sections = [
+      { content: rule.statement, support: "direct", sourceClaimIds: [rule.id] },
+    ];
+    draft.rules.rules = [
+      {
+        id: "rule:emergency",
+        conditions: ["For emergency suppliers only"],
+        obligation: "Finance and Procurement must approve",
+        thresholds: [],
+        exceptions: [],
+        executable: false,
+        support: "direct",
+        sourceClaimIds: [rule.id],
+      },
+    ];
+    draft.workflow.nodes = [
+      {
+        id: "node:finance",
+        label: "Finance verification",
+        kind: "activity",
+        support: "direct",
+        sourceClaimIds: [ordering.id],
+      },
+      {
+        id: "node:sap",
+        label: "SAP duplicate checking",
+        kind: "activity",
+        support: "direct",
+        sourceClaimIds: [ordering.id],
+      },
+    ];
+    draft.workflow.edges = [
+      {
+        id: "edge:both",
+        from: "node:finance",
+        to: "node:sap",
+        support: "direct",
+        sourceClaimIds: [ordering.id],
+      },
+    ];
+    draft.graph.nodes = draft.workflow.nodes.map(
+      ({ id, label, sourceClaimIds, support }) => ({
+        id,
+        label,
+        sourceClaimIds,
+        support,
+        kind: "activity",
+      }),
+    );
+    draft.graph.edges = [
+      {
+        id: "edge:order",
+        from: "node:finance",
+        to: "node:sap",
+        relation: "precedes",
+        label: "precedes",
+        support: "direct",
+        sourceClaimIds: [ordering.id],
+      },
+    ];
+
+    const unsafeOrder = structuredClone(draft);
+    unsafeOrder.workflow.edges[0] = {
+      ...unsafeOrder.workflow.edges[0]!,
+      from: "node:sap",
+      to: "node:finance",
+    };
+    expect(issueArtifactBatch(source, unsafeOrder, at())).toEqual({
+      ok: false,
+      code: "invalid_graph",
+    });
+    const unsafeUnknown = structuredClone(draft);
+    unsafeUnknown.rules.rules[0] = {
+      ...unsafeUnknown.rules.rules[0]!,
+      support: "unknown",
+      sourceClaimIds: [],
+      obligation: "The CFO must approve all suppliers.",
+    };
+    expect(issueArtifactBatch(source, unsafeUnknown, at())).toEqual({
+      ok: false,
+      code: "invalid_rule",
+    });
+    const broadened = structuredClone(draft);
+    broadened.rules.rules[0]!.conditions = ["All suppliers"];
+    expect(issueArtifactBatch(source, broadened, at())).toEqual({
+      ok: false,
+      code: "invalid_rule",
+    });
+
+    const generatedAt = at();
+    const preview = prepareArtifactBatch(
+      source,
+      draft,
+      generatedAt,
+      "scripted",
+    );
+    if (!preview.ok) throw new Error(preview.code);
+    const forged = (edit: (batch: Artifact[]) => void) => {
+      const copy = structuredClone(preview.value);
+      edit(copy);
+      return copy as unknown as PreparedArtifactBatch;
+    };
+    const rawTranscripts = (batch: Artifact[]) => {
+      const transcript = batch.find(
+        (item) => item.type === "interview_summary",
+      )?.transcript;
+      if (!transcript) throw new Error("Missing fixture transcript");
+      return transcript;
+    };
+    const attacks = [
+      forged((batch) => {
+        batch[5] = structuredClone(batch[0]!);
+      }),
+      forged((batch) => {
+        batch[0]!.id = "artifact:forged";
+      }),
+      forged((batch) => {
+        batch[0]!.version = 2;
+      }),
+      forged((batch) => {
+        batch[0]!.reviewStatus = "reviewed";
+      }),
+      forged((batch) => {
+        batch[0]!.staleness = { stale: true };
+      }),
+      forged((batch) => {
+        rawTranscripts(batch)[0]!.text = "Altered eligible transcript";
+      }),
+      forged((batch) => {
+        rawTranscripts(batch).pop();
+      }),
+      forged((batch) => {
+        rawTranscripts(batch).push({
+          ...rawTranscripts(batch)[0]!,
+          id: "turn:fabricated",
+          sequence: 99,
+        });
+      }),
+      forged((batch) => {
+        rawTranscripts(batch).reverse();
+      }),
+      forged((batch) => {
+        (rawTranscripts(batch)[0] as { role: string }).role = "assistant";
+      }),
+      forged((batch) => {
+        batch.find((item) => item.type === "knowledge_gap_report")!.gapIds = [];
+      }),
+      forged((batch) => {
+        batch.find(
+          (item) => item.type === "knowledge_gap_report",
+        )!.details!.gaps[0]!.generationDisposition = "supported_resolution";
+      }),
+      forged((batch) => {
+        batch.find(
+          (item) => item.type === "knowledge_gap_report",
+        )!.details!.contradictions[0]!.competingDependencies = [];
+      }),
+      forged((batch) => {
+        batch[0]!.claimEvidence![0]!.sourceTurnIds = ["turn:fabricated"];
+      }),
+      forged((batch) => {
+        batch[0]!.claimEvidence![0]!.claimRevision = 42;
+      }),
+      forged((batch) => {
+        batch[0]!.claimDependencies[0]!.claimId = rejected.id;
+      }),
+      forged((batch) => {
+        batch[0]!.generation.source!.historicalCoverage = 100;
+      }),
+      forged((batch) => {
+        batch[0]!.generation.source!.historicalCompletion = {
+          disposition: "sufficient",
+          unresolvedCriticalGapIds: [],
+          unresolvedContradictionIds: [],
+          exhaustedObjectiveKeys: [],
+        };
+      }),
+      forged((batch) => {
+        batch[0]!.generation.source!.limitations = [];
+      }),
+    ];
+    for (const fabricated of attacks)
+      expect(await worker.complete(finish, fabricated)).toEqual({
+        ok: false,
+        code: "invalid_state",
+      });
+    const legacyArtifact = structuredClone(preview.value[0]!);
+    delete legacyArtifact.generation.source;
+    const legacy = new HistoricalM3GenerationFixtures(pool, active);
+    expect(await legacy.publishFixture(finish, [legacyArtifact])).toEqual({
+      ok: false,
+      code: "invalid_state",
+    });
+    expect(await m4Artifacts(active)).toEqual([]);
+
+    // Even a genuine receipt prepared from a reconstructed source must agree
+    // with the canonical source inside the transaction.
+    const falseSource = structuredClone(source);
+    falseSource.turns[0]!.text = "Altered eligible transcript.";
+    falseSource.historicalCoverage = 100;
+    const badReceipt = issueArtifactBatch(
+      falseSource,
+      draft,
+      generatedAt,
+      "scripted",
+    );
+    if (!badReceipt.ok) throw new Error(badReceipt.code);
+    expect(await worker.complete(finish, badReceipt.value)).toEqual({
+      ok: false,
+      code: "invalid_state",
+    });
+    expect(await m4Artifacts(active)).toEqual([]);
+
+    const batch = issueArtifactBatch(source, draft, generatedAt, "scripted");
+    if (!batch.ok) throw new Error(batch.code);
+    expect(Object.isFrozen(batch.value)).toBe(true);
+    const conflicting = issueArtifactBatch(
+      source,
+      draft,
+      new Date(Date.parse(generatedAt) + 1).toISOString(),
+      "scripted",
+    );
+    if (!conflicting.ok) throw new Error(conflicting.code);
+    draft.document.sections[0]!.content = "Mutated after issuance";
+    let publishing = false;
+    const restore = interceptGenerationSql(pool, async (sql, submit) => {
+      const result = await submit();
+      if (sql.includes("INSERT INTO handovr_m1.artifacts")) publishing = true;
+      if (sql === "COMMIT" && publishing)
+        throw new Error("Synthetic lost publication acknowledgement");
+      return result;
+    });
+    try {
+      expect(await worker.complete(finish, batch.value)).toEqual({
+        ok: false,
+        code: "commit_unconfirmed",
+      });
+    } finally {
+      restore();
+    }
+    expect(await worker.reconcileCompletion(finish, batch.value)).toEqual({
+      ok: true,
+      value: "committed",
+    });
+    expect(value(await worker.complete(finish, batch.value)).status).toBe(
+      "succeeded",
+    );
+    expect(await worker.complete(finish, conflicting.value)).toEqual({
+      ok: false,
+      code: "duplicate",
+    });
+    expect(await worker.reconcileCompletion(finish, batch.value)).toEqual({
+      ok: true,
+      value: "committed",
+    });
+    const stored = await m4Artifacts(active);
+    expect(stored).toHaveLength(6);
+    expect(
+      stored.find((item) => item.type === "knowledge_document"),
+    ).toMatchObject({
+      sections: [{ content: rule.statement }],
+      version: 1,
+      reviewStatus: "draft",
+      claimEvidence: [
+        {
+          claimId: rule.id,
+          reviewStatus: "draft",
+          sourceTurnIds: rule.sourceTurnIds,
+        },
+      ],
+    });
+    expect(
+      stored.find((item) => item.type === "process_workflow"),
+    ).toMatchObject({ edges: [{ support: "direct" }] });
+    expect(
+      stored.find((item) => item.type === "interview_summary")?.transcript,
+    ).toEqual(source.turns);
+
+    await m4Review(active, rule, "approve");
+    expect(await worker.complete(finish, batch.value)).toEqual({
+      ok: false,
+      code: "lease_lost",
+    });
+    const requirement = (await worker.listRegenerationRequirements())[0]!;
+    expect(requirement).toMatchObject({
+      previous_job_id: job.id,
+      status: "awaiting_authorization",
+    });
+    await vi.waitFor(
+      async () => {
+        const { rows } = await second.query<{ ready: boolean }>(
+          "SELECT available_at <= clock_timestamp() AS ready FROM handovr_m1.generation_sources WHERE project_id=$1 AND interview_id=$2",
+          bind(active),
+        );
+        expect(rows[0]?.ready).toBe(true);
+      },
+      { timeout: 7000, interval: 50 },
+    );
+    const { jobId: replacement } = value(
+      await worker.authorizeRegeneration({
+        actor: actor(active.projectId),
+        discoveryRevision: requirement.discovery_revision,
+        reviewRevision: requirement.review_revision,
+        sourceSequence: requirement.source_sequence,
+        previousJobId: job.id,
+      }),
+    );
+    draft.document.sections[0]!.content = rule.statement;
+    const regenerated = m4Model(async () => ({ ok: true, proposal: draft }));
+    expect(
+      await generateOneArtifactJob(pool, regenerated, {
+        ...active,
+        id: replacement,
+      }),
+    ).toEqual({ status: "succeeded" });
+    const history = value(
+      await new PostgresArtifacts(second).history(active, "knowledge_document"),
+    );
+    expect(history).toMatchObject([
+      {
+        version: 2,
+        reviewStatus: "draft",
+        claimEvidence: [
+          { claimId: rule.id, claimRevision: 1, reviewStatus: "approved" },
+        ],
+      },
+      {
+        version: 1,
+        reviewStatus: "stale",
+        claimEvidence: [
+          { claimId: rule.id, claimRevision: 0, reviewStatus: "draft" },
+        ],
+      },
+    ]);
+    expect(await m4Artifacts(active)).toHaveLength(12);
+  }, 15000);
+
+  it.each(["expired lease", "review", "withdrawal"] as const)(
+    "rejects issued batches after %s",
+    async (event) => {
+      const { active, claim, id } = await m4Source();
+      const worker = new PostgresGenerationJobs(pool, active);
+      const ticket = lease(id);
+      value(await worker.claim(ticket));
+      const source = value(await worker.loadInput(id, ticket.leaseToken));
+      const context = buildArtifactContext(source);
+      if (!context.ok) throw new Error(context.code);
+      const batch = issueArtifactBatch(source, m4Proposal(context.value), at());
+      if (!batch.ok) throw new Error(batch.code);
+      if (event === "review") await m4Review(active, claim, "approve");
+      else if (event === "withdrawal") await voice.withdrawConsent(active, 5);
+      else
+        await second.query(
+          "UPDATE handovr_m1.generation_jobs SET lease_until=clock_timestamp() WHERE id=$1",
+          [id],
+        );
+      expect(
+        await worker.complete(completion(id, ticket.leaseToken), batch.value),
+      ).toEqual({ ok: false, code: "lease_lost" });
+      expect(await m4Artifacts(active)).toEqual([]);
+    },
+  );
+
+  function interceptGenerationSql(
+    target: Pool,
+    intercept: (
+      sql: string,
+      submit: () => Promise<QueryResult>,
+    ) => Promise<QueryResult>,
+  ) {
+    const originals = new Map<PoolClient, PoolClient["query"]>();
+    const acquire = (client: PoolClient) => {
+      const original = client.query;
+      originals.set(client, original);
+      const direct = original.bind(client) as (
+        sql: string,
+        bind?: unknown[],
+      ) => Promise<QueryResult>;
+      client.query = ((sql: string, bind?: unknown[]) => {
+        if (sql === "COMMIT" || sql === "ROLLBACK") {
+          originals.delete(client);
+          client.query = original;
+        }
+        return intercept(sql, () => direct(sql, bind));
+      }) as PoolClient["query"];
+    };
+    target.on("acquire", acquire);
+    return () => {
+      target.off("acquire", acquire);
+      for (const [client, query] of originals) client.query = query;
+    };
+  }
+
+  it("bounds both pooled checkout and job selection by the same worker and platform limits", async () => {
+    const { candidate } = await m4Source();
+    const model = m4Model();
+    const generate = vi.fn(model.generate);
+    const blocked = new Pool({
+      connectionString: databaseUrl,
+      max: 1,
+      connectionTimeoutMillis: 2500,
+    });
+    const connection = await blocked.connect();
+    try {
+      expect(
+        await generateOneArtifactJob(
+          blocked,
+          { ...model, generate },
+          undefined,
+          {
+            deadlineMs: 120,
+            platformAt: performance.now() + 5060,
+          },
+        ),
+      ).toEqual({ status: "budget_exhausted" });
+    } finally {
+      connection.release();
+      await blocked.end();
+    }
+    let selected = false;
+    const restore = interceptGenerationSql(pool, async (sql, submit) => {
+      const result = await submit();
+      if (sql.includes("AS ready")) {
+        selected = true;
+        await delay(1500, undefined, { ref: false });
+      }
+      return result;
+    });
+    try {
+      expect(
+        await generateOneArtifactJob(pool, { ...model, generate }, undefined, {
+          deadlineMs: 180,
+        }),
+      ).toEqual({ status: "budget_exhausted" });
+    } finally {
+      restore();
+    }
+    expect(selected).toBe(true);
+    expect(generate).not.toHaveBeenCalled();
+    expect(
+      (
+        await second.query(
+          "SELECT attempt,status FROM handovr_m1.generation_jobs WHERE id=$1",
+          [candidate.id],
+        )
+      ).rows,
+    ).toEqual([{ attempt: 0, status: "pending" }]);
+  });
+
+  it("covers delayed claim and source reads before any provider admission", async () => {
+    const model = m4Model();
+    const generate = vi.fn(model.generate);
+    const initial = await m4Source();
+    const held = await second.connect();
+    try {
+      await held.query("BEGIN");
+      await held.query(
+        "SELECT id FROM handovr_m1.interviews WHERE project_id=$1 AND id=$2 FOR UPDATE",
+        bind(initial.active),
+      );
+      expect(
+        await generateOneArtifactJob(
+          pool,
+          { ...model, generate },
+          initial.candidate,
+          { deadlineMs: 120 },
+        ),
+      ).toEqual({ status: "budget_exhausted" });
+    } finally {
+      await held.query("ROLLBACK");
+      held.release();
+    }
+    let delayed = false;
+    const restore = interceptGenerationSql(pool, async (sql, submit) => {
+      const result = await submit();
+      if (sql.includes("SELECT name, creator_id")) {
+        delayed = true;
+        await delay(1500, undefined, { ref: false });
+      }
+      return result;
+    });
+    try {
+      expect(
+        await generateOneArtifactJob(
+          pool,
+          { ...model, generate },
+          initial.candidate,
+          { deadlineMs: 230 },
+        ),
+      ).toEqual({ status: "budget_exhausted" });
+    } finally {
+      restore();
+    }
+    expect(delayed).toBe(true);
+    expect(generate).not.toHaveBeenCalled();
+    expect(
+      await new PostgresGenerationJobs(second, initial.active).readExecution(
+        initial.id,
+      ),
+    ).toMatchObject([{ status: "leased", invocation_entered_at: null }]);
+  });
+
+  it("preserves the completion reserve and distinguishes admission from adapter entry", async () => {
+    const first = await m4Source();
+    const base = m4Model();
+    const generate = vi.fn(base.generate);
+    expect(
+      await generateOneArtifactJob(
+        pool,
+        { ...base, generate },
+        first.candidate,
+        { deadlineMs: 8500 },
+      ),
+    ).toEqual({ status: "failed" });
+    expect(
+      await new PostgresGenerationJobs(second, first.active).readExecution(
+        first.id,
+      ),
+    ).toMatchObject([
+      {
+        invocation_entered_at: null,
+        trace: { outcome: "budget_exhausted", actualInvocations: 0 },
+      },
+    ]);
+
+    const secondSource = await m4Source();
+    let reserved = false;
+    const restore = interceptGenerationSql(pool, async (sql, submit) => {
+      const result = await submit();
+      if (sql.includes("SET invocation_entered_at=")) reserved = true;
+      if (sql === "COMMIT" && reserved) {
+        reserved = false;
+        await delay(2000, undefined, { ref: false });
+      }
+      return result;
+    });
+    try {
+      expect(
+        await generateOneArtifactJob(
+          pool,
+          { ...base, generate },
+          secondSource.candidate,
+          { deadlineMs: 16600 },
+        ),
+      ).toEqual({ status: "failed" });
+    } finally {
+      restore();
+    }
+    const [attempt] = await new PostgresGenerationJobs(
+      second,
+      secondSource.active,
+    ).readExecution(secondSource.id);
+    expect(attempt?.invocation_entered_at).toBeInstanceOf(Date);
+    expect(attempt?.trace.actualInvocations ?? 0).toBe(0);
+    expect(generate).not.toHaveBeenCalled();
+  }, 8000);
+
+  it("cancels a non-cooperative adapter at the bounded provider deadline", async () => {
+    const { active, id, candidate } = await m4Source();
+    let providerSignal: AbortSignal | undefined;
+    const model = m4Model((_context, signal) => {
+      providerSignal = signal;
+      return new Promise(() => undefined);
+    });
+    expect(
+      await generateOneArtifactJob(pool, model, candidate, {
+        providerMs: 1100,
+      }),
+    ).toEqual({ status: "failed" });
+    expect(providerSignal?.aborted).toBe(true);
+    expect(
+      await new PostgresGenerationJobs(second, active).readExecution(id),
+    ).toMatchObject([
+      { trace: { outcome: "timeout", actualInvocations: 1, usage: "unknown" } },
+    ]);
+    expect(await m4Artifacts(active)).toEqual([]);
+  });
+
+  it("cancels a slow authority read before publication and bounds supplemental telemetry", async () => {
+    const { active, id, candidate } = await m4Source();
+    let entered = false;
+    let monitorRead!: () => void;
+    const watched = new Promise<void>((resolve) => {
+      monitorRead = resolve;
+    });
+    const restore = interceptGenerationSql(pool, async (sql, submit) => {
+      const result = await submit();
+      if (entered && sql.includes("AS closed_at_text")) {
+        entered = false;
+        monitorRead();
+        await delay(2200, undefined, { ref: false });
+      }
+      if (sql.includes("SET trace=trace || CASE"))
+        await delay(2000, undefined, { ref: false });
+      return result;
+    });
+    try {
+      const model = m4Model(async (context) => {
+        entered = true;
+        await watched;
+        return { ok: true, proposal: m4Proposal(context) };
+      });
+      const started = performance.now();
+      expect(
+        await generateOneArtifactJob(pool, model, candidate, {
+          providerMs: 3900,
+        }),
+      ).toEqual({ status: "succeeded" });
+      expect(performance.now() - started).toBeLessThan(3750);
+    } finally {
+      restore();
+    }
+    expect(await m4Artifacts(active)).toHaveLength(6);
+    expect(
+      await new PostgresGenerationJobs(second, active).readExecution(id),
+    ).toMatchObject([
+      { status: "succeeded", trace: { publication: "committed" } },
+    ]);
+  }, 7500);
+
+  it("fences a publication lock wait at the remaining absolute deadline", async () => {
+    const { active, id } = await m4Source();
+    const jobs = new PostgresGenerationJobs(pool, active);
+    const ticket = lease(id);
+    value(await jobs.claim(ticket));
+    const source = value(await jobs.loadInput(id, ticket.leaseToken));
+    const context = buildArtifactContext(source);
+    if (!context.ok) throw new Error(context.code);
+    const batch = issueArtifactBatch(source, m4Proposal(context.value), at());
+    if (!batch.ok) throw new Error(batch.code);
+    const blocker = await second.connect();
+    try {
+      await blocker.query("BEGIN");
+      await blocker.query(
+        "SELECT id FROM handovr_m1.interviews WHERE id=$1 FOR UPDATE",
+        [active.interviewId],
+      );
+      expect(
+        await jobs.complete(completion(id, ticket.leaseToken), batch.value, {
+          at: performance.now() + 125,
+        }),
+      ).toEqual({ ok: false, code: "budget_exhausted" });
+    } finally {
+      await blocker.query("ROLLBACK");
+      blocker.release();
+    }
+    expect(await m4Artifacts(active)).toEqual([]);
+  });
+
+  it("reports a delayed COMMIT as uncertain when the absolute deadline prevents reconciliation or replay", async () => {
+    const active = await session();
+    await admit(active);
+    await voice.end(active.callSid, "completed", "completed", active);
+    const id = await readyJob(active);
+    let finalWrite = false;
+    const restore = interceptGenerationSql(pool, async (sql, submit) => {
+      const result = await submit();
+      if (sql.includes("INSERT INTO handovr_m1.artifacts")) finalWrite = true;
+      if (sql === "COMMIT" && finalWrite)
+        await delay(3000, undefined, { ref: false });
+      return result;
+    });
+    const model = m4Model();
+    const generate = vi.fn(model.generate);
+    try {
+      expect(
+        await generateOneArtifactJob(
+          pool,
+          { ...model, generate },
+          { ...active, id },
+          { deadlineMs: 1500 },
+        ),
+      ).toEqual({ status: "publication_uncertain" });
+    } finally {
+      restore();
+    }
+    expect(generate).not.toHaveBeenCalled();
+    expect(await m4Artifacts(active)).toHaveLength(6);
+    expect(
+      await new PostgresGenerationJobs(second, active).readExecution(id),
+    ).toMatchObject([
+      { status: "succeeded", trace: { publication: "committed" } },
+    ]);
+    expect(
+      await generateOneArtifactJob(
+        second,
+        { ...model, generate },
+        { ...active, id },
+      ),
+    ).toEqual({ status: "idle" });
+    expect(generate).not.toHaveBeenCalled();
+  }, 8000);
+
+  it("replays the original canonical batch after an unconfirmed rolled-back transaction", async () => {
+    const { active, id, candidate } = await m4Source();
+    let inserting = false;
+    let lost = false;
+    const restore = interceptGenerationSql(pool, async (sql, submit) => {
+      if (sql.includes("INSERT INTO handovr_m1.artifacts")) inserting = true;
+      if (sql === "COMMIT" && inserting && !lost) {
+        lost = true;
+        throw new Error("Synthetic pre-submission COMMIT failure");
+      }
+      return submit();
+    });
+    const model = m4Model();
+    const generate = vi.fn(model.generate);
+    try {
+      expect(
+        await generateOneArtifactJob(pool, { ...model, generate }, candidate),
+      ).toEqual({ status: "succeeded" });
+    } finally {
+      restore();
+    }
+    expect(lost).toBe(true);
+    expect(generate).toHaveBeenCalledTimes(1);
+    expect(await m4Artifacts(active)).toHaveLength(6);
+    expect(
+      await new PostgresGenerationJobs(second, active).readExecution(id),
+    ).toMatchObject([
+      {
+        status: "succeeded",
+        trace: { reconciliation: "replayed", publication: "committed" },
+      },
+    ]);
+  });
+
+  it("does not repeat an expired entered attempt and rejects a partial batch", async () => {
+    const { active, id, candidate } = await m4Source();
+    const worker = new PostgresGenerationJobs(pool, active);
+    const authority = lease(id);
+    value(await worker.claim(authority));
+    const source = value(await worker.loadInput(id, authority.leaseToken));
+    const context = buildArtifactContext(source);
+    if (!context.ok) throw new Error(context.code);
+    const batch = prepareArtifactBatch(source, m4Proposal(context.value), at());
+    if (!batch.ok) throw new Error(batch.code);
+    expect(
+      await worker.complete(
+        completion(id, authority.leaseToken),
+        batch.value.slice(0, 5) as unknown as PreparedArtifactBatch,
+      ),
+    ).toEqual({
+      ok: false,
+      code: "invalid_state",
+    });
+    value(await worker.beginInvocation(id, authority.leaseToken, {}));
+    await second.query(
+      "UPDATE handovr_m1.generation_jobs SET lease_until=clock_timestamp() WHERE id=$1",
+      [id],
+    );
+    const model = m4Model();
+    const generate = vi.fn(model.generate);
+    expect(
+      await generateOneArtifactJob(second, { ...model, generate }, candidate),
+    ).toEqual({ status: "idle" });
+    expect(generate).not.toHaveBeenCalled();
+    expect(await worker.readExecution(id)).toMatchObject([
+      {
+        status: "failed",
+        trace: { outcome: "invocation_unconfirmed" },
+      },
+    ]);
+    expect(await m4Artifacts(active)).toEqual([]);
+  });
+
+  it("creates only one authorized regeneration, keeps old versions, and preserves them after failure", async () => {
+    const { active, claim, candidate } = await m4Source();
+    expect(await generateOneArtifactJob(pool, m4Model(), candidate)).toEqual({
+      status: "succeeded",
+    });
+    const approved = (await m4Review(active, claim, "approve")).claim;
+    const repo = new PostgresGenerationJobs(pool, active);
+    const requirement = (await repo.listRegenerationRequirements())[0]!;
+    const authorization = {
+      actor: actor(active.projectId),
+      discoveryRevision: requirement.discovery_revision,
+      reviewRevision: requirement.review_revision,
+      sourceSequence: requirement.source_sequence,
+      previousJobId: requirement.previous_job_id,
+    };
+    expect(
+      await repo.authorizeRegeneration({
+        ...authorization,
+        actor: { ...authorization.actor, role: "invited_sme" },
+      }),
+    ).toEqual({
+      ok: false,
+      code: "scope_mismatch",
+    });
+    expect(
+      await repo.authorizeRegeneration({
+        ...authorization,
+        sourceSequence: authorization.sourceSequence + 1,
+      }),
+    ).toEqual({
+      ok: false,
+      code: "revision_conflict",
+    });
+    await vi.waitFor(
+      async () => {
+        const { rows } = await second.query<{ ready: boolean }>(
+          "SELECT available_at <= clock_timestamp() AS ready FROM handovr_m1.generation_sources WHERE project_id=$1 AND interview_id=$2",
+          bind(active),
+        );
+        expect(rows[0]?.ready).toBe(true);
+      },
+      { timeout: 7000, interval: 50 },
+    );
+    const ids = await Promise.all(
+      [repo, new PostgresGenerationJobs(second, active)].map(
+        async (worker) =>
+          value(await worker.authorizeRegeneration(authorization)).jobId,
+      ),
+    );
+    expect(new Set(ids).size).toBe(1);
+    const [id] = ids;
+    expect(
+      await generateOneArtifactJob(pool, m4Model(), { ...active, id: id! }),
+    ).toEqual({ status: "succeeded" });
+    const history = value(
+      await new PostgresArtifacts(second).history(active, "knowledge_document"),
+    );
+    expect(history).toMatchObject([
+      {
+        version: 2,
+        reviewStatus: "draft",
+        claimEvidence: [
+          { claimId: claim.id, claimRevision: 1, reviewStatus: "approved" },
+        ],
+      },
+      {
+        version: 1,
+        reviewStatus: "stale",
+        claimEvidence: [
+          { claimId: claim.id, claimRevision: 0, reviewStatus: "draft" },
+        ],
+      },
+    ]);
+    await m4Review(active, approved, "approve");
+    expect(await repo.authorizeRegeneration(authorization)).toEqual({
+      ok: false,
+      code: "revision_conflict",
+    });
+    const latest = (await repo.listRegenerationRequirements())[0]!;
+    const next = value(
+      await repo.authorizeRegeneration({
+        ...authorization,
+        reviewRevision: latest.review_revision,
+        previousJobId: latest.previous_job_id,
+      }),
+    );
+    const failed = m4Model(async () => ({
+      ok: false,
+      code: "invalid_output",
+      responseConfirmed: true,
+    }));
+    expect(
+      await generateOneArtifactJob(pool, failed, { ...active, id: next.jobId }),
+    ).toEqual({ status: "failed" });
+    expect(await m4Artifacts(active)).toHaveLength(12);
+    const unrelated = await session();
+    await voice.end(unrelated.callSid, "completed", "completed", unrelated);
+    expect(
+      await deleteProject(pool, {
+        projectId: active.projectId,
+        expectedRevision: 0,
+        actor: actor(active.projectId),
+      }),
+    ).toEqual({
+      ok: true,
+      value: undefined,
+    });
+    for (const table of [
+      "artifacts",
+      "artifact_claims",
+      "generation_jobs",
+      "generation_job_attempts",
+      "generation_requirements",
+    ])
+      expect(
+        (
+          await second.query(
+            "SELECT 1 FROM handovr_m1." + table + " WHERE project_id=$1",
+            [active.projectId],
+          )
+        ).rowCount,
+      ).toBe(0);
+    expect(
+      (
+        await second.query("SELECT 1 FROM handovr_m1.projects WHERE id=$1", [
+          unrelated.projectId,
+        ])
+      ).rowCount,
+    ).toBe(1);
+  }, 14000);
+
+  it("keeps the reduced writer out of the production repository runtime", async () => {
+    const { active, id, claim } = await m4Source();
+    const repo = new PostgresGenerationJobs(pool, active);
+    const authority = lease(id);
+    value(await repo.claim(authority));
+    const raw = completion(id, authority.leaseToken);
+    const fixture = fixtureArtifact(active, claim);
+    const erasedPrivateMethod: unknown = Reflect.get(repo, "publish");
+    if (typeof erasedPrivateMethod === "function")
+      await Reflect.apply(erasedPrivateMethod, repo, [
+        raw,
+        {
+          kind: "artifact",
+          digest: "0".repeat(64),
+          records: () => [fixture],
+        },
+      ]);
+    expect(await m4Artifacts(active)).toEqual([]);
+    expect(
+      await repo.reconcileCompletion(raw, {} as PreparedArtifactBatch),
+    ).toEqual({
+      ok: false,
+      code: "invalid_state",
+    });
+    expect(Reflect.has(repo, "run")).toBe(false);
+    expect(Reflect.has(repo, "claimHistoricalFixture")).toBe(false);
+    expect(Reflect.has(repo, "completeHistoricalFixture")).toBe(false);
+    expect(typeof erasedPrivateMethod).toBe("undefined");
+  });
+
+  it("does not enter the adapter when database lease time cannot preserve the completion reserve", async () => {
+    const { active, id, candidate } = await m4Source();
+    const model = m4Model();
+    const generate = vi.fn(model.generate);
+    const currentTime = Date.now.bind(Date);
+    // The application clock requests an absolute expiry that is only ten
+    // seconds in the database's future, although the worker sees 120 seconds.
+    const skew = vi
+      .spyOn(Date, "now")
+      .mockImplementation(() => currentTime() - 110_000);
+    try {
+      await generateOneArtifactJob(pool, { ...model, generate }, candidate);
+    } finally {
+      skew.mockRestore();
+    }
+    expect(generate).not.toHaveBeenCalled();
+    expect(await m4Artifacts(active)).toEqual([]);
+    expect(
+      await new PostgresGenerationJobs(second, active).readExecution(id),
+    ).toMatchObject([{ invocation_entered_at: null }]);
+  });
+
+  it("resamples database lease authority before durably entering synthesis", async () => {
+    const { active, id, candidate } = await m4Source();
+    const model = m4Model();
+    const generate = vi.fn(model.generate);
+    let loaded = false;
+    let shortened = false;
+    const restore = interceptGenerationSql(pool, async (sql, submit) => {
+      const result = await submit();
+      if (sql.includes("AND status = 'leased' AND lease_token = $4"))
+        loaded = true;
+      if (sql === "COMMIT" && loaded && !shortened) {
+        await second.query(
+          "UPDATE handovr_m1.generation_jobs SET lease_until=clock_timestamp()+interval '5 seconds' WHERE id=$1",
+          [id],
+        );
+        shortened = true;
+      }
+      return result;
+    });
+    try {
+      expect(
+        await generateOneArtifactJob(pool, { ...model, generate }, candidate),
+      ).toEqual({
+        status: "failed",
+      });
+    } finally {
+      restore();
+    }
+    expect(shortened).toBe(true);
+    expect(generate).not.toHaveBeenCalled();
+    expect(await m4Artifacts(active)).toEqual([]);
+    expect(
+      await new PostgresGenerationJobs(second, active).readExecution(id),
+    ).toMatchObject([
+      { invocation_entered_at: null, trace: { actualInvocations: 0 } },
+    ]);
+  });
+
+  it("charges time spent in request hooks to the dispatch worker budget", async () => {
+    const app = Fastify();
+    app.addHook("onRequest", async () => {
+      await delay(80);
+    });
+    const model = m4Model();
+    const generate = vi.fn(model.generate);
+    const routePool = openVoicePool(databaseUrl);
+    addGenerationDispatch(
+      app,
+      routePool,
+      config.CRON_SECRET,
+      { ...model, generate },
+      { deadlineMs: 30 },
+    );
+    let checkouts = 0;
+    routePool.on("acquire", () => {
+      checkouts += 1;
+    });
+    try {
+      const response = await app.inject({
+        method: "POST",
+        url: generationDispatchPath,
+        headers: { authorization: "Bearer " + config.CRON_SECRET },
+      });
+      expect(response.statusCode).toBe(200);
+      expect(response.json()).toEqual({ status: "budget_exhausted" });
+      expect(checkouts).toBe(0);
+      expect(generate).not.toHaveBeenCalled();
+    } finally {
+      await app.close();
+      await routePool.end();
+    }
+  });
+
+  it("rejects body framing before waiting for a dispatch payload", async () => {
+    const model = m4Model();
+    const generate = vi.fn(model.generate);
+    const app = await buildApp(
+      {
+        NODE_ENV: "test",
+        LOG_LEVEL: "silent",
+        voice: {
+          ...config,
+          DATABASE_URL: databaseUrl,
+          VOICE_DISCOVERY_MODE: "durable",
+          ARTIFACT_GENERATION_ENABLED: "true",
+        },
+      },
+      undefined,
+      undefined,
+      undefined,
+      { ...model, generate },
+    );
+    try {
+      await app.listen({ host: "127.0.0.1", port: 0 });
+      const address = app.server.address() as AddressInfo;
+      const response = await new Promise<number | undefined>(
+        (resolve, reject) => {
+          const req = httpRequest(
+            {
+              host: "127.0.0.1",
+              port: address.port,
+              path: generationDispatchPath,
+              method: "POST",
+              headers: {
+                authorization: "Bearer " + config.CRON_SECRET,
+                "content-type": "application/json",
+                "content-length": "1",
+              },
+              signal: AbortSignal.timeout(1_000),
+            },
+            (response) => {
+              response.resume();
+              resolve(response.statusCode);
+            },
+          );
+          req.on("error", reject);
+          req.flushHeaders();
+        },
+      );
+      expect(response).toBe(400);
+      expect(generate).not.toHaveBeenCalled();
+    } finally {
+      await app.close();
+    }
+  });
+
+  it("protects M4 dispatch and returns only bounded job status", async () => {
+    const { active } = await m4Source();
+    const generate = vi.fn(m4Model().generate);
+    const app = await buildApp(
+      {
+        NODE_ENV: "test",
+        LOG_LEVEL: "silent",
+        voice: {
+          ...config,
+          DATABASE_URL: databaseUrl,
+          VOICE_DISCOVERY_MODE: "durable",
+          ARTIFACT_GENERATION_ENABLED: "true",
+        },
+      },
+      undefined,
+      undefined,
+      undefined,
+      { modelId: "scripted", generate },
+    );
+    try {
+      const denied = await app.inject({
+        method: "POST",
+        url: generationDispatchPath,
+      });
+      expect(denied.statusCode).toBe(401);
+      expect(denied.headers["cache-control"]).toContain("no-store");
+      expect(
+        (await app.inject({ method: "GET", url: generationDispatchPath }))
+          .statusCode,
+      ).toBe(405);
+      // Other repository cases also create pending jobs. Drain exactly this fixture first.
+      await pool.query(
+        "UPDATE handovr_m1.generation_jobs SET available_at='2000-01-01' WHERE project_id=$1",
+        [active.projectId],
+      );
+      const done = await app.inject({
+        method: "POST",
+        url: generationDispatchPath,
+        headers: { authorization: "Bearer " + config.CRON_SECRET },
+      });
+      expect(done.statusCode).toBe(200);
+      expect(done.json()).toEqual({ status: "succeeded" });
+      expect(done.headers["vercel-cdn-cache-control"]).toBe("no-store");
+      expect(generate).toHaveBeenCalledTimes(1);
+      expect(await m4Artifacts(active)).toHaveLength(6);
+    } finally {
+      await app.close();
+    }
+  });
+
   const completion = (jobId: string, leaseToken: string) => ({
     jobId,
     leaseToken,
@@ -334,7 +1985,7 @@ run("M3 disposable PostgreSQL persistence", () => {
           "SELECT version FROM handovr_m1.migrations ORDER BY version",
         )
       ).rows,
-    ).toEqual([1, 2, 3, 4, 5].map((version) => ({ version })));
+    ).toEqual([1, 2, 3, 4, 5, 6].map((version) => ({ version })));
   });
 
   it.each([1, 2])(
@@ -680,7 +2331,142 @@ run("M3 disposable PostgreSQL persistence", () => {
             "SELECT max(version) AS version FROM handovr_m1.migrations",
           )
         ).rows,
+      ).toEqual([{ version: 6 }]);
+    } finally {
+      await legacy.close();
+    }
+  }, 15000);
+
+  it("upgrades migration 005 transactionally and preserves old artifact, job and regeneration rows", async () => {
+    const legacy = await database();
+    try {
+      await reviewedSchema(legacy.pool);
+      await legacy.pool.query(
+        await readFile(
+          new URL(
+            "../migrations/005_discovery_recovery_and_generation_consistency.sql",
+            import.meta.url,
+          ),
+          "utf8",
+        ),
+      );
+      await legacy.pool.query("INSERT INTO handovr_m1.migrations VALUES (5)");
+      const old = new VoiceStore(
+        legacy.pool,
+        config.INVITATION_VERIFIER_SECRET,
+        5,
+        true,
+      );
+      const active = await session(old);
+      await old.persistTurn(
+        active,
+        "voice:" + active.sessionSid + "_2",
+        "user",
+        statement,
+        at(),
+      );
+      await old.end(active.callSid, "completed", "completed", active);
+      const scope = bind(active);
+      const {
+        rows: [job],
+      } = await legacy.pool.query<{ id: string; source_sequence: number }>(
+        "SELECT id, source_sequence FROM handovr_m1.generation_jobs WHERE project_id=$1 AND interview_id=$2",
+        scope,
+      );
+      if (!job) throw new Error("Missing legacy job");
+      const key = randomUUID();
+      await legacy.pool.query(
+        `UPDATE handovr_m1.generation_jobs SET status='succeeded', attempt=1,
+        completed_at=clock_timestamp(), lease_token=$2,completion_key=$2,completion_hash=repeat('0',64) WHERE id=$1`,
+        [job.id, key],
+      );
+      await legacy.pool.query(
+        `INSERT INTO handovr_m1.generation_job_attempts
+        (project_id,interview_id,job_id,attempt,lease_token) VALUES ($1,$2,$3,1,$4)`,
+        [...scope, job.id, key],
+      );
+      const artifact = artifactSchema.parse({
+        id: "artifact:legacy",
+        projectId: active.projectId,
+        interviewId: active.interviewId,
+        version: 1,
+        type: "business_rules",
+        rules: [],
+        claimDependencies: [],
+        reviewStatus: "draft",
+        generation: { generatedAt: at() },
+        staleness: { stale: false },
+        createdAt: at(),
+        updatedAt: at(),
+      });
+      await legacy.pool.query(
+        `INSERT INTO handovr_m1.artifacts
+        (project_id,interview_id,id,job_id,kind,version,status,payload)
+        VALUES ($1,$2,$3,$4,$5,1,'draft',$6)`,
+        [...scope, artifact.id, job.id, artifact.type, artifact],
+      );
+      await legacy.pool.query(
+        `INSERT INTO handovr_m1.generation_requirements
+        (project_id,interview_id,discovery_revision,review_revision,source_sequence,previous_job_id)
+        VALUES ($1,$2,0,1,$3,$4)`,
+        [...scope, job.source_sequence, job.id],
+      );
+      await legacy.pool.query(
+        "ALTER TABLE handovr_m1.generation_job_attempts ADD COLUMN trace text",
+      );
+      await expect(migrateDatabase(legacy.pool)).rejects.toMatchObject({
+        code: "42701",
+      });
+      expect(
+        (
+          await legacy.pool.query(
+            "SELECT max(version) AS version FROM handovr_m1.migrations",
+          )
+        ).rows,
       ).toEqual([{ version: 5 }]);
+      expect(
+        (
+          await legacy.pool.query(
+            "SELECT 1 FROM information_schema.columns WHERE table_schema='handovr_m1' AND table_name='generation_job_attempts' AND column_name='artifact_worker'",
+          )
+        ).rowCount,
+      ).toBe(0);
+      await legacy.pool.query(
+        "ALTER TABLE handovr_m1.generation_job_attempts DROP COLUMN trace",
+      );
+      await Promise.all([
+        migrateDatabase(legacy.pool),
+        migrateDatabase(legacy.pool),
+      ]);
+      await migrateDatabase(legacy.pool);
+      expect(
+        (
+          await legacy.pool.query(
+            "SELECT max(version) AS version FROM handovr_m1.migrations",
+          )
+        ).rows,
+      ).toEqual([{ version: 6 }]);
+      expect(
+        value(
+          await new PostgresArtifacts(legacy.pool).find(active, artifact.id),
+        ),
+      ).toEqual(artifact);
+      const repo = new PostgresGenerationJobs(legacy.pool, active);
+      expect(await repo.readExecution(job.id)).toMatchObject([
+        {
+          status: "succeeded",
+          attempt: 1,
+          invocation_entered_at: null,
+          trace: {},
+        },
+      ]);
+      expect(await repo.listRegenerationRequirements()).toMatchObject([
+        {
+          status: "awaiting_authorization",
+          previous_job_id: job.id,
+          authorized_job_id: null,
+        },
+      ]);
     } finally {
       await legacy.close();
     }
@@ -740,7 +2526,7 @@ run("M3 disposable PostgreSQL persistence", () => {
             "SELECT max(version) AS version FROM handovr_m1.migrations",
           )
         ).rows,
-      ).toEqual([{ version: 5 }]);
+      ).toEqual([{ version: 6 }]);
       await expect(
         connection.query("CREATE TABLE handovr_m1.forbidden (id integer)"),
       ).rejects.toMatchObject({ code: "42501" });
@@ -1372,8 +3158,8 @@ run("M3 disposable PostgreSQL persistence", () => {
     );
     await voice.end(active.callSid, "completed", "completed");
     const jobId = await readyJob(active);
-    const first = new PostgresGenerationJobs(pool, active);
-    const other = new PostgresGenerationJobs(second, active);
+    const first = new HistoricalM3GenerationFixtures(pool, active);
+    const other = new HistoricalM3GenerationFixtures(second, active);
     const results = await Promise.all(
       [first, other].map((worker) =>
         measure("job claim", () => worker.claim(lease(jobId))),
@@ -1438,7 +3224,7 @@ run("M3 disposable PostgreSQL persistence", () => {
     await admit(active);
     await voice.end(active.callSid, "completed", "completed", active);
     const id = await readyJob(active);
-    const worker = new PostgresGenerationJobs(pool, active);
+    const worker = new HistoricalM3GenerationFixtures(pool, active);
     const authority = lease(id);
     value(await worker.claim(authority));
     await voice.withdrawConsent(active, 5);
@@ -1887,7 +3673,7 @@ run("M3 disposable PostgreSQL persistence", () => {
       // The callback has no in-process closure decision.
       await voice.end(active.callSid, "interrupted", "interruption");
       const initialId = await readyJob(active);
-      const worker = new PostgresGenerationJobs(second, active);
+      const worker = new HistoricalM3GenerationFixtures(second, active);
       const initialLease = lease(initialId);
       value(await worker.claim(initialLease));
       const prior = value(
@@ -1917,9 +3703,10 @@ run("M3 disposable PostgreSQL persistence", () => {
       const replacement = jobs.rows[1]!;
       const artifact = fixtureArtifact(active, firstClaim);
       expect(
-        await worker.complete(completion(initialId, initialLease.leaseToken), [
-          artifact,
-        ]),
+        await worker.publishFixture(
+          completion(initialId, initialLease.leaseToken),
+          [artifact],
+        ),
       ).toEqual({ ok: false, code: "lease_lost" });
       await makeClaimable(replacement.id);
       const authority = lease(replacement.id);
@@ -1968,14 +3755,16 @@ run("M3 disposable PostgreSQL persistence", () => {
       expect(await readKnowledge(pool, active)).toEqual(before);
       const finish = completion(replacement.id, authority.leaseToken);
       expect(
-        await worker.complete(finish, [fixtureArtifact(active, invalidated)]),
+        await worker.publishFixture(finish, [
+          fixtureArtifact(active, invalidated),
+        ]),
       ).toEqual({ ok: false, code: "invalid_state" });
-      expect(value(await worker.complete(finish, [artifact])).status).toBe(
-        "succeeded",
-      );
-      expect(value(await worker.complete(finish, [artifact])).status).toBe(
-        "succeeded",
-      );
+      expect(
+        value(await worker.publishFixture(finish, [artifact])).status,
+      ).toBe("succeeded");
+      expect(
+        value(await worker.publishFixture(finish, [artifact])).status,
+      ).toBe("succeeded");
       expect(
         (
           await pool.query(
@@ -2068,7 +3857,7 @@ run("M3 disposable PostgreSQL persistence", () => {
     );
     if (!job) throw new Error("Missing replacement job");
     await makeClaimable(job.id);
-    const worker = new PostgresGenerationJobs(second, active);
+    const worker = new HistoricalM3GenerationFixtures(second, active);
     const authority = lease(job.id);
     value(await worker.claim(authority));
     const snapshot = value(
@@ -2088,7 +3877,7 @@ run("M3 disposable PostgreSQL persistence", () => {
     await apply(await admit(active));
     await voice.end(active.callSid, "completed", "completed", active);
     const id = await readyJob(active);
-    const worker = new PostgresGenerationJobs(second, active);
+    const worker = new HistoricalM3GenerationFixtures(second, active);
     const authority = lease(id);
     value(await worker.claim(authority));
     await pool.query(
@@ -2134,7 +3923,7 @@ run("M3 disposable PostgreSQL persistence", () => {
         )
       ).rows;
     const firstReplacement = (await jobs())[1]!;
-    const worker = new PostgresGenerationJobs(second, active);
+    const worker = new HistoricalM3GenerationFixtures(second, active);
     expect(await worker.claim(lease(firstReplacement.id))).toEqual({
       ok: false,
       code: "lease_lost",
@@ -2181,14 +3970,16 @@ run("M3 disposable PostgreSQL persistence", () => {
       const claim = (await apply(await admit(active))).claims[0]!;
       await voice.end(active.callSid, "completed", "completed", active);
       const id = await readyJob(active);
-      const worker = new PostgresGenerationJobs(pool, active);
+      const worker = new HistoricalM3GenerationFixtures(pool, active);
       const authority = lease(id);
       if (action === "complete") value(await worker.claim(authority));
       const artifact = fixtureArtifact(active, claim);
       const [worked, reviewed] = await Promise.all([
         action === "claim"
           ? worker.claim(authority)
-          : worker.complete(completion(id, authority.leaseToken), [artifact]),
+          : worker.publishFixture(completion(id, authority.leaseToken), [
+              artifact,
+            ]),
         reviewClaim(active, claim, "approve"),
       ]);
       expect(reviewed.ok).toBe(true);
@@ -2226,7 +4017,7 @@ run("M3 disposable PostgreSQL persistence", () => {
     const claim = (await apply(await admit(active))).claims[0]!;
     await voice.end(active.callSid, "completed", "completed", active);
     const id = await readyJob(active);
-    const worker = new PostgresGenerationJobs(pool, active);
+    const worker = new HistoricalM3GenerationFixtures(pool, active);
     const authority = lease(id);
     value(await worker.claim(authority));
     const restore = setupFault(second, (sql) => {
@@ -2359,7 +4150,7 @@ run("M3 disposable PostgreSQL persistence", () => {
       },
     );
     const id = await readyJob(active);
-    const worker = new PostgresGenerationJobs(second, active);
+    const worker = new HistoricalM3GenerationFixtures(second, active);
     const authority = lease(id);
     value(await worker.claim(authority));
     const source = value(await worker.loadInput(id, authority.leaseToken));
@@ -2392,7 +4183,7 @@ run("M3 disposable PostgreSQL persistence", () => {
     });
     const finish = completion(id, authority.leaseToken);
     expect(
-      await worker.complete(finish, [
+      await worker.publishFixture(finish, [
         {
           ...artifact,
           claimDependencies: [{ claimId: claim.id, claimRevision: 3 }],
@@ -2402,19 +4193,19 @@ run("M3 disposable PostgreSQL persistence", () => {
     expect(
       value(
         await measure("job completion", () =>
-          worker.complete(finish, [artifact]),
+          worker.publishFixture(finish, [artifact]),
         ),
       ).status,
     ).toBe("succeeded");
     expect(
       value(
         await measure("job completion", () =>
-          worker.complete(finish, [artifact]),
+          worker.publishFixture(finish, [artifact]),
         ),
       ).status,
     ).toBe("succeeded");
     expect(
-      await worker.complete(finish, [{ ...artifact, version: 2 }]),
+      await worker.publishFixture(finish, [{ ...artifact, version: 2 }]),
     ).toEqual({ ok: false, code: "duplicate" });
     const reviewer = actor(active.projectId);
     const review = {

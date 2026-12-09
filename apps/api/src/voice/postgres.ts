@@ -47,6 +47,10 @@ export async function transaction<T>(
   deadline?: VoiceDeadline,
 ): Promise<T> {
   let client: PoolClient | undefined;
+  let connectionError: Error | undefined;
+  const onConnectionError = (error: Error) => {
+    connectionError ??= error;
+  };
   let sentCommit = false;
   let abandoned = false;
   let timer: NodeJS.Timeout | undefined;
@@ -54,6 +58,7 @@ export async function transaction<T>(
   const deadlineError = () =>
     new VoiceDatabaseDeadline(client ? "work" : "acquire");
   const check = () => {
+    if (connectionError) throw connectionError;
     if (
       abandoned ||
       (deadline && (remainingMs(deadline) === 0 || deadline.signal?.aborted))
@@ -64,7 +69,16 @@ export async function transaction<T>(
   const release = (destroy: boolean) => {
     const leased = client;
     client = undefined;
-    leased?.release(destroy);
+    if (!leased) return;
+    if (destroy || connectionError) {
+      // PostgreSQL can terminate a checked-out connection between queries.
+      // Keep its listener until shutdown so a second socket error is handled.
+      leased.once("end", () => leased.off("error", onConnectionError));
+      leased.release(true);
+    } else {
+      leased.off("error", onConnectionError);
+      leased.release();
+    }
   };
   let abort: (() => void) | undefined;
 
@@ -79,6 +93,7 @@ export async function transaction<T>(
       throw error;
     }
     client = acquired;
+    acquired.on("error", onConnectionError);
     const query: VoiceTransaction["query"] = (text, values) => {
       check();
       return acquired.query(text, values);
@@ -120,6 +135,7 @@ export async function transaction<T>(
       }
       if (
         abandoned ||
+        connectionError ||
         error instanceof VoiceDatabaseDeadline ||
         (error instanceof Error && error.message === "Query read timeout")
       ) {

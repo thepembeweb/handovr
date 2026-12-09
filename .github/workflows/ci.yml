@@ -44,6 +44,16 @@ jobs:
       - run: pnpm test
         env:
           M1_TEST_DATABASE_URL: postgresql://postgres@127.0.0.1:${{ job.services.postgres.ports[5432] }}/handovr_m1
+      - run: pnpm --silent discovery:evaluate
+      - run: pnpm --silent artifacts:evaluate
       - run: pnpm build
       - run: pnpm --filter @handovr/api voice:vercel
       - run: node apps/api/scripts/smoke-vercel.mjs
+      - name: Exercise packaged durable discovery and generation
+        env:
+          M3_PACKAGED_DATABASE_URL: postgresql://postgres@127.0.0.1:${{ job.services.postgres.ports[5432] }}/handovr_m1_m3_packaged
+          DATABASE_URL_UNPOOLED: postgresql://postgres@127.0.0.1:${{ job.services.postgres.ports[5432] }}/handovr_m1_m3_packaged
+        run: |
+          docker exec ${{ job.services.postgres.id }} createdb -U postgres handovr_m1_m3_packaged
+          pnpm --filter @handovr/api voice:operator migrate
+          pnpm --filter @handovr/api exec node --import tsx scripts/smoke-vercel.mjs
