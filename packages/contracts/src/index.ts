@@ -12,3 +12,4 @@ export * from "./review.js";
 export * from "./jobs.js";
 export * from "./model.js";
 export * from "./operations.js";
+export * from "./studio.js";

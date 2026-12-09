@@ -1,6 +1,7 @@
 import assert from "node:assert/strict";
 import { once } from "node:events";
 import { randomBytes } from "node:crypto";
+import { readFile, readdir } from "node:fs/promises";
 import twilio from "twilio";
 import { WebSocket } from "ws";
 
@@ -121,11 +122,33 @@ const fixture = {
   VOICE_RUNTIME_MAX_SECONDS: "300",
 };
 const root = new URL("../../../.vercel/output/functions/api/", import.meta.url);
+const outputRoot = new URL("../../", root);
+const manifest = JSON.parse(
+  await readFile(new URL("config.json", outputRoot), "utf8"),
+);
+const fallback = manifest.routes.find((route) => route.dest === "/index.html");
+assert.ok(
+  new RegExp(fallback.src).test(
+    "/projects/project%3Afixture/interviews/interview%3Afixture/artifacts",
+  ),
+);
+assert.ok(!new RegExp(fallback.src).test("/api/internal/artifact-dispatch"));
+assert.ok(!new RegExp(fallback.src).test("/api/voice/stream"));
+const assets = new URL("static/assets/", outputRoot);
+for (const file of await readdir(assets)) {
+  if (!file.endsWith(".js")) continue;
+  assert.doesNotMatch(
+    await readFile(new URL(file, assets), "utf8"),
+    /INVITATION_VERIFIER_SECRET|TWILIO_AUTH_TOKEN|CRON_SECRET|studio_credentials|synthetic-unreachable/,
+  );
+}
+
 Object.assign(process.env, {
   VERCEL: "0",
   NODE_ENV: "test",
   LOG_LEVEL: "silent",
   VOICE_ENABLED: "false",
+  STUDIO_ENABLED: "false",
 });
 const { default: baselineServer } = await import(
   new URL("health.func/index.mjs", root)
@@ -331,5 +354,65 @@ async function durableInterview(url, signature) {
   } finally {
     socket?.terminate();
     await pool.end();
+  }
+}
+
+if (durableUrl) {
+  const { openVoicePool } = await import("../src/voice/postgres.ts");
+  const { provisionManager } = await import("../src/studio/auth.ts");
+  const local = openVoicePool(durableUrl);
+  const credentials = {
+    username: "packaged-manager",
+    password: randomBytes(24).toString("base64url"),
+  };
+  try {
+    await provisionManager(local, credentials.username, credentials.password);
+  } finally {
+    await local.end();
+  }
+  const studioOrigin = "https://studio.fixture.example";
+  Object.assign(process.env, {
+    NODE_ENV: "test",
+    VERCEL: "0",
+    VOICE_ENABLED: "false",
+    STUDIO_ENABLED: "true",
+    STUDIO_ORIGIN: studioOrigin,
+    DATABASE_URL: durableUrl,
+  });
+  const { default: studioServer } = await import(
+    new URL("studio.func/index.mjs", root)
+  );
+  studioServer.listen(0, "127.0.0.1");
+  await once(studioServer, "listening");
+  try {
+    const base = "http://127.0.0.1:" + studioServer.address().port;
+    const path = (original) =>
+      base + "/api/studio?__studio_route=" + encodeURIComponent(original);
+    const protectedResult = await fetch(path("/api/projects"));
+    assert.equal(protectedResult.status, 401);
+    assert.match(protectedResult.headers.get("cache-control"), /no-store/);
+    const rejected = await fetch(
+      path("/api/projects/../internal/artifact-dispatch"),
+      { method: "POST" },
+    );
+    assert.equal(rejected.status, 404);
+    const signedIn = await fetch(path("/api/auth/login"), {
+      method: "POST",
+      headers: { origin: studioOrigin, "content-type": "application/json" },
+      body: JSON.stringify(credentials),
+    });
+    assert.equal(signedIn.status, 200);
+    const cookie = signedIn.headers.get("set-cookie");
+    assert.match(cookie, /^__Host-handovr-studio=/);
+    assert.match(cookie, /HttpOnly; SameSite=Strict; Max-Age=28800; Secure/);
+    const summary = await fetch(path("/api/dashboard"), {
+      headers: { cookie: cookie.split(";")[0] },
+    });
+    assert.equal(summary.status, 200);
+    assert.equal((await summary.json()).projects, 0);
+  } finally {
+    await new Promise((resolve, reject) =>
+      studioServer.close((error) => (error ? reject(error) : resolve())),
+    );
   }
 }

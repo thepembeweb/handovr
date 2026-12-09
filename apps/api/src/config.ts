@@ -2,7 +2,29 @@ import { z } from "zod";
 import {
   packagedVoiceRuntimeSeconds,
   voiceSettingsSchema,
+  ttl,
 } from "./voice/settings.js";
+
+const studioSettingsSchema = z.object({
+  STUDIO_ORIGIN: z
+    .string()
+    .url()
+    .refine((value) => {
+      if (!URL.canParse(value)) return false;
+      const url = new URL(value);
+      return (
+        url.origin === value &&
+        (url.protocol === "https:" ||
+          (url.protocol === "http:" &&
+            ["localhost", "127.0.0.1", "[::1]"].includes(url.hostname)))
+      );
+    }, "Use the canonical Studio origin"),
+  DATABASE_URL: z
+    .string()
+    .url()
+    .refine((value) => /^postgres(ql)?:\/\//.test(value)),
+  INVITATION_TTL_SECONDS: ttl,
+});
 
 export const environmentSchema = z
   .object({
@@ -29,8 +51,38 @@ export const environmentSchema = z
       .positive()
       .default(1800),
     voice: voiceSettingsSchema.optional(),
+    studio: studioSettingsSchema.optional(),
   })
   .superRefine((value, ctx) => {
+    if (
+      value.studio &&
+      value.voice &&
+      value.studio.DATABASE_URL !== value.voice.DATABASE_URL
+    ) {
+      ctx.addIssue({
+        code: z.ZodIssueCode.custom,
+        path: ["studio"],
+        message: "Studio and Voice must share the canonical database",
+      });
+    }
+    if (value.NODE_ENV === "production" && value.studio) {
+      const db = URL.canParse(value.studio.DATABASE_URL)
+        ? new URL(value.studio.DATABASE_URL)
+        : undefined;
+      if (
+        !value.studio.STUDIO_ORIGIN.startsWith("https://") ||
+        !db ||
+        !/-pooler\.[^.]+(?:\.[^.]+)*\.neon\.tech$/.test(db.hostname) ||
+        db.searchParams.get("sslmode") !== "verify-full"
+      ) {
+        ctx.addIssue({
+          code: z.ZodIssueCode.custom,
+          path: ["studio"],
+          message:
+            "Production Studio requires HTTPS and the pooled Neon URL with sslmode=verify-full",
+        });
+      }
+    }
     if (
       value.INTERVIEW_DEFAULT_DURATION_SECONDS >
       value.INTERVIEW_MAX_DURATION_SECONDS
@@ -72,10 +124,15 @@ export function loadEnvironment(
     .enum(["true", "false"])
     .default("false")
     .parse(input.VOICE_ENABLED);
+  const studioEnabled = z
+    .enum(["true", "false"])
+    .default("false")
+    .parse(input.STUDIO_ENABLED);
   const environment = environmentSchema.parse({
     ...input,
     NODE_ENV: input.VERCEL === "1" ? "production" : input.NODE_ENV,
     voice: enabled === "true" ? input : undefined,
+    studio: studioEnabled === "true" ? input : undefined,
   });
   if (
     packagedMaximum !== undefined &&

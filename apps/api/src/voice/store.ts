@@ -28,9 +28,9 @@ import {
   validateTransition,
 } from "@handovr/discovery";
 import {
-  invitationVerifier,
+  invitationMaterial,
+  invitationSelector,
   matchesInvitation,
-  newInvitationCode,
 } from "./invitation.js";
 import {
   transaction,
@@ -194,11 +194,14 @@ export class VoiceStore {
     maxSeconds: number,
   ) {
     for (let retry = 0; retry < 5; retry++) {
-      const code = newInvitationCode();
       const id = "interview:" + randomUUID();
       const projectId = "project:" + randomUUID();
       const participantId = "participant:" + randomUUID();
       const invitationId = "invitation:" + randomUUID();
+      const { code, selector, verifier } = invitationMaterial(
+        this.verifierSecret,
+        invitationId,
+      );
       const now = new Date();
       const expiresAt = new Date(
         now.getTime() + ttlSeconds * 1000,
@@ -227,7 +230,7 @@ export class VoiceStore {
       const saved = await transaction(this.pool, async (client) => {
         const slot = await client.query(
           "SELECT 1 FROM handovr_m1.interviews WHERE selector = $1",
-          [this.selector(code)],
+          [selector],
         );
         if (slot.rowCount) return false;
         if (this.durableDiscovery) {
@@ -279,8 +282,8 @@ export class VoiceStore {
             id,
             participantId,
             invitationId,
-            this.selector(code),
-            invitationVerifier(this.verifierSecret, invitationId, code),
+            selector,
+            verifier,
             expiresAt,
             state,
           ],
@@ -299,14 +302,6 @@ export class VoiceStore {
       if (saved) return { code, projectId, interviewId: id, expiresAt };
     }
     throw new Error("Could not allocate invitation");
-  }
-
-  private selector(code: string) {
-    return invitationVerifier(
-      this.verifierSecret,
-      "numeric-selector-v1",
-      code.slice(0, 6),
-    );
   }
 
   async inbound(sid: string): Promise<Admission> {
@@ -352,7 +347,7 @@ export class VoiceStore {
         `
         SELECT * FROM handovr_m1.interviews WHERE selector = $1 FOR UPDATE
       `,
-        [this.selector(code)],
+        [invitationSelector(this.verifierSecret, code)],
       );
       const nextStep = randomUUID();
       let accepted = false;

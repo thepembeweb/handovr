@@ -7,8 +7,8 @@ export default defineConfig({
   server: {
     port: 3000,
     proxy: {
-      "/api": "http://localhost:3001",
-      "/health": "http://localhost:3001",
+      "/api": process.env.HANDOVR_DEV_API_URL ?? "http://127.0.0.1:3001",
+      "/health": process.env.HANDOVR_DEV_API_URL ?? "http://127.0.0.1:3001",
     },
   },
   test: { environment: "jsdom", globals: true },

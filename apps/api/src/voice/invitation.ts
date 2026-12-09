@@ -29,3 +29,17 @@ export function matchesInvitation(
     verifier,
   );
 }
+
+export function invitationSelector(secret: string, code: string) {
+  return invitationVerifier(secret, "numeric-selector-v1", code.slice(0, 6));
+}
+
+export function invitationMaterial(secret: string, invitationId: string) {
+  const code = newInvitationCode();
+  return {
+    code,
+    invitationId,
+    selector: invitationSelector(secret, code),
+    verifier: invitationVerifier(secret, invitationId, code),
+  };
+}

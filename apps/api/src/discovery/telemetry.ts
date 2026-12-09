@@ -298,7 +298,18 @@ export async function recordRecoveryObservation(
   );
 }
 
-export async function readDiscoveryTrace(pool: Pool, scope: Scope, limit = 50) {
+export async function readDiscoveryTrace(
+  pool: Pool,
+  scope: Scope,
+  limit = 50,
+  page: { offset?: number; requireConsent?: boolean } = {},
+) {
+  const offset = z
+    .number()
+    .int()
+    .min(0)
+    .max(10000)
+    .parse(page.offset ?? 0);
   const bounded = z.number().int().min(1).max(100).parse(limit);
   const project = domainIdSchema.parse(scope.projectId);
   const interview = domainIdSchema.parse(scope.interviewId);
@@ -317,8 +328,10 @@ export async function readDiscoveryTrace(pool: Pool, scope: Scope, limit = 50) {
       }>(
         `SELECT turn_id, trace_id, stage, elapsed_ms, operation_key, observation_index, metadata, recorded_at
         FROM handovr_m1.discovery_events WHERE project_id = $1 AND interview_id = $2
-        ORDER BY recorded_at DESC, trace_id, observation_index DESC, event_id LIMIT $3`,
-        [project, interview, bounded],
+        AND ($5::boolean IS FALSE OR EXISTS (SELECT 1 FROM handovr_m1.interviews i WHERE i.project_id=$1 AND i.id=$2
+          AND i.state->>'consentStatus'='granted' AND i.withdrawn_at IS NULL))
+        ORDER BY recorded_at DESC, trace_id, observation_index DESC, event_id LIMIT $3 OFFSET $4`,
+        [project, interview, bounded, offset, page.requireConsent === true],
       );
       return rows.map((row) => ({
         ...row,

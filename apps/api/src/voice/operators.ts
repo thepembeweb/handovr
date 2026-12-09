@@ -15,10 +15,12 @@ const migrationFiles = [
   "004_generation_handoff.sql",
   "005_discovery_recovery_and_generation_consistency.sql",
   "006_artifact_generation.sql",
+  "007_studio_authority.sql",
 ] as const;
 
 export const migrateVoice = (pool: Pool) => migrate(pool, 2);
-export const migrateDatabase = (pool: Pool) =>
+export const migrateDatabase = (pool: Pool) => migrate(pool, 6);
+export const migrateStudio = (pool: Pool) =>
   migrate(pool, migrationFiles.length);
 
 async function migrate(pool: Pool, count: number) {
@@ -70,7 +72,7 @@ async function run() {
   const pool = openVoicePool(url);
   try {
     if (operation === "migrate") {
-      await migrateDatabase(pool);
+      await migrateStudio(pool);
       process.stdout.write("Database migrations applied or already current\n");
     } else if (operation === "enqueue") {
       process.stdout.write("Job ID " + (await enqueueDemoJob(pool)) + "\n");
