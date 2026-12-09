@@ -1,0 +1,15 @@
+# M6 real-model artifact faithfulness
+
+Run the accepted synthesis adapter through protected durable dispatch on committed synthetic evidence after confirming the available allowance. Real-model jobs and human adjudication are pending. The [M5 baseline](M5-handovr-studio.md) records scripted results.
+
+Evaluate each substantive unit in the document, business rules, workflow, graph, gap report and transcript. Record artifact and version, exact claim revision or SME turn, support, outcome and reason. Check unsupported facts, reversed ordering, omitted conditions and exceptions, applicability, approval authority, quantities, units, contradictions, inferred ordering and explicit unknowns. Compare regenerated and historical versions against their own evidence.
+
+| Metric                                  | Target | M6 result |
+| --------------------------------------- | -----: | --------- |
+| Human-adjudicated faithfulness          |   ≥90% | Pending   |
+| Provenance validity                     |   100% | Pending   |
+| Required artifact completeness          |   100% | Pending   |
+| Deterministic security                  |   100% | Pending   |
+| Admission through confirmed publication | ≤120 s | Pending   |
+
+Report run ID, exact SHA, model and prompt, job references, sample counts, numerators and denominators, failures, uncertain publication, model invocation count, token usage and actual cost. Measure from durable worker admission through confirmed publication and report median, nearest-rank P95 and maximum with database timing. [Publication and deadline safeguards](M4-R01-V01-publication-deadline-verification.md)
