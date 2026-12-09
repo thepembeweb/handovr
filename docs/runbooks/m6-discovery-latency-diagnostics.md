@@ -52,7 +52,7 @@ Execution requires explicit owner authorization. Obtain a current Handovr-only O
 The prepared command requires explicit live selection and every confirmation. Record the owner approval separately before setting the flags. Populate the two PowerShell variables with the verified amounts for this window and provide the project key through the operator environment.
 
 ```powershell
-pnpm --filter @handovr/api discovery:envelope --execute-live --confirm-owner-approval --confirm-usage-reconciled --remaining-usd $verifiedRemainingUsd --verified-estimate-usd $verifiedEstimateUsd
+pnpm --filter @handovr/api discovery:envelope --execute-live --profile openai-4.1-mini-discovery-v1 --confirm-owner-approval --confirm-usage-reconciled --remaining-usd $verifiedRemainingUsd --verified-estimate-usd $verifiedEstimateUsd
 ```
 
 This mode uses the first complete-process synthetic supplier-onboarding fixture, `gpt-4.1-mini-2025-04-14` and the production strict schema and prompt. It permits exactly one local request attempt, zero retries and one 20 s monotonic window from preparation through response validation. The USD 0.008 reserve is a planning amount. The same compiled application startup and tests continue to use their own production controls.
@@ -62,3 +62,5 @@ The JSON result includes the run ID, source SHA when the checkout matches it, mo
 Stop after one attempt and reconcile usage without resending when the result is a timeout or otherwise uncertain. A successful request establishes operability for that synthetic input. It provides a single sample outside the voice environment. It does not establish statistical latency, caller-perceived delivery, real-model quality, artifact faithfulness, voice acceptance or release readiness. An additional comparison requires its own approved plan. [Provider pricing](https://developers.openai.com/api/docs/models/gpt-4.1-mini)
 
 Before another approved telephone window, review the diagnostic and current quote, verify both M1 restore targets and distinct staging scopes, coordinate overlapping active intervals, and prepare meaningful caller-side timing and silence closure. Use the normal release procedure for any separately authorized deployment. [Live acceptance procedure](m6-live-acceptance.md)
+
+Use the recorded LA01 measurement for the legacy comparison. A replacement-model comparison uses the explicit candidate profile, current prices and a new owner authorization. [Model-profile evaluation](m6-model-profile-evaluation.md)

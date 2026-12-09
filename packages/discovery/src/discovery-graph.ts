@@ -96,6 +96,7 @@ export type DiscoveryObservation = Observation & {
   turnId: string;
   promptVersion: string;
   modelId: string;
+  modelProfileId?: string;
 };
 
 const graphState = Annotation.Root({
@@ -362,6 +363,7 @@ export function createDiscoveryExecutor(
         turnId: request.turnId,
         promptVersion: discoveryPromptVersion,
         modelId: model.modelId,
+        ...(model.modelProfileId && { modelProfileId: model.modelProfileId }),
       });
     } catch {
       // An observation callback cannot affect authority or the commit result.
@@ -557,6 +559,12 @@ export function createDiscoveryExecutor(
           ? {
               inputTokens: result.usage.inputTokens,
               outputTokens: result.usage.outputTokens,
+              ...(result.usage.cachedInputTokens === undefined
+                ? {}
+                : { cachedInputTokens: result.usage.cachedInputTokens }),
+              ...(result.usage.reasoningTokens === undefined
+                ? {}
+                : { reasoningTokens: result.usage.reasoningTokens }),
               ...(result.usage.estimatedMicroUsd === undefined
                 ? {}
                 : {

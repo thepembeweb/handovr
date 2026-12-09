@@ -57,6 +57,7 @@ export type ArtifactModelResult = { usage?: DiscoveryUsage | undefined } & (
 );
 export interface ArtifactGenerationModel {
   readonly modelId: string;
+  readonly modelProfileId?: string;
   generate(
     context: ArtifactContext,
     signal: AbortSignal,

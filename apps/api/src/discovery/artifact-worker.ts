@@ -33,7 +33,10 @@ import {
   generationTraceSchema,
   type GenerationTrace,
 } from "./generation-trace.js";
-import { supportedDiscoveryModel } from "./model-adapter.js";
+import {
+  artifactModelProfileIdSchema,
+  openAiModelIdSchema,
+} from "@handovr/contracts";
 import type { Scope } from "./records.js";
 
 const FAILURE: ArtifactModelResult = {
@@ -237,10 +240,9 @@ export async function generateOneArtifactJob(
   observations = {
     contextBytes: context.value.bytes,
     promptVersion: artifactPromptVersion,
-    model:
-      model.modelId === supportedDiscoveryModel
-        ? supportedDiscoveryModel
-        : "scripted",
+    model: openAiModelIdSchema.safeParse(model.modelId).data ?? "scripted",
+    modelProfileId: artifactModelProfileIdSchema.safeParse(model.modelProfileId)
+      .data,
   };
   let proposal: ArtifactSynthesis;
   if (!source.claims.length) {

@@ -12,14 +12,15 @@ import {
   discoveryDiagnosticIdentity,
   diagnosticScenario,
   runDiscoveryDiagnostic,
-  selectDiscoveryDiagnosticMode,
+  selectDiscoveryDiagnostic,
 } from "../src/discovery/diagnostic.ts";
 import { discoveryRequestBody } from "../src/discovery/model-adapter.ts";
 import { readGold } from "../../../packages/discovery/tests/evaluation/evaluation.ts";
 import { scriptedModel } from "../../../packages/discovery/tests/evaluation/scripted-model.ts";
 import { simulation } from "../../../packages/discovery/tests/evaluation/simulation.ts";
 
-const mode = selectDiscoveryDiagnosticMode(process.argv.slice(2));
+const liveArguments = process.argv.slice(2);
+const { mode, profile } = selectDiscoveryDiagnostic(liveArguments);
 let sourceSha;
 try {
   const gitOptions = {
@@ -28,7 +29,8 @@ try {
     timeout: 1500,
     stdio: ["ignore", "pipe", "ignore"],
   };
-  execFileSync("git", ["diff", "--quiet", "--no-ext-diff", "HEAD"], gitOptions);
+  const changes = execFileSync("git", ["status", "--porcelain"], gitOptions);
+  if (changes.length) throw new Error("Dirty worktree");
   sourceSha = execFileSync("git", ["rev-parse", "HEAD"], gitOptions).trim();
 } catch {
   // A dirty or copied source tree can still report timing without an exact SHA.
@@ -64,6 +66,8 @@ if (mode === "authorized_live_provider") {
       signal: cancellation.signal,
       prepare: prepareSupplierContext,
       sourceSha,
+      profile,
+      liveArguments,
     });
     console.log(JSON.stringify(result, null, 2));
     if (result.outcome !== "ok") process.exitCode = 1;
@@ -102,7 +106,7 @@ async function dryRun() {
       model: {
         modelId: model.modelId,
         async analyzeTurn(context, signal) {
-          const body = discoveryRequestBody(context);
+          const body = discoveryRequestBody(context, profile);
           const request = JSON.parse(body);
           requestMetrics ??= {
             model: request.model,
@@ -180,7 +184,9 @@ async function dryRun() {
     }
   }
   const representative = await prepareSupplierContext();
-  const requestBytes = byteLength(discoveryRequestBody(representative));
+  const requestBytes = byteLength(
+    discoveryRequestBody(representative, profile),
+  );
   assert.equal(
     requestBytes,
     report[0]?.requestBytes,
@@ -189,12 +195,13 @@ async function dryRun() {
   console.log(
     JSON.stringify(
       {
-        ...discoveryDiagnosticIdentity(sourceSha),
+        ...discoveryDiagnosticIdentity(sourceSha, profile),
         ...requestMetrics,
         mode,
         requestBytes,
         elapsedMs: performance.now() - startedAt,
         adapterEntries: 0,
+        transportSubmissions: 0,
         transportEntered: false,
         usage: { state: "not_requested" },
         samples: report,

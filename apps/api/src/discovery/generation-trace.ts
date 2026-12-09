@@ -1,3 +1,7 @@
+import {
+  artifactModelProfileIdSchema,
+  openAiModelIdSchema,
+} from "@handovr/contracts";
 import { z } from "zod";
 import { artifactLimits } from "./artifact-context.js";
 
@@ -5,14 +9,17 @@ const boundedInteger = (max: number) => z.number().int().min(0).max(max);
 export const generationTraceSchema = z
   .object({
     contextBytes: boundedInteger(artifactLimits.inputBytes).optional(),
-    model: z.enum(["gpt-4.1-mini-2025-04-14", "scripted"]).optional(),
+    model: openAiModelIdSchema.or(z.literal("scripted")).optional(),
+    modelProfileId: artifactModelProfileIdSchema.optional(),
     promptVersion: z
       .enum(["knowledge-artifacts-v1", "knowledge-artifacts-v2"])
       .optional(),
     actualInvocations: boundedInteger(1).optional(),
     providerResponse: z.enum(["confirmed", "unconfirmed"]).optional(),
-    inputTokens: boundedInteger(1_000_000).optional(),
+    inputTokens: boundedInteger(1_050_000).optional(),
     outputTokens: boundedInteger(artifactLimits.outputTokens).optional(),
+    cachedInputTokens: boundedInteger(1_050_000).optional(),
+    reasoningTokens: boundedInteger(artifactLimits.outputTokens).optional(),
     estimatedMicroUsd: z.number().min(0).max(1_000_000).optional(),
     modelMs: boundedInteger(artifactLimits.deadlineMs).optional(),
     usage: z.enum(["known", "unknown"]).optional(),

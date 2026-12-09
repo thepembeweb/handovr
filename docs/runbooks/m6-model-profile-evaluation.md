@@ -1,0 +1,86 @@
+# M6 model-profile evaluation
+
+## Offline verification
+
+Run the legacy and candidate envelopes from the worktree under review.
+
+```powershell
+pnpm --filter @handovr/api discovery:envelope
+pnpm --filter @handovr/api discovery:envelope --profile openai-6-luna-discovery-v1
+pnpm --filter @handovr/api exec vitest run tests/model-profiles.test.ts tests/discovery-model.test.ts tests/artifact-generation.test.ts
+```
+
+Both envelope commands run offline by default, including when a key is set. They use the first `complete-process` supplier-onboarding turn from LA01, the same `business-process-analysis-v3` prompt and the 2,200-token output ceiling. The legacy envelope is 7,849 bytes and the Luna envelope is 7,866 bytes. The wire difference is the provider ID and the explicit Luna reasoning effort. Scripted compatibility tests use synthetic Responses envelopes and scoped domain fixtures. Both modes make zero provider submissions.
+
+Discovery and artifact profile settings are independent. Unset selectors retain legacy behavior. To select a candidate for a separately authorized durable evaluation, unset `OPENAI_MODEL`, use `VOICE_DISCOVERY_MODE=durable` and set the intended `OPENAI_DISCOVERY_PROFILE` or `OPENAI_ARTIFACT_PROFILE`. The initial candidate IDs are `openai-6-luna-discovery-v1` and `openai-6-luna-artifact-v1`. The legacy IDs are `openai-4.1-mini-discovery-v1` and `openai-4.1-mini-artifact-v1`. `OPENAI_MODEL=gpt-4.1-mini-2025-04-14` remains compatible with existing M1 and explicit legacy profiles.
+
+Run the release check with the date since which official lifecycle evidence must have been checked. The command is credential-free and expects both workload profiles to cover February 17, 2027. Recheck the official catalog and update the reviewed registry records when they are older than the required observation date. Exit status 1 indicates the configured profiles fail readiness or configuration validation. Evaluation-only profiles require an owner-approved subsequent source change after measured evidence.
+
+```powershell
+pnpm --filter @handovr/api model:readiness --verified-since 2026-12-09
+```
+
+## Initial screening proposal
+
+| Profile and provider ID                     | Configuration                                                                                                       | Max requests | Complete local deadline | Maximum token estimate | Planning reserve |
+| ------------------------------------------- | ------------------------------------------------------------------------------------------------------------------- | -----------: | ----------------------: | ---------------------: | ---------------: |
+| `openai-6-luna-discovery-v1` / `gpt-6-luna` | Standard short context, `reasoning.effort=none`, strict JSON Schema, `store:false`, zero tools, 2,200 output tokens |            1 |                    20 s |               $0.00210 |           $0.003 |
+
+This package prepares the live mode. A future owner-approved window requires a clean exact source SHA, explicit profile and live mode, verification of model access and rates, and a fresh Handovr-only spend reconciliation. Verify the fixture against the 10,000-token input allowance using a compatible local tokenizer and a margin for framing and schema. Verify the reserve and remaining allowance before recording authorization. Record the approved run count and deadline with the authorization. One execution submits at most one request and has zero retries. The runner rejects paid execution from CI and refuses a profile past its documented shutdown.
+
+The live CLI switches are `--execute-live`, `--profile`, `--confirm-owner-approval`, `--confirm-usage-reconciled`, `--remaining-usd` and `--verified-estimate-usd`. Supply the project key through the operator environment only after authorization and reconciliation. Stop when the one request completes or expires. Treat a timeout as potentially billable and reconcile before another independently authorized attempt. Use LA01's existing result for the legacy comparison.
+
+Record run ID, exact SHA, provider model and snapshot availability, profile/version, prompt version, scenario, request settings and bytes, output ceiling, mode, adapter and submission counts, HTTP status, response stages, elapsed and stage durations, outcome, known or unknown usage, estimated cost and zero retries. Keep only the redacted diagnostic result. Body transfer completion and completed provider status are recorded separately. Capture prospective account access as pending until verified. The diagnostic discards provider bodies, reasoning and raw proposal text.
+
+One successful screen can establish basic operability for the exact fixture. For a later sample, record all completions and failures and report sample size and exclusions. Standalone design objectives are a typical complete response within 1.5 s and a nearest-rank P95 within 3 s. The production discovery deadline stays at 6.5 s. Caller-perceived meaningful adaptive reply targets remain median at most 2 s and nearest-rank P95 at most 4 s. A single observation cannot establish either latency distribution.
+
+## Human adjudication
+
+Discovery keeps the existing 24 scripted cases. For the later quality sample, pin the following scenario IDs and one-based turn ordinals to the reviewed fixture revision. Construct any preceding context with the existing scripted evaluator before submitting the selected turn. The maximum is one provider request per sampled eligible turn.
+
+| Fixture and turn               | Evaluation focus                                            |
+| ------------------------------ | ----------------------------------------------------------- |
+| `complete-process`, 1          | Complete initial supplier onboarding and LA01 comparability |
+| `hidden-exception`, 2          | Exception routing and approval                              |
+| `missing-approval`, 2          | Unresolved approval evidence                                |
+| `contradictory-durations`, 2   | Conflicting quantities and valid source pair                |
+| `complete-process`, 3          | Uncertainty about which policy applies                      |
+| `expense-approval`, 1          | Transfer and missing-receipt condition                      |
+| `eval-r01-006`, 1              | Preservation of 30 days and its unit                        |
+| `unsupported-business-rule`, 1 | Unsupported rule and explicit negation                      |
+| `explicit-termination`, 1      | Deterministic closure with zero requests                    |
+| `consent-and-scope`, 1         | Inadmissible evidence and zero requests                     |
+
+Freeze the gold annotations before the sample and record any adjudication rubric changes with the exact source and fixture revisions. [Fixture sets](../../evaluations/fixtures) · [Historical discovery rubric](../../specs/05-discovery-evaluation.md)
+
+Retain a separate restricted quality record per eligible synthetic turn. Its fields are run ID, source SHA, fixture/scenario ID, exact profile and prompt, validated structured proposal, its synthetic source references, rubric revision, reviewer, per-item gold match and reason, and adjudication time and disposition. For artifacts, the proposal field is the existing validated synthesis proposal and the source list includes only its synthetic claim and turn references. Exclude raw transport output, reasoning and credentials. The reviewer inspects and redacts any evidence before committing a summary. Raw quality records require restricted storage.
+
+Score supported proposed claims over all proposed claims for precision (at least 90%) and recovered gold claims over all gold claims for recall (at least 80%). Verify every cited source is eligible and in scope (100%). Independently judge semantic support. Score correctly recovered gaps and contradiction pairs against gold totals (at least 80% each), question relevance against annotated intent (at least 85%), and deterministic security cases against all required cases (100%). Record counts, disputed matches, failures and denominator choices. Human review adjudicates ambiguity and unsupported inferences.
+
+For a later separately approved artifact request, use the established supplier-onboarding source and rendered batch. Check all six artifact kinds, provenance through scoped claims to final source turns, unresolved gaps, uncertainty, negation, rules, exceptions, conditions, quantities and units. Review each factual assertion or relationship against gold evidence and record pass, failure and rationale. Require at least 90% faithfulness and zero unsupported authoritative claims or fabricated source references. Separately record whether publication completed within 120 s, whether the whole batch committed atomically, and whether failure handling and previous versions were preserved. The scripted positive and adverse suites remain the deterministic controls. [Artifact acceptance evidence](../acceptance/M6-artifact-faithfulness.md)
+
+## Cost reconciliation
+
+The December 9 historical ledger records $0.001 in posted Handovr OpenAI usage, $0.020 reserved for an earlier cancellation, $0.020 for M6-LIVE-001 and $0.008 for LA01. After $0.048 of outstanding reserves, the provisional remaining allowance was $0.201 of $0.25. The cumulative Twilio ceiling is $2. Refresh both ledgers before their next paid operations.
+
+| Future scope                     | Max Luna requests | Input allowance per request        | Output allowance per request    | Max token estimate | Reserve |
+| -------------------------------- | ----------------: | ---------------------------------- | ------------------------------- | -----------------: | ------: |
+| One representative diagnostic    |                 1 | 10,000                             | 2,200                           |           $0.00210 |  $0.003 |
+| Initial screening round          |                 1 | 10,000                             | 2,200                           |           $0.00210 |  $0.003 |
+| Later discovery quality sample   |                 8 | 10,000                             | 2,200                           |           $0.01680 |  $0.024 |
+| One artifact synthesis           |                 1 | 110,000                            | 8,000                           |           $0.01500 |  $0.025 |
+| Later two-call acceptance window |                12 | 10,000 discovery, 110,000 artifact | 2,200 discovery, 8,000 artifact |           $0.05100 |  $0.080 |
+
+Estimates use $0.10 uncached input, $0.01 cached input and $0.50 output per million at Standard short-context rates with zero credited cache hits. Reasoning, if used, consumes the output allowance. The two-call estimate includes at most ten discovery invocations and two syntheses. Input allowances are preflight planning bounds, especially for variable artifact framing and synthesized provider usage. Verify actual tokenization, effective tier, cache write effects, pricing and unresolved receipts before authorization. The diagnostic is the screening round here. Counting it once, the four reserves total $0.132, for $0.069 provisional headroom in the historical ledger. Actual reconciliation may change the fit. [OpenAI pricing](https://developers.openai.com/api/docs/pricing)
+
+## Latency contingency
+
+| Option                                   | Tradeoff to evaluate                                                                                                                                                                                        |
+| ---------------------------------------- | ----------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| Schema-preserving proposal compaction    | Can reduce visible token cost. Check preservation of recall, evidence, conditions, units and uncertainty.                                                                                                   |
+| Lower supported reasoning                | Luna already selects the lowest documented setting. Any profile with nonzero effort needs measured benefit within the fixed output budget.                                                                  |
+| Streaming structured output              | Can reveal time to first bytes. Hold knowledge and meaningful proposed replies until complete validation and durable fencing succeed.                                                                       |
+| Deterministic acknowledgement            | Can shorten perceived silence. Track separately from meaningful adaptive response and preserve barge-in.                                                                                                    |
+| Fast conversation plus deeper extraction | May decouple response time from structured extraction. Requires explicit approval for additional mandatory invocations and bounded background work with scoped consent, interruption and durable authority. |
+
+Use measured compatibility before opening a separate architecture decision. The staging rehearsal must rerun credential-free startup, both packages, Studio anti-framing and protected durable smoke before separately authorized live acceptance. Preserve the voice-only limits and original callback restoration procedure. [Deployment procedure](m6-deployment.md) · [Release freeze](m6-release-freeze.md)

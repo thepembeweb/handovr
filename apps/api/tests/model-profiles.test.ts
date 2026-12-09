@@ -1,0 +1,243 @@
+import {
+  estimateOpenAiMicroUsd,
+  legacyArtifactProfile,
+  legacyDiscoveryProfile,
+  legacyOpenAiModel,
+  lunaArtifactProfile,
+  lunaDiscoveryProfile,
+  openAiReleaseReadiness,
+  resolveOpenAiProfile,
+} from "@handovr/contracts";
+import { describe, expect, it, vi } from "vitest";
+import { runDiscoveryDiagnostic } from "../src/discovery/diagnostic.js";
+import { generationTraceSchema } from "../src/discovery/generation-trace.js";
+import { readOpenAiUsage } from "../src/discovery/openai-responses.js";
+import {
+  openAiDeploymentSchema,
+  voiceSettingsSchema,
+} from "../src/voice/settings.js";
+import { config } from "./voice-fixtures.js";
+
+describe("allowlisted OpenAI profiles", () => {
+  it("resolves both workloads with one set of verified model prices", () => {
+    const discovery = resolveOpenAiProfile("discovery", lunaDiscoveryProfile);
+    const artifact = resolveOpenAiProfile("artifact", lunaArtifactProfile);
+    expect(discovery.model).toEqual(artifact.model);
+    expect(discovery).toMatchObject({
+      modelId: "gpt-6-luna",
+      version: 1,
+      acceptance: "evaluation_only",
+      reasoningEffort: "none",
+      model: { snapshot: null },
+    });
+    expect(artifact.workload).toBe("artifact");
+  });
+
+  it.each(["gpt-6-luna", lunaArtifactProfile, "unlisted"])(
+    "rejects a discovery selection of %s",
+    (profile) => {
+      expect(() => resolveOpenAiProfile("discovery", profile)).toThrow();
+      expect(
+        openAiDeploymentSchema.safeParse({
+          OPENAI_DISCOVERY_PROFILE: profile,
+          VOICE_DISCOVERY_MODE: "durable",
+        }).success,
+      ).toBe(false);
+    },
+  );
+
+  it("keeps existing M1 and explicit legacy settings compatible", () => {
+    expect(openAiDeploymentSchema.parse({}).VOICE_DISCOVERY_MODE).toBe("m1");
+    expect(
+      voiceSettingsSchema.safeParse({
+        ...config,
+        OPENAI_MODEL: legacyOpenAiModel,
+        OPENAI_DISCOVERY_PROFILE: legacyDiscoveryProfile,
+        OPENAI_ARTIFACT_PROFILE: legacyArtifactProfile,
+      }).success,
+    ).toBe(true);
+    expect(
+      resolveOpenAiProfile("discovery", legacyDiscoveryProfile).modelId,
+    ).toBe(legacyOpenAiModel);
+  });
+
+  it("allows separate durable profiles and rejects mixed legacy and replacement configuration", () => {
+    const env = {
+      ...config,
+      OPENAI_MODEL: undefined,
+      VOICE_DISCOVERY_MODE: "durable",
+      OPENAI_DISCOVERY_PROFILE: legacyDiscoveryProfile,
+      OPENAI_ARTIFACT_PROFILE: lunaArtifactProfile,
+    };
+    expect(voiceSettingsSchema.safeParse(env).success).toBe(true);
+    expect(
+      voiceSettingsSchema.safeParse({ ...env, OPENAI_MODEL: legacyOpenAiModel })
+        .success,
+    ).toBe(false);
+    expect(
+      voiceSettingsSchema.safeParse({ ...env, VOICE_DISCOVERY_MODE: "m1" })
+        .success,
+    ).toBe(false);
+    expect(
+      voiceSettingsSchema.safeParse({
+        ...env,
+        OPENAI_ARTIFACT_PROFILE: lunaDiscoveryProfile,
+      }).success,
+    ).toBe(false);
+  });
+});
+
+describe("offline release readiness", () => {
+  const dates = {
+    today: "2026-12-09",
+    supportThrough: "2027-02-17",
+    verifiedSince: "2026-12-09",
+  };
+  const legacy = resolveOpenAiProfile("discovery", legacyDiscoveryProfile);
+  const candidate = resolveOpenAiProfile("discovery", lunaDiscoveryProfile);
+
+  it("classifies the existing model as deprecated with a judging-period conflict", () => {
+    expect(openAiReleaseReadiness(legacy, dates)).toMatchObject({
+      availability: "deprecated",
+      conflictsWithHorizon: true,
+      acceptance: "legacy",
+      ready: false,
+    });
+    expect(
+      openAiReleaseReadiness({ ...legacy, acceptance: "approved" }, dates)
+        .ready,
+    ).toBe(false);
+  });
+
+  it("classifies the model as retired on its known shutdown date", () => {
+    expect(
+      openAiReleaseReadiness(legacy, { ...dates, today: "2027-01-14" }),
+    ).toMatchObject({ availability: "retired", ready: false });
+  });
+
+  it("keeps active candidates out of release while acceptance is pending", () => {
+    expect(openAiReleaseReadiness(candidate, dates)).toMatchObject({
+      availability: "active",
+      conflictsWithHorizon: false,
+      acceptance: "evaluation_only",
+      ready: false,
+    });
+  });
+
+  it("requires complete metadata and a current lifecycle observation", () => {
+    const approved = { ...candidate, acceptance: "approved" as const };
+    expect(openAiReleaseReadiness(approved, dates).ready).toBe(true);
+    expect(
+      openAiReleaseReadiness({ ...approved, model: {} }, dates),
+    ).toMatchObject({ availability: "incomplete", ready: false });
+    expect(
+      openAiReleaseReadiness(approved, {
+        ...dates,
+        today: "2026-12-10",
+        verifiedSince: "2026-12-10",
+      }),
+    ).toMatchObject({ lifecycleCurrent: false, ready: false });
+  });
+});
+
+describe("OpenAI usage receipts", () => {
+  const profile = resolveOpenAiProfile("discovery", lunaDiscoveryProfile);
+
+  it("uses actual model rates, charges cached input once and includes reasoning in output", () => {
+    expect(
+      readOpenAiUsage(
+        {
+          usage: {
+            input_tokens: 100,
+            input_tokens_details: { cached_tokens: 20 },
+            output_tokens: 50,
+            output_tokens_details: { reasoning_tokens: 17 },
+          },
+        },
+        profile,
+        2200,
+      ),
+    ).toEqual({
+      inputTokens: 100,
+      cachedInputTokens: 20,
+      outputTokens: 50,
+      reasoningTokens: 17,
+      estimatedMicroUsd: 33.2,
+    });
+    expect(estimateOpenAiMicroUsd("gpt-6-luna", 100, 50)).toBe(35);
+  });
+
+  it("preserves historical estimates and reads generation traces without profile metadata", () => {
+    expect(estimateOpenAiMicroUsd(legacyOpenAiModel, 1220, 509)).toBeCloseTo(
+      1302.4,
+    );
+    const historical = { model: legacyOpenAiModel, estimatedMicroUsd: 1302.4 };
+    expect(generationTraceSchema.parse(historical)).toEqual(historical);
+  });
+
+  it("keeps missing or impossible receipts unknown", () => {
+    expect(readOpenAiUsage({ usage: null }, profile, 2200)).toBeUndefined();
+    expect(
+      readOpenAiUsage(
+        {
+          usage: {
+            input_tokens: 1,
+            output_tokens: 5,
+            output_tokens_details: { reasoning_tokens: 6 },
+          },
+        },
+        profile,
+        2200,
+      ),
+    ).toBeUndefined();
+  });
+});
+
+it("does not admit a non-scripted diagnostic without explicit live preflight", async () => {
+  const prepare =
+    vi.fn<Parameters<typeof runDiscoveryDiagnostic>[0]["prepare"]>();
+  await expect(
+    runDiscoveryDiagnostic({
+      apiKey: "synthetic",
+      profile: lunaDiscoveryProfile,
+      signal: new AbortController().signal,
+      prepare,
+    }),
+  ).rejects.toThrow(/matching preflight/);
+  expect(prepare).not.toHaveBeenCalled();
+});
+
+it("blocks live diagnostic dispatch in CI even with candidate preflight and a key", async () => {
+  const transport = vi.fn<typeof fetch>();
+  vi.stubGlobal("fetch", transport);
+  vi.stubEnv("CI", "true");
+  const prepare =
+    vi.fn<Parameters<typeof runDiscoveryDiagnostic>[0]["prepare"]>();
+  try {
+    await expect(
+      runDiscoveryDiagnostic({
+        apiKey: "synthetic",
+        profile: lunaDiscoveryProfile,
+        sourceSha: "a".repeat(40),
+        liveArguments: [
+          "--execute-live",
+          "--profile",
+          lunaDiscoveryProfile,
+          "--confirm-owner-approval",
+          "--confirm-usage-reconciled",
+          "--remaining-usd",
+          "0.02",
+          "--verified-estimate-usd",
+          "0.0021",
+        ],
+        signal: new AbortController().signal,
+        prepare,
+      }),
+    ).rejects.toThrow(/outside CI/);
+    expect(prepare).not.toHaveBeenCalled();
+    expect(transport).not.toHaveBeenCalled();
+  } finally {
+    vi.unstubAllEnvs();
+    vi.unstubAllGlobals();
+  }
+});

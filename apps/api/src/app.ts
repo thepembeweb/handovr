@@ -170,6 +170,7 @@ export async function buildApp(
         local ??
           openAiArtifactModel({
             apiKey: options.OPENAI_API_KEY,
+            profile: options.OPENAI_ARTIFACT_PROFILE,
             timeoutMs: options.ARTIFACT_MODEL_TIMEOUT_MS,
             outputTokens: options.ARTIFACT_MAX_OUTPUT_TOKENS,
           }),

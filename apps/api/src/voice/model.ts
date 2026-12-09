@@ -1,3 +1,4 @@
+import { estimateOpenAiMicroUsd, legacyOpenAiModel } from "@handovr/contracts";
 import { z } from "zod";
 import type { VoiceSettings } from "./settings.js";
 
@@ -12,6 +13,9 @@ export const spokenText = z
 const usage = z.object({
   input_tokens: z.number().int().nonnegative(),
   output_tokens: z.number().int().nonnegative().max(100),
+  input_tokens_details: z
+    .object({ cached_tokens: z.number().int().nonnegative() })
+    .nullish(),
 });
 const responseSchema = z.object({
   status: z.literal("completed"),
@@ -54,6 +58,7 @@ export function openAiVoiceModel(
   >,
   transport: typeof fetch = fetch,
 ): VoiceModel {
+  const modelId = config.OPENAI_MODEL ?? legacyOpenAiModel;
   return async (utterances, cancellation) => {
     const deadline = AbortSignal.timeout(config.OPENAI_TIMEOUT_MS);
     const signal = AbortSignal.any([cancellation, deadline]);
@@ -67,7 +72,7 @@ export function openAiVoiceModel(
         signal,
         redirect: "error",
         body: JSON.stringify({
-          model: config.OPENAI_MODEL,
+          model: modelId,
           instructions: prompt,
           input: utterances
             .slice(-4)
@@ -96,13 +101,19 @@ export function openAiVoiceModel(
         };
       const parsed = responseSchema.safeParse(payload);
       if (!parsed.success) return { ok: false, reason: "invalid_output" };
-      const { input_tokens, output_tokens } = parsed.data.usage;
+      const { input_tokens, output_tokens, input_tokens_details } =
+        parsed.data.usage;
       return {
         ok: true,
         speech: parsed.data.output[0].content[0].text,
         inputTokens: input_tokens,
         outputTokens: output_tokens,
-        estimatedMicroUsd: input_tokens * 0.4 + output_tokens * 1.6,
+        estimatedMicroUsd: estimateOpenAiMicroUsd(
+          modelId,
+          input_tokens,
+          output_tokens,
+          Math.min(input_tokens, input_tokens_details?.cached_tokens ?? 0),
+        ),
       };
     } catch {
       const reason = cancellation.aborted

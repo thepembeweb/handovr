@@ -7,6 +7,11 @@ import { WebSocket } from "ws";
 
 const origin = "https://fixture.example";
 const durableUrl = process.env.M3_PACKAGED_DATABASE_URL;
+const candidate = process.argv.includes("--candidate");
+assert.ok(
+  !candidate || durableUrl,
+  "Candidate smoke requires disposable PostgreSQL",
+);
 if (durableUrl) {
   const target = new URL(durableUrl);
   assert.ok(["127.0.0.1", "localhost", "[::1]"].includes(target.hostname));
@@ -20,6 +25,15 @@ if (durableUrl) {
     if (new URL(url).hostname === "127.0.0.1") return actualFetch(url, init);
     assert.equal(url, "https://api.openai.com/v1/responses");
     const request = JSON.parse(init.body);
+    assert.equal(
+      request.model,
+      candidate ? "gpt-6-luna" : "gpt-4.1-mini-2025-04-14",
+    );
+    assert.deepEqual(
+      request.reasoning,
+      candidate ? { effort: "none" } : undefined,
+    );
+    const reasoning = candidate ? [{ type: "reasoning", summary: [] }] : [];
     const context = JSON.parse(request.input[0].content);
     if (request.text.format.name === "knowledge_artifacts") {
       artifactCalls++;
@@ -29,6 +43,7 @@ if (durableUrl) {
       return Response.json({
         status: "completed",
         output: [
+          ...reasoning,
           {
             type: "message",
             role: "assistant",
@@ -95,6 +110,7 @@ if (durableUrl) {
     return Response.json({
       status: "completed",
       output: [
+        ...reasoning,
         {
           type: "message",
           role: "assistant",
@@ -235,6 +251,15 @@ try {
   );
 }
 Object.assign(process.env, fixture);
+delete process.env.OPENAI_DISCOVERY_PROFILE;
+delete process.env.OPENAI_ARTIFACT_PROFILE;
+if (candidate) {
+  delete process.env.OPENAI_MODEL;
+  process.env.OPENAI_DISCOVERY_PROFILE = "openai-6-luna-discovery-v1";
+  process.env.OPENAI_ARTIFACT_PROFILE = "openai-6-luna-artifact-v1";
+} else {
+  process.env.OPENAI_MODEL = "gpt-4.1-mini-2025-04-14";
+}
 const { default: server } = await import(
   new URL("voice/stream.func/index.mjs", root)
 );

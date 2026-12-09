@@ -1,6 +1,9 @@
 import { Pool, type PoolClient } from "pg";
 import { describe, expect, it, vi } from "vitest";
-import { artifactSynthesisSchema } from "@handovr/contracts";
+import {
+  artifactSynthesisSchema,
+  lunaArtifactProfile,
+} from "@handovr/contracts";
 import {
   artifactInstructions,
   artifactLimits,
@@ -46,22 +49,23 @@ const toWire = () => {
     },
   };
 };
-const response = (value: unknown, status = "completed") =>
-  Response.json({
-    status,
-    output: [
-      {
-        type: "message",
-        role: "assistant",
-        content: [{ type: "output_text", text: JSON.stringify(value) }],
-      },
-    ],
-    usage: {
-      input_tokens: 200,
-      output_tokens: 100,
-      input_tokens_details: { cached_tokens: 100 },
+const responseEnvelope = (value: unknown, status = "completed") => ({
+  status,
+  output: [
+    {
+      type: "message",
+      role: "assistant",
+      content: [{ type: "output_text", text: JSON.stringify(value) }],
     },
-  });
+  ],
+  usage: {
+    input_tokens: 200,
+    output_tokens: 100,
+    input_tokens_details: { cached_tokens: 100 },
+  },
+});
+const response = (value: unknown, status?: string) =>
+  Response.json(responseEnvelope(value, status));
 
 describe("artifact worker selection budget", () => {
   it.each([
@@ -349,6 +353,64 @@ describe("M4 artifact preparation", () => {
 });
 
 describe("M4 structured Responses transport", () => {
+  it("validates the Luna response and prepares the same six evidence-linked artifacts", async () => {
+    const privateReasoning = "private reasoning fixture";
+    const baseline = responseEnvelope(toWire());
+    const transport = vi.fn<typeof fetch>().mockResolvedValue(
+      Response.json({
+        ...baseline,
+        output: [
+          {
+            type: "reasoning",
+            summary: [{ type: "summary_text", text: privateReasoning }],
+          },
+          ...baseline.output,
+        ],
+        usage: {
+          ...baseline.usage,
+          output_tokens_details: { reasoning_tokens: 12 },
+        },
+      }),
+    );
+    const model = openAiArtifactModel(
+      { apiKey: "synthetic", profile: lunaArtifactProfile },
+      transport,
+    );
+    const result = await model.generate(
+      context(),
+      new AbortController().signal,
+    );
+    expect(model.modelProfileId).toBe(lunaArtifactProfile);
+    expect(result).toMatchObject({
+      ok: true,
+      usage: {
+        cachedInputTokens: 100,
+        reasoningTokens: 12,
+        estimatedMicroUsd: 61,
+      },
+    });
+    expect(JSON.stringify(result)).not.toContain(privateReasoning);
+    if (!result.ok) throw new Error("Expected validated synthesis");
+    const prepared = prepareArtifactBatch(
+      source(),
+      result.proposal,
+      fixtureTime,
+      model.modelId,
+    );
+    expect(prepared.ok && prepared.value).toHaveLength(6);
+    expect(transport).toHaveBeenCalledOnce();
+    expect(
+      JSON.parse(String(transport.mock.calls[0]?.[1]?.body)),
+    ).toMatchObject({
+      model: "gpt-6-luna",
+      reasoning: { effort: "none" },
+      max_output_tokens: 8000,
+      tools: [],
+      store: false,
+      text: { format: { strict: true } },
+    });
+  });
+
   it("isolates instructions, requests strict nullable output and records one invocation with usage", async () => {
     const input = source();
     input.turns[0]!.text +=

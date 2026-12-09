@@ -13,3 +13,7 @@ Evaluate each substantive unit in the document, business rules, workflow, graph,
 | Admission through confirmed publication | ≤120 s | Pending   |
 
 Report run ID, exact SHA, model and prompt, job references, sample counts, numerators and denominators, failures, uncertain publication, model invocation count, token usage and actual cost. Measure from durable worker admission through confirmed publication and report median, nearest-rank P95 and maximum with database timing. [Publication and deadline safeguards](M4-R01-V01-publication-deadline-verification.md)
+
+## M6-B2 candidate evaluation
+
+Scripted Responses compatibility exercises the Luna profile with the existing synthesis proposal and all six artifact kinds. Live synthesis and human faithfulness adjudication remain pending. [Artifact rubric and cost plan](../runbooks/m6-model-profile-evaluation.md#human-adjudication)

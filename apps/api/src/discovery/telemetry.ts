@@ -1,4 +1,8 @@
-import { domainIdSchema } from "@handovr/contracts";
+import {
+  discoveryModelProfileIdSchema,
+  domainIdSchema,
+  openAiModelIdSchema,
+} from "@handovr/contracts";
 import {
   closureReasonSchema,
   discoveryFailureSchema,
@@ -11,7 +15,6 @@ import {
 } from "@handovr/discovery/runtime";
 import type { Pool } from "pg";
 import { z } from "zod";
-import { supportedDiscoveryModel } from "./model-adapter.js";
 import { transaction } from "../voice/postgres.js";
 import { databaseBudget, scopeValues, type Scope } from "./records.js";
 
@@ -119,18 +122,20 @@ export const observationMetadataSchema = z
     exhaustedObjectives: optional(count),
     promptVersion: optional(z.literal(discoveryPromptVersion)),
     modelId: optional(
-      z.enum([supportedDiscoveryModel, "scripted", "unclassified"]),
+      openAiModelIdSchema.or(z.enum(["scripted", "unclassified"])),
     ),
+    modelProfileId: optional(discoveryModelProfileIdSchema),
+    cachedInputTokens: optional(count),
+    reasoningTokens: optional(count),
   })
   .strict();
 
 export const accountingModel = (model: unknown) =>
-  model === supportedDiscoveryModel
-    ? model
-    : model === "scripted" ||
-        (typeof model === "string" && model.startsWith("scripted-"))
-      ? "scripted"
-      : "unclassified";
+  openAiModelIdSchema.safeParse(model).data ??
+  (model === "scripted" ||
+  (typeof model === "string" && model.startsWith("scripted-"))
+    ? "scripted"
+    : "unclassified");
 
 const envelopeSchema = z.object({
   traceId: z.string().uuid(),
@@ -176,6 +181,9 @@ function redact(
     exhaustedObjectives,
     promptVersion,
     modelId,
+    modelProfileId,
+    cachedInputTokens,
+    reasoningTokens,
   } = event;
   const metadata = observationMetadataSchema.parse({
     outcome,
@@ -202,6 +210,9 @@ function redact(
     exhaustedObjectives,
     promptVersion,
     modelId: accountingModel(modelId),
+    modelProfileId,
+    cachedInputTokens,
+    reasoningTokens,
   });
   return { ...envelope.data, index, metadata };
 }

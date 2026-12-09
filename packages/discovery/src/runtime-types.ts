@@ -75,6 +75,7 @@ export type DiscoveryModelStage = z.infer<typeof discoveryModelStageSchema>;
 export type DiscoveryModelObservation = {
   event: DiscoveryModelStage | "model_diagnostic";
   elapsedMs: number;
+  providerCompleted?: boolean;
   diagnostic?: DiscoveryDiagnostic;
   httpStatus?: number;
 };
@@ -119,11 +120,14 @@ export interface DiscoveryRepositoryPort {
 export interface DiscoveryUsage {
   inputTokens: number;
   outputTokens: number;
+  cachedInputTokens?: number;
+  reasoningTokens?: number;
   estimatedMicroUsd?: number;
 }
 
 export interface DiscoveryAnalysisModel {
   readonly modelId: string;
+  readonly modelProfileId?: string;
   analyzeTurn(
     context: AnalysisContext,
     signal: AbortSignal,

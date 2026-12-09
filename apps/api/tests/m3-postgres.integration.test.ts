@@ -10,6 +10,8 @@ import { afterAll, beforeAll, describe, expect, it, vi } from "vitest";
 import { WebSocket } from "ws";
 import {
   artifactSchema,
+  legacyDiscoveryProfile,
+  lunaDiscoveryProfile,
   type AnalyzeTurnResult,
   type KnowledgeClaim,
   type Artifact,
@@ -3379,6 +3381,7 @@ run("M3 disposable PostgreSQL persistence", () => {
 
   it.each([
     ["complete", "ok", undefined],
+    ["luna", "ok", undefined],
     ["headers", "timeout", "model_deadline"],
     ["body", "timeout", "body_deadline"],
     ["envelope", "invalid_output", "invalid_envelope"],
@@ -3391,6 +3394,8 @@ run("M3 disposable PostgreSQL persistence", () => {
     async (kind, outcome, diagnostic) => {
       const active = await session();
       const input = await admit(active);
+      const profile =
+        kind === "luna" ? lunaDiscoveryProfile : legacyDiscoveryProfile;
       const cancellation = new AbortController();
       let notifyEntry!: () => void;
       const entered = new Promise<void>((resolve) => {
@@ -3404,6 +3409,7 @@ run("M3 disposable PostgreSQL persistence", () => {
         Response.json({
           status: "completed",
           output: [
+            ...(kind === "luna" ? [{ type: "reasoning", summary: [] }] : []),
             {
               type: "message",
               role: "assistant",
@@ -3419,7 +3425,14 @@ run("M3 disposable PostgreSQL persistence", () => {
               ],
             },
           ],
-          usage: { input_tokens: 100, output_tokens: 25 },
+          usage: {
+            input_tokens: 100,
+            output_tokens: 25,
+            ...(kind === "luna" && {
+              input_tokens_details: { cached_tokens: 20 },
+              output_tokens_details: { reasoning_tokens: 3 },
+            }),
+          },
         });
       const transport = vi.fn<typeof fetch>(async (_url, init) => {
         notifyEntry();
@@ -3454,7 +3467,7 @@ run("M3 disposable PostgreSQL persistence", () => {
       const execute = createDurableVoiceDiscovery(
         pool,
         { ...config, OPENAI_TIMEOUT_MS: modelDeadline },
-        openAiDiscoveryModel({ apiKey: "fixture" }, transport),
+        openAiDiscoveryModel({ apiKey: "fixture", profile }, transport),
       );
       const request = { session: active, eventId: input.idempotencyKey };
       const control = {
@@ -3489,7 +3502,8 @@ run("M3 disposable PostgreSQL persistence", () => {
       const trace = (await readDiscoveryTrace(second, active)).reverse();
       const stage = (name: string) =>
         trace.find((event) => event.stage === name);
-      const usageKnown = kind === "complete" || kind === "proposal";
+      const usageKnown =
+        kind === "complete" || kind === "proposal" || kind === "luna";
       expect(stage("model_responded")?.metadata).toMatchObject({
         outcome,
         usageKnown,
@@ -3530,15 +3544,38 @@ run("M3 disposable PostgreSQL persistence", () => {
       }
       expect(write).toHaveBeenCalledWith(expect.any(Number), true);
       const usage = await pool.query(
-        "SELECT input_tokens, output_tokens FROM handovr_m1.discovery_usage WHERE project_id=$1 AND interview_id=$2",
+        "SELECT model_id, input_tokens, output_tokens, estimated_micro_usd FROM handovr_m1.discovery_usage WHERE project_id=$1 AND interview_id=$2",
         bind(active),
       );
-      expect(usage.rows).toEqual([
+      expect(usage.rows).toMatchObject([
         {
+          model_id: kind === "luna" ? "gpt-6-luna" : "gpt-4.1-mini-2025-04-14",
           input_tokens: usageKnown ? 100 : null,
           output_tokens: usageKnown ? 25 : null,
         },
       ]);
+      if (kind === "luna") {
+        expect(usage.rows[0]?.estimated_micro_usd).toBeCloseTo(20.7);
+        expect(stage("model_responded")?.metadata).toMatchObject({
+          modelId: "gpt-6-luna",
+          modelProfileId: lunaDiscoveryProfile,
+          cachedInputTokens: 20,
+          reasoningTokens: 3,
+        });
+        const replacementTransport = vi.fn<typeof fetch>();
+        const replay = createDurableVoiceDiscovery(
+          second,
+          config,
+          openAiDiscoveryModel(
+            { apiKey: "fixture", profile: legacyDiscoveryProfile },
+            replacementTransport,
+          ),
+        );
+        expect(
+          await replay(request, { ...control, signal: signal() }),
+        ).toMatchObject({ kind: "operation_recovery" });
+        expect(replacementTransport).not.toHaveBeenCalled();
+      }
       if (process.env.M3_TIMING === "1")
         console.info(
           JSON.stringify({

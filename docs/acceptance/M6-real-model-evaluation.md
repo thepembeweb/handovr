@@ -25,3 +25,7 @@ Run 3 produced one local timeout with unknown provider completion and token usag
 ## M6-B-LA01 standalone measurement
 
 The separately authorized first synthetic supplier-onboarding turn returned a schema-valid proposal in 15,028.007 ms. The run checked response validity and captured one provider timing sample. Human-adjudicated claim precision, recall and relevance remain pending. [LA01 evidence](M6-B-LA01-openai-discovery-diagnostic.md)
+
+## M6-B2 candidate evaluation
+
+The Luna discovery profile is prepared for one separately authorized comparison using LA01's original synthetic input and output ceiling. Project access, latency and semantic quality remain pending. [Model-profile evaluation plan](../runbooks/m6-model-profile-evaluation.md)
