@@ -221,6 +221,33 @@ describe("structured OpenAI discovery adapter", () => {
     ).toEqual({ ok: false, category: expected });
   });
 
+  it("bounds a decompressed envelope and cancels its unread stream", async () => {
+    const cancel = vi.fn();
+    const observe = vi.fn();
+    const transport = vi.fn<typeof fetch>().mockResolvedValue(
+      new Response(
+        new ReadableStream({
+          start(controller) {
+            controller.enqueue(new Uint8Array(128 * 1024 + 1));
+          },
+          cancel,
+        }),
+      ),
+    );
+    const adapter = openAiDiscoveryModel({ apiKey: "fixture" }, transport);
+    await expect(
+      adapter.analyzeTurn(context, new AbortController().signal, observe),
+    ).resolves.toEqual({ ok: false, category: "invalid_output" });
+    expect(cancel).toHaveBeenCalledTimes(1);
+    expect(observe.mock.calls.map(([event]) => event.event)).toEqual([
+      "adapter_entered",
+      "http_submitted",
+      "http_headers",
+      "http_body_started",
+      "model_diagnostic",
+    ]);
+  });
+
   it("does not invoke transport when cancelled", async () => {
     const transport = vi.fn<typeof fetch>();
     const aborted = new AbortController();

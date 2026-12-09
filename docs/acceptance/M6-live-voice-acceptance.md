@@ -121,3 +121,7 @@ An offline replay of the production Responses adapter timed out after 6,501 ms b
 For each run, record the exact SHA, deployment ID, runtime limit, model and prompt version, conditions, synthetic caller aliases and cumulative cost. Use hashed provider call and Relay references, scoped interview references, activation and completion timestamps, consent decisions, turn counts, discovery revisions and terminal cause. Record the overlap and the SQL check for cross-session references. Report each caller-side latency sample, measurement conditions, valid sample and call counts, exclusions, min, max and the median and P95.
 
 M1-LA-003 preserves the narrow exact-charge and promotional-credit exception. M1-LA-005 preserves the existing route. Historical backend timings and sequential calls remain in the [M1 acceptance report](M1-LA-R01-final-live-acceptance.md). Follow the [M6 operator runbook](../runbooks/m6-live-acceptance.md).
+
+## M6-B read-only follow-up
+
+The scoped operation had a canonical timeout decision at 20:16:50.517 SAST and no attached assistant turn. The SQL closure record followed at 20:16:50.563 SAST. The run still has zero qualifying caller-side latency samples and unknown provider completion and usage. The separately approved no-call diagnostic is the proposed next provider measurement. [M6-B investigation](M6-B-discovery-timeout-investigation.md)

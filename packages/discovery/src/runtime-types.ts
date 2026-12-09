@@ -34,9 +34,56 @@ export type DiscoveryTurnRequest = z.infer<typeof discoveryTurnRequestSchema>;
 // Reserve time for a fenced control response independently of model latency.
 export const minimumCallerControlMs = 400;
 
+export const discoveryModelStageSchema = z.enum([
+  "adapter_entered",
+  "http_submitted",
+  "http_headers",
+  "http_body_started",
+  "http_body_completed",
+  "response_parsed",
+  "proposal_schema_checked",
+]);
+
+export const discoveryDiagnosticSchema = z.enum([
+  "model_deadline",
+  "body_deadline",
+  "runtime_deadline",
+  "caller_interruption",
+  "consent_withdrawal",
+  "session_termination",
+  "runtime_shutdown",
+  "external_cancellation",
+  "transport_failure",
+  "provider_rejection",
+  "rate_limit",
+  "invalid_envelope",
+  "invalid_proposal",
+]);
+
+// Identity prevents arbitrary abort strings from becoming diagnostic metadata.
+export const discoveryAbort = {
+  model_deadline: Symbol("model_deadline"),
+  runtime_deadline: Symbol("runtime_deadline"),
+  caller_interruption: Symbol("caller_interruption"),
+  consent_withdrawal: Symbol("consent_withdrawal"),
+  session_termination: Symbol("session_termination"),
+  runtime_shutdown: Symbol("runtime_shutdown"),
+} as const;
+
+export type DiscoveryDiagnostic = z.infer<typeof discoveryDiagnosticSchema>;
+export type DiscoveryModelStage = z.infer<typeof discoveryModelStageSchema>;
+export type DiscoveryModelObservation = {
+  event: DiscoveryModelStage | "model_diagnostic";
+  elapsedMs: number;
+  diagnostic?: DiscoveryDiagnostic;
+  httpStatus?: number;
+};
+
 export interface DiscoveryControl {
   signal: AbortSignal;
   beforeModel?: () => Promise<boolean>;
+  traceId?: string;
+  onDiagnosticsWritten?: (elapsedMs: number, confirmed: boolean) => void;
   onModelRequested?: (() => void) | undefined;
   questionHistory?: readonly string[];
   questionAttempts?: readonly DiscoveryQuestion[];
@@ -79,6 +126,7 @@ export interface DiscoveryAnalysisModel {
   analyzeTurn(
     context: AnalysisContext,
     signal: AbortSignal,
+    observe?: (event: DiscoveryModelObservation) => void,
   ): Promise<
     | { ok: true; value: AnalyzeTurnResult; usage?: DiscoveryUsage | undefined }
     | {

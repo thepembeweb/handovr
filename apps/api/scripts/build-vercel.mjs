@@ -1,3 +1,4 @@
+import assert from "node:assert/strict";
 import { build } from "esbuild";
 import {
   packagedVoiceRuntimeSeconds,
@@ -9,7 +10,17 @@ import { join } from "node:path";
 import { fileURLToPath } from "node:url";
 
 const root = fileURLToPath(new URL("../../../", import.meta.url));
-const out = join(root, ".vercel", "output");
+const mode = process.argv.slice(2);
+const voiceOnly = mode[0] === "--voice-only";
+assert.ok(
+  mode.length === 0 || (voiceOnly && mode.length === 1),
+  "Unknown package option",
+);
+const out = join(root, ".vercel", voiceOnly ? "voice-only-output" : "output");
+const voiceOnlyGuard = voiceOnly
+  ? 'if (process.env.STUDIO_ENABLED !== "false" || process.env.VOICE_DISCOVERY_MODE !== "durable" || process.env.VOICE_MAX_MODEL_REQUESTS !== "5" || process.env.DEPLOYMENT_SESSION_MAX_SECONDS !== "160") throw new Error("Invalid controlled-run voice settings");'
+  : "";
+
 const {
   outputFiles: [bundle],
 } = await build({
@@ -21,20 +32,33 @@ const {
   target: "node22",
   format: "esm",
   banner: {
-    js: "import { createRequire } from 'node:module'; const require = createRequire(import.meta.url);",
+    js:
+      "import { createRequire } from 'node:module'; const require = createRequire(import.meta.url);\n" +
+      voiceOnlyGuard,
   },
 });
-await cp(join(root, "apps/web/dist"), join(out, "static"), { recursive: true });
-const endpoints = [
-  "api/health",
-  "api/v1/info",
-  "api/studio",
-  "api/internal/voice-dispatch",
-  generationDispatchPath.slice(1),
-  ...["inbound", "admission", "consent", "status", "end", "stream"].map(
-    (path) => "api/voice/" + path,
-  ),
-];
+const voice = [
+  "inbound",
+  "admission",
+  "consent",
+  "status",
+  "end",
+  "stream",
+].map((path) => "api/voice/" + path);
+const endpoints = voiceOnly
+  ? voice
+  : [
+      "api/health",
+      "api/v1/info",
+      "api/studio",
+      "api/internal/voice-dispatch",
+      generationDispatchPath.slice(1),
+      ...voice,
+    ];
+if (!voiceOnly)
+  await cp(join(root, "apps/web/dist"), join(out, "static"), {
+    recursive: true,
+  });
 for (const path of endpoints) {
   const folder = join(out, "functions", path + ".func");
   await mkdir(folder, { recursive: true });
@@ -58,28 +82,37 @@ await writeFile(
   join(out, "config.json"),
   JSON.stringify({
     version: 3,
-    routes: [
-      {
-        src: "^/(?:|index\\.html|(?:login|dashboard|projects|interviews|artifacts|review|trace)(?:/.*)?)$",
-        continue: true,
-        headers: {
-          "content-security-policy":
-            "default-src 'self'; script-src 'self'; style-src 'self' 'unsafe-inline'; img-src 'self' data:; base-uri 'none'; frame-ancestors 'none'; object-src 'none'; form-action 'self'",
-          "referrer-policy": "no-referrer",
-          "x-content-type-options": "nosniff",
-        },
-      },
-      { src: "/health", dest: "/api/health" },
-      {
-        src: "^(/api/(?:auth|dashboard|projects|interviews|claims|artifacts)(?:/.*)?)$",
-        dest: "/api/studio?__studio_route=$1",
-      },
-      { handle: "filesystem" },
-      {
-        src: "^/(?:login|dashboard|projects|interviews|artifacts|review|trace)(?:/.*)?$",
-        dest: "/index.html",
-        methods: ["GET", "HEAD"],
-      },
-    ],
+    routes: voiceOnly
+      ? [
+          ...voice.map((path) => ({
+            src: "^/" + path + "$",
+            dest: "/" + path,
+            methods: [path.endsWith("/stream") ? "GET" : "POST"],
+          })),
+          { src: "^/.*$", status: 404 },
+        ]
+      : [
+          {
+            src: "^/(?:|index\\.html|(?:login|dashboard|projects|interviews|artifacts|review|trace)(?:/.*)?)$",
+            continue: true,
+            headers: {
+              "content-security-policy":
+                "default-src 'self'; script-src 'self'; style-src 'self' 'unsafe-inline'; img-src 'self' data:; base-uri 'none'; frame-ancestors 'none'; object-src 'none'; form-action 'self'",
+              "referrer-policy": "no-referrer",
+              "x-content-type-options": "nosniff",
+            },
+          },
+          { src: "/health", dest: "/api/health" },
+          {
+            src: "^(/api/(?:auth|dashboard|projects|interviews|claims|artifacts)(?:/.*)?)$",
+            dest: "/api/studio?__studio_route=$1",
+          },
+          { handle: "filesystem" },
+          {
+            src: "^/(?:login|dashboard|projects|interviews|artifacts|review|trace)(?:/.*)?$",
+            dest: "/index.html",
+            methods: ["GET", "HEAD"],
+          },
+        ],
   }),
 );

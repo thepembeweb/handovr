@@ -2,6 +2,8 @@ import { domainIdSchema } from "@handovr/contracts";
 import {
   closureReasonSchema,
   discoveryFailureSchema,
+  discoveryDiagnosticSchema,
+  discoveryModelStageSchema,
   discoveryPromptVersion,
   questionIntentSchema,
   type DiscoveryObservation,
@@ -14,6 +16,13 @@ import { transaction } from "../voice/postgres.js";
 import { databaseBudget, scopeValues, type Scope } from "./records.js";
 
 const stageSchema = z.enum([
+  ...discoveryModelStageSchema.options,
+  "model_diagnostic",
+  "model_aborted",
+  "operation_reserved",
+  "question_control_loaded",
+  "invocation_admission",
+  "decision_settled",
   "turn_received",
   "authority_loaded",
   "caller_control",
@@ -69,7 +78,13 @@ const optional = <T extends z.ZodType>(schema: T) =>
 
 export const observationMetadataSchema = z
   .object({
-    outcome: optional(z.union([kindSchema, modelResultSchema])),
+    outcome: optional(
+      z.union([kindSchema, modelResultSchema, z.enum(["completed", "failed"])]),
+    ),
+    diagnostic: optional(discoveryDiagnosticSchema),
+    lastModelStage: optional(discoveryModelStageSchema),
+    httpStatus: optional(z.number().int().min(100).max(599)),
+    usageKnown: optional(z.boolean()),
     recoveryState: optional(recoveryStateSchema),
     reason: optional(z.union([closureReasonSchema, discoveryFailureSchema])),
     failure: optional(discoveryFailureSchema),
@@ -138,6 +153,10 @@ function redact(
   if (!envelope.success) return;
   const {
     outcome,
+    diagnostic,
+    lastModelStage,
+    httpStatus,
+    usageKnown,
     reason,
     failure,
     intent,
@@ -160,6 +179,10 @@ function redact(
   } = event;
   const metadata = observationMetadataSchema.parse({
     outcome,
+    diagnostic,
+    lastModelStage,
+    httpStatus,
+    usageKnown,
     reason,
     failure,
     intent,

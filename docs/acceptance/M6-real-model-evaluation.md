@@ -17,3 +17,7 @@ For every proposed claim record its gold reference, statement, exact SME turns, 
 | Deterministic security              |              100% | Pending   |
 
 For each run report ID, exact SHA, model, prompt version, scenario, sample count, numerator and denominator, false positives and negatives, latency, token use, actual cost and limitations. Verify the cumulative allowance first. Keep the request count bounded and disable automatic paid retries.
+
+## M6-B timeout follow-up
+
+Run 3 produced one local timeout with unknown provider completion and token usage. This attempt supplies no quality or latency acceptance sample. Current remaining allowance requires fresh owner verification. The proposed separate diagnostic is limited to one synthetic request without a telephone call or retry. [M6-B findings](M6-B-discovery-timeout-investigation.md) · [Diagnostic procedure](../runbooks/m6-discovery-latency-diagnostics.md)

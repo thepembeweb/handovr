@@ -134,6 +134,66 @@ assert.ok(
 );
 assert.ok(!new RegExp(fallback.src).test("/api/internal/artifact-dispatch"));
 assert.ok(!new RegExp(fallback.src).test("/api/voice/stream"));
+// Vercel applies the headers before the static filesystem or deep-link rewrite.
+for (const path of [
+  "/",
+  "/index.html",
+  "/login",
+  "/projects/example/interviews/example/artifacts",
+]) {
+  const guarded = manifest.routes.find(
+    (route) => route.continue && new RegExp(route.src).test(path),
+  );
+  assert.match(
+    guarded?.headers["content-security-policy"] ?? "",
+    /(?:^|; )frame-ancestors 'none'(?:;|$)/,
+  );
+}
+const voiceOnlyRoot = new URL("../voice-only-output/", outputRoot);
+if (process.argv.includes("--voice-only")) {
+  const isolated = JSON.parse(
+    await readFile(new URL("config.json", voiceOnlyRoot), "utf8"),
+  );
+  const endpoints = [
+    "admission",
+    "consent",
+    "end",
+    "inbound",
+    "status",
+    "stream",
+  ];
+  assert.deepEqual((await readdir(voiceOnlyRoot)).sort(), [
+    "config.json",
+    "functions",
+  ]);
+  assert.deepEqual(await readdir(new URL("functions/api/", voiceOnlyRoot)), [
+    "voice",
+  ]);
+  assert.deepEqual(
+    (await readdir(new URL("functions/api/voice/", voiceOnlyRoot))).sort(),
+    endpoints.map((name) => name + ".func"),
+  );
+  assert.equal(isolated.routes.length, 7);
+  for (const name of endpoints) {
+    const path = "/api/voice/" + name;
+    const route = isolated.routes.find((item) => item.dest === path);
+    assert.deepEqual(route, {
+      src: "^" + path + "$",
+      dest: path,
+      methods: [name === "stream" ? "GET" : "POST"],
+    });
+    const location = new URL("functions" + path + ".func/", voiceOnlyRoot);
+    const settings = JSON.parse(
+      await readFile(new URL(".vc-config.json", location), "utf8"),
+    );
+    assert.equal(settings.maxDuration, name === "stream" ? 300 : 15);
+  }
+  assert.deepEqual(isolated.routes.at(-1), { src: "^/.*$", status: 404 });
+  await assert.rejects(
+    import(new URL("functions/api/voice/stream.func/index.mjs", voiceOnlyRoot)),
+    /Invalid controlled-run voice settings/,
+  );
+}
 const assets = new URL("static/assets/", outputRoot);
 for (const file of await readdir(assets)) {
   if (!file.endsWith(".js")) continue;

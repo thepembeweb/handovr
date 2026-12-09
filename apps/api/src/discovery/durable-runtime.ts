@@ -1,3 +1,4 @@
+import { randomUUID } from "node:crypto";
 import type { Pool } from "pg";
 import {
   createDiscoveryExecutor,
@@ -56,7 +57,6 @@ export function createDurableVoiceDiscovery(
     openAiDiscoveryModel({
       apiKey: settings.OPENAI_API_KEY,
       model: settings.OPENAI_MODEL,
-      timeoutMs: settings.OPENAI_TIMEOUT_MS,
     });
   const observations = new Map<string, DiscoveryObservation[]>();
   const execute = createDiscoveryExecutor({
@@ -110,7 +110,9 @@ export function createDurableVoiceDiscovery(
   };
   return createVoiceDiscoveryHandler(
     async (input, control) => {
+      const reservationStarted = performance.now();
       const reservation = await repository.reserve(input, control.signal);
+      const reservationElapsed = performance.now() - reservationStarted;
       if (control.signal.aborted) return { kind: "cancelled" };
       if (!reservation.ok)
         return { kind: "failure", reason: authorityFailure(reservation.code) };
@@ -132,16 +134,44 @@ export function createDurableVoiceDiscovery(
         return recover(input, control.signal);
       const request = reservation.value.request;
       const key = traceKey(input);
+      const traceId = randomUUID();
       const events: DiscoveryObservation[] = [];
+      const timing = (event: string, elapsedMs: number, outcome: string) =>
+        events.push({
+          event,
+          elapsedMs,
+          outcome,
+          traceId,
+          projectId: request.projectId,
+          interviewId: request.interviewId,
+          turnId: request.turnId,
+          promptVersion: discoveryPromptVersion,
+          modelId: model.modelId,
+        });
+      timing("operation_reserved", reservationElapsed, "completed");
       observations.set(key, events);
       try {
+        const questionsStarted = performance.now();
         const questions = await transaction(
           pool,
           (client) => readQuestionControl(client, request),
           databaseBudget(control.signal),
+        ).catch((error: unknown) => {
+          timing(
+            "question_control_loaded",
+            performance.now() - questionsStarted,
+            control.signal.aborted ? "cancelled" : "failed",
+          );
+          throw error;
+        });
+        timing(
+          "question_control_loaded",
+          performance.now() - questionsStarted,
+          "completed",
         );
         const outcome = await execute(request, {
           ...control,
+          traceId,
           ...questions,
           beforeModel: () =>
             repository.beginInvocation(
@@ -159,10 +189,16 @@ export function createDurableVoiceDiscovery(
             outcome.reason === "commit_unconfirmed")
         )
           return recover(request, control.signal);
+        const settlementStarted = performance.now();
         const settled = await repository.settle(
           request,
           outcome,
           control.signal,
+        );
+        timing(
+          "decision_settled",
+          performance.now() - settlementStarted,
+          settled.ok ? "completed" : "failed",
         );
         if (control.signal.aborted) return { kind: "cancelled" };
         if (settled.ok)
@@ -176,12 +212,26 @@ export function createDurableVoiceDiscovery(
         return { kind: "failure", reason: authorityFailure(settled.code) };
       } finally {
         observations.delete(key);
-        if (events.length)
-          await repository.recordObservation(request, events).catch(() => {
-            console.warn(
-              JSON.stringify({ event: "discovery_telemetry_unconfirmed" }),
-            );
-          });
+        const diagnosticsStarted = performance.now();
+        const confirmed = await repository
+          .recordObservation(request, events)
+          .then(
+            () => true,
+            () => {
+              console.warn(
+                JSON.stringify({ event: "discovery_telemetry_unconfirmed" }),
+              );
+              return false;
+            },
+          );
+        try {
+          control.onDiagnosticsWritten?.(
+            performance.now() - diagnosticsStarted,
+            confirmed,
+          );
+        } catch {
+          // Socket diagnostics are supplementary to both the receipt and speech.
+        }
       }
     },
     (session, eventId, signal) =>

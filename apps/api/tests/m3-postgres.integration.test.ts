@@ -19,15 +19,17 @@ import {
   prepareValidatedTurnChanges,
   type OperationResult,
 } from "@handovr/discovery";
-import type {
-  DiscoveryAnalysisModel,
-  DiscoveryObservation,
-  DiscoveryOutcome,
-  DiscoveryQuestion,
-  DiscoveryTurnRequest,
+import {
+  discoveryAbort,
+  type DiscoveryAnalysisModel,
+  type DiscoveryObservation,
+  type DiscoveryOutcome,
+  type DiscoveryQuestion,
+  type DiscoveryTurnRequest,
 } from "@handovr/discovery/runtime";
 import { buildApp } from "../src/app.js";
 import { createDurableVoiceDiscovery } from "../src/discovery/durable-runtime.js";
+import { openAiDiscoveryModel } from "../src/discovery/model-adapter.js";
 import { PostgresGenerationJobs } from "../src/discovery/generation-jobs.js";
 import {
   issueArtifactBatch,
@@ -3372,6 +3374,382 @@ run("M3 disposable PostgreSQL persistence", () => {
         },
       });
       expect(model).not.toHaveBeenCalled();
+    },
+  );
+
+  it.each([
+    ["complete", "ok", undefined],
+    ["headers", "timeout", "model_deadline"],
+    ["body", "timeout", "body_deadline"],
+    ["envelope", "invalid_output", "invalid_envelope"],
+    ["proposal", "invalid_output", "invalid_proposal"],
+    ["interruption", "cancelled", "caller_interruption"],
+    ["withdrawal", "cancelled", "consent_withdrawal"],
+    ["ignores abort", "timeout", "model_deadline"],
+  ] as const)(
+    "traces scripted Responses transport %s through durable authority",
+    async (kind, outcome, diagnostic) => {
+      const active = await session();
+      const input = await admit(active);
+      const cancellation = new AbortController();
+      let notifyEntry!: () => void;
+      const entered = new Promise<void>((resolve) => {
+        notifyEntry = resolve;
+      });
+      let finishLate!: (response: Response) => void;
+      const late = new Promise<Response>((resolve) => {
+        finishLate = resolve;
+      });
+      const envelope = () =>
+        Response.json({
+          status: "completed",
+          output: [
+            {
+              type: "message",
+              role: "assistant",
+              content: [
+                {
+                  type: "output_text",
+                  text: JSON.stringify(
+                    kind === "proposal"
+                      ? { invalid: true }
+                      : proposal(input.turnId),
+                  ),
+                },
+              ],
+            },
+          ],
+          usage: { input_tokens: 100, output_tokens: 25 },
+        });
+      const transport = vi.fn<typeof fetch>(async (_url, init) => {
+        notifyEntry();
+        if (kind === "envelope") return new Response("{");
+        if (kind === "body")
+          return new Response(
+            new ReadableStream({
+              start(controller) {
+                controller.enqueue(new TextEncoder().encode("{"));
+              },
+            }),
+          );
+        if (kind === "ignores abort") return late;
+        if (
+          kind === "headers" ||
+          kind === "interruption" ||
+          kind === "withdrawal"
+        ) {
+          const signal = init?.signal;
+          await new Promise((_, reject) =>
+            signal?.addEventListener("abort", () => reject(signal.reason), {
+              once: true,
+            }),
+          );
+        }
+        return envelope();
+      });
+      const write = vi.fn();
+      const modelDeadline = ["headers", "body", "ignores abort"].includes(kind)
+        ? 220
+        : 1200;
+      const execute = createDurableVoiceDiscovery(
+        pool,
+        { ...config, OPENAI_TIMEOUT_MS: modelDeadline },
+        openAiDiscoveryModel({ apiKey: "fixture" }, transport),
+      );
+      const request = { session: active, eventId: input.idempotencyKey };
+      const control = {
+        signal: cancellation.signal,
+        questions: [],
+        consecutiveFailures: 0,
+        requestsRemaining: 1,
+        onDiagnosticsWritten: write,
+      };
+      const running = execute(request, control);
+      await entered;
+      if (kind === "withdrawal") {
+        await voice.withdrawConsent(active, 3);
+        cancellation.abort(discoveryAbort.consent_withdrawal);
+      }
+      if (kind === "interruption")
+        cancellation.abort(discoveryAbort.caller_interruption);
+      const result = await running;
+      if (kind === "ignores abort") {
+        finishLate(envelope());
+        await delay(0);
+      }
+      expect(result.kind).toBe(
+        outcome === "ok"
+          ? "continue"
+          : outcome === "cancelled"
+            ? "cancelled"
+            : "failure",
+      );
+      expect(transport).toHaveBeenCalledTimes(1);
+      expect(await dbClaims(active)).toHaveLength(outcome === "ok" ? 1 : 0);
+      const trace = (await readDiscoveryTrace(second, active)).reverse();
+      const stage = (name: string) =>
+        trace.find((event) => event.stage === name);
+      const usageKnown = kind === "complete" || kind === "proposal";
+      expect(stage("model_responded")?.metadata).toMatchObject({
+        outcome,
+        usageKnown,
+      });
+      expect(trace[0]?.stage).toBe("operation_reserved");
+      for (const name of [
+        "question_control_loaded",
+        "invocation_admission",
+        "adapter_entered",
+        "http_submitted",
+      ])
+        expect(stage(name)?.elapsed_ms).toBeGreaterThanOrEqual(0);
+      if (diagnostic)
+        expect(
+          stage(
+            outcome === "invalid_output" ? "model_diagnostic" : "model_aborted",
+          )?.metadata,
+        ).toMatchObject({ diagnostic });
+      if (kind === "body") {
+        expect(stage("http_headers")?.metadata).toMatchObject({
+          httpStatus: 200,
+        });
+        expect(stage("http_body_started")).toBeDefined();
+        expect(stage("http_body_completed")).toBeUndefined();
+      }
+      if (kind === "headers" || kind === "ignores abort")
+        expect(stage("http_headers")).toBeUndefined();
+      if (kind === "complete") {
+        for (const name of [
+          "http_body_completed",
+          "response_parsed",
+          "proposal_schema_checked",
+          "proposal_checked",
+          "application_committed",
+          "decision_settled",
+        ])
+          expect(stage(name)?.elapsed_ms).toBeGreaterThanOrEqual(0);
+      }
+      expect(write).toHaveBeenCalledWith(expect.any(Number), true);
+      const usage = await pool.query(
+        "SELECT input_tokens, output_tokens FROM handovr_m1.discovery_usage WHERE project_id=$1 AND interview_id=$2",
+        bind(active),
+      );
+      expect(usage.rows).toEqual([
+        {
+          input_tokens: usageKnown ? 100 : null,
+          output_tokens: usageKnown ? 25 : null,
+        },
+      ]);
+      if (process.env.M3_TIMING === "1")
+        console.info(
+          JSON.stringify({
+            discoveryTransport: kind,
+            modelMs: stage("model_responded")?.elapsed_ms,
+            settlementMs: stage("decision_settled")?.elapsed_ms,
+            diagnosticsWriteMs: write.mock.calls[0]?.[0],
+          }),
+        );
+      await execute(request, { ...control, signal: signal() });
+      expect(transport).toHaveBeenCalledTimes(1);
+    },
+  );
+
+  it("attributes slow evidence, reservation and context reads before model admission", async () => {
+    const active = await session();
+    const originalEvidence = voice.persistAcceptedEvidence.bind(voice);
+    const originalReserve = PostgresDiscoveryRepository.prototype.reserve;
+    const originalLoad = PostgresDiscoveryRepository.prototype.loadTurn;
+    const evidence = vi
+      .spyOn(voice, "persistAcceptedEvidence")
+      .mockImplementation(async (...args) => {
+        await delay(35);
+        return originalEvidence(...args);
+      });
+    const reserve = vi
+      .spyOn(PostgresDiscoveryRepository.prototype, "reserve")
+      .mockImplementation(async function (
+        this: PostgresDiscoveryRepository,
+        ...args
+      ) {
+        await delay(35);
+        return originalReserve.apply(this, args);
+      });
+    const load = vi
+      .spyOn(PostgresDiscoveryRepository.prototype, "loadTurn")
+      .mockImplementation(async function (
+        this: PostgresDiscoveryRepository,
+        ...args
+      ) {
+        await delay(35);
+        return originalLoad.apply(this, args);
+      });
+    try {
+      const started = performance.now();
+      const input = await admit(active);
+      const evidenceAndLookupMs = performance.now() - started;
+      const model = vi
+        .fn<DiscoveryAnalysisModel["analyzeTurn"]>()
+        .mockResolvedValue({
+          ok: true,
+          value: proposal(input.turnId),
+        });
+      const execute = createDurableVoiceDiscovery(pool, config, {
+        modelId: "scripted-timing",
+        analyzeTurn: model,
+      });
+      const outcome = await execute(
+        { session: active, eventId: input.idempotencyKey },
+        {
+          signal: signal(),
+          questions: [],
+          consecutiveFailures: 0,
+          requestsRemaining: 1,
+        },
+      );
+      expect(outcome.kind).toBe("continue");
+      const trace = await readDiscoveryTrace(second, active);
+      const duration = (name: string) =>
+        trace.find((event) => event.stage === name)?.elapsed_ms;
+      expect(evidenceAndLookupMs).toBeGreaterThan(30);
+      expect(duration("operation_reserved")).toBeGreaterThan(30);
+      expect(duration("authority_loaded")).toBeGreaterThan(30);
+      expect(duration("context_built")).toBeGreaterThanOrEqual(0);
+      expect(model).toHaveBeenCalledTimes(1);
+      if (process.env.M3_TIMING === "1")
+        console.info(
+          JSON.stringify({
+            slowPreparation: true,
+            evidenceAndLookupMs,
+            reservationMs: duration("operation_reserved"),
+            contextReadMs: duration("authority_loaded"),
+            contextBuiltMs: duration("context_built"),
+            questionControlMs: duration("question_control_loaded"),
+            admissionMs: duration("invocation_admission"),
+          }),
+        );
+    } finally {
+      load.mockRestore();
+      reserve.mockRestore();
+      evidence.mockRestore();
+    }
+  });
+
+  it("settles duration exhaustion without inference while preserving committed SME evidence", async () => {
+    const active = await session();
+    const input = await admit(active);
+    const analyzeTurn = vi.fn<DiscoveryAnalysisModel["analyzeTurn"]>();
+    const execute = createDurableVoiceDiscovery(pool, config, {
+      modelId: "scripted",
+      analyzeTurn,
+    });
+    const outcome = await execute(
+      { session: active, eventId: input.idempotencyKey },
+      {
+        signal: signal(),
+        questions: [],
+        consecutiveFailures: 0,
+        requestsRemaining: 1,
+        modelWindowAvailable: () => false,
+      },
+    );
+    expect(outcome).toMatchObject({
+      kind: "close",
+      reason: "duration_expired",
+    });
+    expect(analyzeTurn).not.toHaveBeenCalled();
+    expect(
+      await discovery.findCommittedTurnId(
+        active,
+        input.idempotencyKey,
+        signal(),
+      ),
+    ).toBe(input.turnId);
+    expect(
+      (await readDiscoveryTrace(second, active)).find(
+        (event) => event.stage === "decision_settled",
+      )?.metadata,
+    ).toMatchObject({ outcome: "completed" });
+  });
+
+  it.each(["delayed", "contended", "pool", "failed"] as const)(
+    "measures %s supplementary observation writes after durable settlement",
+    async (kind) => {
+      const active = await session();
+      const input = await admit(active);
+      const original = PostgresDiscoveryRepository.prototype.recordObservation;
+      const repo = vi.spyOn(
+        PostgresDiscoveryRepository.prototype,
+        "recordObservation",
+      );
+      const traceWrite = vi.fn();
+      const warn = vi
+        .spyOn(console, "warn")
+        .mockImplementation(() => undefined);
+      const blocker = await second.connect();
+      const single =
+        kind === "pool"
+          ? new Pool({ connectionString: databaseUrl, max: 1 })
+          : undefined;
+      let held: PoolClient | undefined;
+      try {
+        await blocker.query("BEGIN");
+        if (kind === "contended")
+          await blocker.query(
+            "LOCK handovr_m1.discovery_events IN ACCESS EXCLUSIVE MODE",
+          );
+        repo.mockImplementation(async function (
+          this: PostgresDiscoveryRepository,
+          ...args
+        ) {
+          if (kind === "failed") throw new Error("fixture observation failure");
+          if (kind === "delayed") await delay(45);
+          if (single) held = await single.connect();
+          return original.apply(this, args);
+        });
+        const model = vi
+          .fn<DiscoveryAnalysisModel["analyzeTurn"]>()
+          .mockResolvedValue({
+            ok: true,
+            value: proposal(input.turnId),
+          });
+        const execute = createDurableVoiceDiscovery(single ?? pool, config, {
+          modelId: "scripted-timing",
+          analyzeTurn: model,
+        });
+        const result = await execute(
+          { session: active, eventId: input.idempotencyKey },
+          {
+            signal: signal(),
+            questions: [],
+            consecutiveFailures: 0,
+            requestsRemaining: 1,
+            onDiagnosticsWritten: traceWrite,
+          },
+        );
+        expect(result.kind).toBe("continue");
+        expect(traceWrite).toHaveBeenCalledWith(
+          expect.any(Number),
+          kind === "delayed",
+        );
+        const measured = traceWrite.mock.calls[0]?.[0] as number;
+        if (kind !== "failed")
+          expect(measured).toBeGreaterThan(kind === "delayed" ? 35 : 240);
+        expect(await dbClaims(active)).toHaveLength(1);
+        expect(model).toHaveBeenCalledTimes(1);
+        if (process.env.M3_TIMING === "1")
+          console.info(
+            JSON.stringify({
+              diagnosticsCase: kind,
+              diagnosticsWriteMs: measured,
+            }),
+          );
+      } finally {
+        await blocker.query("ROLLBACK");
+        blocker.release();
+        held?.release();
+        await single?.end();
+        repo.mockRestore();
+        warn.mockRestore();
+      }
     },
   );
 
