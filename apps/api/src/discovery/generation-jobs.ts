@@ -1,5 +1,10 @@
 import { createHash } from "node:crypto";
 import type { Pool } from "pg";
+import { ZodError } from "zod";
+import {
+  invalidGenerationSource,
+  qualifyGenerationSource,
+} from "./generation-qualification.js";
 import {
   artifactSchema,
   durableJobSchema,
@@ -12,7 +17,7 @@ import {
 } from "@handovr/contracts";
 import {
   validateArtifactAdmission,
-  validateClaimEvidence,
+  EvidencePolicyError,
   type JobRepository,
   type OperationResult,
 } from "@handovr/discovery";
@@ -44,6 +49,7 @@ type JobRow = {
   source_revision: number;
   source_review_revision: number;
   source_sequence: number;
+  replaces_job_id: string | null;
   lease_owner: string | null;
   lease_token: string | null;
   lease_until: Date | null;
@@ -136,12 +142,12 @@ async function generationInput(
     session_sid: sessionId,
   } = state.row;
   if (!project || !start || !consentAt || !liveUntil || !closedAt || !sessionId)
-    throw new Error("Generation input lost source authority");
+    throw invalidGenerationSource;
   const turns = await readSmeTurns(client, scope, {
     sessionId,
     from: new Date(Math.max(Date.parse(consentAt), Date.parse(start))),
     until: liveUntil <= closedAt ? liveUntil : state.row.closed_at_text,
-    through: job.source_sequence,
+    through: 2147483647,
   });
   const knowledge = await readKnowledge(client, scope);
   const {
@@ -158,34 +164,45 @@ async function generationInput(
     scopeValues(scope),
   );
   if (
-    !turns.length ||
+    turns.at(-1)?.sequence !== job.source_sequence ||
     !completion ||
     completion.source_revision !== job.source_revision ||
     (knowledge.discovery?.revision ?? 0) !== job.source_revision
   )
-    throw new Error("Generation source revision conflict");
-  const replaced = new Set(
-    knowledge.claims.map((claim) => claim.supersedesClaimId),
-  );
-  const claims = knowledge.claims
-    .filter(
-      (claim) => claim.reviewStatus !== "rejected" && !replaced.has(claim.id),
-    )
-    .map((claim) => ({ ...claim, superseded: false }));
-  for (const claim of claims)
-    validateClaimEvidence(claim, turns, claim.revision);
+    throw invalidGenerationSource;
+  const qualified = qualifyGenerationSource(scope, knowledge, turns);
+  const historicalCompletion = completion.assessment
+    ? discoveryCompletionAssessmentSchema.parse(completion.assessment)
+    : undefined;
+  if (
+    historicalCompletion &&
+    ((knowledge.discovery
+      ? historicalCompletion.coverageScore !== knowledge.discovery.coverageScore
+      : historicalCompletion.coverageScore !== undefined &&
+        historicalCompletion.coverageScore !== 0) ||
+      historicalCompletion.unresolvedCriticalGapIds.some(
+        (id) => !knowledge.gaps.some((gap) => gap.id === id),
+      ) ||
+      historicalCompletion.unresolvedContradictionIds.some(
+        (id) => !knowledge.contradictions.some((item) => item.id === id),
+      ))
+  )
+    throw invalidGenerationSource;
+  const historicalCoverage = knowledge.discovery
+    ? knowledge.discovery.coverageScore
+    : historicalCompletion?.coverageScore;
   return {
     project,
     interview,
     turns,
-    claims,
-    gaps: knowledge.gaps,
-    contradictions: knowledge.contradictions,
+    ...qualified,
+    historicalDiscovery: knowledge.discovery,
+    historicalCoverage,
+    historicalCompletion,
+    // Compatibility aliases carry the same historical values.
     discovery: knowledge.discovery,
-    coverage: knowledge.discovery?.coverageScore,
-    completion: completion.assessment
-      ? discoveryCompletionAssessmentSchema.parse(completion.assessment)
-      : undefined,
+    coverage: historicalCoverage,
+    completion: historicalCompletion,
     discoveryReason: completion.discovery_reason,
     assessedAt: completion.assessed_at?.toISOString(),
     terminationEvent: completion.termination_event,
@@ -193,6 +210,7 @@ async function generationInput(
     sourceRevision: job.source_revision,
     sourceReviewRevision: job.source_review_revision,
     sourceSequence: job.source_sequence,
+    replacesJobId: job.replaces_job_id,
     job: canonicalJob(job),
   };
 }
@@ -234,8 +252,34 @@ export class PostgresGenerationJobs implements JobRepository {
       failure(
         error === leaseExpiredDuringCompletion
           ? "lease_lost"
-          : "persistence_failure",
+          : error === invalidGenerationSource ||
+              error instanceof EvidencePolicyError ||
+              error instanceof ZodError
+            ? "invalid_source"
+            : "persistence_failure",
       ),
+    );
+  }
+
+  async listRegenerationRequirements() {
+    return transaction(
+      this.pool,
+      async (client) => {
+        const { rows } = await client.query<{
+          discovery_revision: number;
+          review_revision: number;
+          source_sequence: number;
+          previous_job_id: string;
+          status: "awaiting_authorization" | "superseded" | "withdrawn";
+        }>(
+          `SELECT discovery_revision, review_revision, source_sequence, previous_job_id, status
+          FROM handovr_m1.generation_requirements WHERE project_id = $1 AND interview_id = $2
+          ORDER BY review_revision DESC LIMIT 100`,
+          scopeValues(this.scope),
+        );
+        return rows;
+      },
+      databaseBudget(),
     );
   }
 
@@ -296,7 +340,13 @@ export class PostgresGenerationJobs implements JobRepository {
   ): Promise<OperationResult<GenerationInput>> {
     return this.run(jobId, async (client, job, state) => {
       if (!ownsLease(job, token)) return failure("lease_lost");
-      return success(await generationInput(client, this.scope, state, job));
+      const source = await generationInput(client, this.scope, state, job);
+      const live = await client.query(
+        `SELECT 1 FROM handovr_m1.generation_jobs WHERE project_id = $1 AND interview_id = $2 AND id = $3
+          AND status = 'leased' AND lease_token = $4 AND lease_until > clock_timestamp()`,
+        [...scopeValues(this.scope), job.id, token],
+      );
+      return live.rowCount ? success(source) : failure("lease_lost");
     });
   }
 

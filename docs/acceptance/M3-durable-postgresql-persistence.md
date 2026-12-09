@@ -4,6 +4,10 @@
 - Branch `m3-durable-postgresql-persistence`. The Codex-managed worktree uses this branch and the verified baseline.
 - Forward migrations 003 and 004 extend `handovr_m1`. The earlier migration contents are preserved. [Architecture decision](../architecture/adr-005-durable-postgresql-persistence.md)
 
+## M3-R01 follow-up
+
+This report records the reviewed M3 baseline. [M3-R01 remediation evidence](M3-R01-durable-recovery-generation-consistency.md) covers generation replacement, qualified source snapshots, durable recovery, decision receipts and structured telemetry.
+
 ## Deterministic verification
 
 The accepted baseline passed 390 tests with 68 PostgreSQL integrations and zero skips after validating the committed LF source. The M3 integration suite adds 30 real tests against disposable PostgreSQL 17. Fresh migration, upgrades from 001 and 002, concurrent execution, replay and DDL rollback preserve historical voice and dispatch data. A restricted role can run a scoped discovery transaction and cannot create tables or write the migration ledger.

@@ -1,5 +1,12 @@
 import { randomUUID } from "node:crypto";
 import type { Pool } from "pg";
+import { discoveryPromptVersion } from "@handovr/discovery/runtime";
+import { accountingModel, persistDiscoveryObservations } from "./telemetry.js";
+import {
+  canonicalDecision,
+  progressFromRow,
+  type DecisionProgress,
+} from "./decisions.js";
 import {
   turnChangesSchema,
   type OperationFailure,
@@ -57,22 +64,39 @@ type Operation = {
   invocation_started_at: Date | null;
   finished_at: Date | null;
   result: unknown;
+  decision: unknown;
+  assistant_turn_id: string | null;
+  delivery: string | null;
+  interrupted_at: Date | null;
+  control_outcome: string | null;
 };
 type Reservation =
   | { kind: "acquired"; request: DiscoveryTurnRequest }
-  | { kind: "committed"; result: TurnChanges }
-  | { kind: "in_progress" | "unresolved" | "finished" };
+  | { kind: "committed"; result: TurnChanges; progress?: DecisionProgress }
+  | { kind: "finished"; progress?: DecisionProgress; legacyOutcome?: string }
+  | { kind: "in_progress" | "unresolved" };
+
 type Reconciliation =
-  | { kind: "committed"; result: TurnChanges }
-  | {
-      kind:
-        | "absent"
-        | "conflict"
-        | "reserved"
-        | "unresolved"
-        | "finished"
-        | "unavailable";
+  | Extract<Reservation, { kind: "committed" | "finished" }>
+  | { kind: "absent" | "conflict" | "reserved" | "unresolved" | "unavailable" };
+
+function finishedOperation(row: Operation) {
+  const progress = progressFromRow(row);
+  if (row.result)
+    return {
+      kind: "committed" as const,
+      result: turnChangesSchema.parse(row.result),
+      ...(progress && { progress }),
     };
+  return {
+    kind: "finished" as const,
+    ...(progress
+      ? { progress }
+      : row.control_outcome
+        ? { legacyOutcome: row.control_outcome }
+        : {}),
+  };
+}
 
 const failure = (code: OperationFailure) => ({ ok: false as const, code });
 const success = <T>(value: T) => ({ ok: true as const, value });
@@ -144,8 +168,10 @@ async function operation(
   input: DiscoveryTurnRequest,
 ) {
   const { rows } = await client.query<Operation>(
-    `SELECT *, lease_until > clock_timestamp() AS lease_valid FROM handovr_m1.discovery_operations
-      WHERE project_id = $1 AND interview_id = $2 AND (operation_key = $3 OR turn_id = $4)`,
+    `SELECT o.*, o.lease_until > clock_timestamp() AS lease_valid, a.delivery, a.interrupted_at
+      FROM handovr_m1.discovery_operations o LEFT JOIN handovr_m1.turns a
+        ON a.project_id = o.project_id AND a.interview_id = o.interview_id AND a.turn_id = o.assistant_turn_id
+      WHERE o.project_id = $1 AND o.interview_id = $2 AND (o.operation_key = $3 OR o.turn_id = $4)`,
     [...scopeValues(input), input.idempotencyKey, input.turnId],
   );
   return rows;
@@ -268,12 +294,7 @@ export class PostgresDiscoveryRepository implements DiscoveryRepositoryPort {
         const row = rows[0];
         if (row && (rows.length !== 1 || !matches(row, input)))
           return failure("duplicate");
-        if (row?.result)
-          return success({
-            kind: "committed",
-            result: turnChangesSchema.parse(row.result),
-          });
-        if (row?.finished_at) return success({ kind: "finished" });
+        if (row?.finished_at) return success(finishedOperation(row));
         if (row?.lease_valid) return success({ kind: "in_progress" });
         if (row?.invocation_started_at) return success({ kind: "unresolved" });
         const current = await admitted(client, input, authority.value);
@@ -303,12 +324,8 @@ export class PostgresDiscoveryRepository implements DiscoveryRepositoryPort {
           : failure("lease_lost");
       },
       databaseBudget(signal),
-    ).catch((error: unknown) =>
-      failure(
-        error instanceof VoiceDatabaseDeadline
-          ? "lease_lost"
-          : "persistence_failure",
-      ),
+    ).catch(() =>
+      failure(signal.aborted ? "lease_lost" : "persistence_failure"),
     );
   }
 
@@ -446,7 +463,10 @@ export class PostgresDiscoveryRepository implements DiscoveryRepositoryPort {
     }
   }
 
-  async reconcile(input: DiscoveryTurnRequest): Promise<Reconciliation> {
+  async reconcile(
+    input: DiscoveryTurnRequest,
+    signal?: AbortSignal,
+  ): Promise<Reconciliation> {
     if (!discoveryTurnRequestSchema.safeParse(input).success)
       return { kind: "conflict" };
     return transaction(
@@ -471,15 +491,10 @@ export class PostgresDiscoveryRepository implements DiscoveryRepositoryPort {
         }
         if (rows.length !== 1 || !matches(row, input))
           return { kind: "conflict" };
-        if (row.result)
-          return {
-            kind: "committed",
-            result: turnChangesSchema.parse(row.result),
-          };
-        if (row.finished_at) return { kind: "finished" };
+        if (row.finished_at) return finishedOperation(row);
         return { kind: row.invocation_started_at ? "unresolved" : "reserved" };
       },
-      databaseBudget(),
+      databaseBudget(signal),
     ).catch(() => ({ kind: "unavailable" }));
   }
 
@@ -536,9 +551,18 @@ export class PostgresDiscoveryRepository implements DiscoveryRepositoryPort {
         );
         if (!began.rowCount) return false;
         await client.query(
-          `INSERT INTO handovr_m1.discovery_usage (project_id, interview_id, operation_key, provider, model_id, prompt_version)
-          VALUES ($1,$2,$3,'openai',$4,$5)`,
-          [...scopeValues(input), input.idempotencyKey, modelId, promptVersion],
+          `INSERT INTO handovr_m1.discovery_usage
+            (project_id, interview_id, operation_key, provider, model_id, prompt_version, invocation_id)
+          VALUES ($1,$2,$3,'openai',$4,$5,$6)`,
+          [
+            ...scopeValues(input),
+            input.idempotencyKey,
+            accountingModel(modelId),
+            promptVersion === discoveryPromptVersion
+              ? promptVersion
+              : "unclassified",
+            input.reservationToken,
+          ],
         );
         return true;
       },
@@ -546,69 +570,99 @@ export class PostgresDiscoveryRepository implements DiscoveryRepositoryPort {
     ).catch(() => false);
   }
 
-  async recordObservation(
+  recordObservation(
     input: DiscoveryTurnRequest,
     events: readonly DiscoveryObservation[],
   ) {
-    await transaction(
-      this.pool,
-      async (client) => {
-        for (const event of events) {
-          await client.query(
-            `INSERT INTO handovr_m1.discovery_events
-            (event_id, project_id, interview_id, turn_id, trace_id, stage, elapsed_ms) VALUES ($1,$2,$3,$4,$5,$6,$7)`,
-            [
-              randomUUID(),
-              ...scopeValues(input),
-              input.turnId,
-              event.traceId,
-              event.event,
-              event.elapsedMs ?? null,
-            ],
-          );
-          if (event.event === "model_responded") {
-            await client.query(
-              `UPDATE handovr_m1.discovery_usage SET finished_at = clock_timestamp(), outcome = $4,
-              input_tokens = $5, output_tokens = $6, estimated_micro_usd = $7
-              WHERE project_id = $1 AND interview_id = $2 AND operation_key = $3 AND finished_at IS NULL`,
-              [
-                ...scopeValues(input),
-                input.idempotencyKey,
-                event.outcome,
-                event.inputTokens ?? null,
-                event.outputTokens ?? null,
-                event.estimatedMicroUsd ?? null,
-              ],
-            );
-          }
-        }
-      },
-      databaseBudget(AbortSignal.timeout(300)),
-    );
+    return persistDiscoveryObservations(this.pool, input, events);
   }
 
-  async settle(input: DiscoveryTurnRequest, outcome: DiscoveryOutcome) {
+  async settle(
+    input: DiscoveryTurnRequest,
+    outcome: DiscoveryOutcome,
+    signal: AbortSignal = new AbortController().signal,
+  ): Promise<OperationResult<DecisionProgress>> {
     if (
-      outcome.kind === "continue" ||
+      !discoveryTurnRequestSchema.safeParse(input).success ||
       outcome.kind === "replay" ||
       (outcome.kind === "failure" && outcome.reason === "commit_unconfirmed")
     )
-      return;
-    await transaction(
+      return failure("invalid_state");
+    return transaction<OperationResult<DecisionProgress>>(
       this.pool,
       async (client) => {
-        await client.query(
-          `UPDATE handovr_m1.discovery_operations SET finished_at = clock_timestamp(), control_outcome = $5
-          WHERE project_id = $1 AND interview_id = $2 AND operation_key = $3 AND token = $4 AND finished_at IS NULL`,
+        const authority = await lockAuthority(client, input);
+        if (!authority.ok) return authority;
+        const [row, conflicting] = await operation(client, input);
+        if (!row || conflicting || !matches(row, input))
+          return failure("duplicate");
+        if (row.token !== input.reservationToken) return failure("lease_lost");
+
+        const previous = progressFromRow(row);
+        if (previous) {
+          const proposed = canonicalDecision(
+            outcome,
+            previous.decision.discoveryRevision,
+            previous.decision.recordedAt,
+          );
+          return JSON.stringify(proposed) === JSON.stringify(previous.decision)
+            ? success(previous)
+            : failure("duplicate");
+        }
+        if (!row.lease_valid || (row.finished_at && !row.result))
+          return failure("lease_lost");
+
+        const turn = await admitted(client, input, authority.value);
+        if (!turn?.newest) return failure("revision_conflict");
+        const {
+          rows: [state],
+        } = await client.query<{ revision: number }>(
+          "SELECT revision FROM handovr_m1.discovery_states WHERE project_id = $1 AND interview_id = $2",
+          scopeValues(input),
+        );
+        const revision = state?.revision ?? 0;
+        const applied = row.result
+          ? turnChangesSchema.parse(row.result)
+          : undefined;
+        const committed =
+          "committed" in outcome ? outcome.committed : undefined;
+        if (
+          (outcome.kind === "continue" && !applied) ||
+          (applied && applied.discovery.revision !== revision) ||
+          (committed &&
+            applied?.discovery.revision !== committed.discovery.revision)
+        )
+          return failure("revision_conflict");
+        const decision = canonicalDecision(
+          outcome,
+          revision,
+          new Date().toISOString(),
+        );
+        if (
+          "question" in decision &&
+          decision.question?.sourceTurnId &&
+          decision.question.sourceTurnId !== input.turnId
+        )
+          return failure("scope_mismatch");
+        const saved = await client.query(
+          `UPDATE handovr_m1.discovery_operations SET decision = $5,
+          finished_at = coalesce(finished_at, clock_timestamp()),
+          control_outcome = CASE WHEN result IS NULL THEN $6::text ELSE NULL END
+          WHERE project_id = $1 AND interview_id = $2 AND operation_key = $3 AND token = $4
+            AND decision IS NULL AND lease_until > clock_timestamp()`,
           [
             ...scopeValues(input),
             input.idempotencyKey,
             input.reservationToken,
+            decision,
             outcome.kind,
           ],
         );
+        return saved.rowCount ? success({ decision }) : failure("lease_lost");
       },
-      databaseBudget(AbortSignal.timeout(300)),
+      databaseBudget(signal),
+    ).catch(() =>
+      failure(signal.aborted ? "lease_lost" : "persistence_failure"),
     );
   }
 }

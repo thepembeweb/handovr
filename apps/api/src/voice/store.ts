@@ -1,5 +1,6 @@
 import { randomUUID } from "node:crypto";
 import type { Pool } from "pg";
+import { linkDecisionSpeech } from "../discovery/decisions.js";
 import { z } from "zod";
 import {
   consentRecordSchema,
@@ -628,6 +629,7 @@ export class VoiceStore {
     at: string,
     deadline?: VoiceDeadline,
     question?: DiscoveryQuestion,
+    decisionKey?: string,
   ) {
     return this.withLive(
       session,
@@ -687,6 +689,13 @@ export class VoiceStore {
           this.durableDiscovery
         )
           await saveQuestion(client, session, turn.id, question);
+        if (
+          inserted.rowCount === 1 &&
+          role === "assistant" &&
+          this.durableDiscovery &&
+          decisionKey
+        )
+          await linkDecisionSpeech(client, session, decisionKey, turn.id);
         return inserted.rowCount === 1;
       },
       deadline,

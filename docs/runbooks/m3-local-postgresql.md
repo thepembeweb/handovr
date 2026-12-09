@@ -31,4 +31,4 @@ pnpm --filter @handovr/api voice:operator migrate
 pnpm --filter @handovr/api exec node --import tsx scripts/smoke-vercel.mjs
 ```
 
-The historical evaluator uses the simulated repository. The signed local M3 case executes the same graph against PostgreSQL and tests a self-contained approval statement, a pending-delivery fragment and a deterministic caller stop. Several repository scenarios feed the accepted opaque preparation function directly. These tests do not measure semantic quality of real model output or caller experience.
+The historical evaluator uses the simulated repository. The signed local M3 case executes the same graph against PostgreSQL and tests a self-contained approval statement, a pending-delivery fragment and a deterministic caller stop. M3-R01 also exercises rejected and superseded claims, review-to-replacement progression, a valid fixture completion and signed closure during unresolved invocation. Several repository scenarios feed the accepted opaque preparation function directly. These tests do not measure semantic quality of real model output or caller experience.

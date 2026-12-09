@@ -10,14 +10,16 @@ import {
 } from "./evidence.js";
 import type { VoiceModel } from "./model.js";
 import type { DiscoveryClosure } from "../discovery/handoff.js";
-import type { CompletedTurnDiscovery } from "../discovery/voice-adapter.js";
+import type {
+  CompletedTurnDiscovery,
+  VoiceDiscoveryOutcome,
+} from "../discovery/voice-adapter.js";
 import {
   assessCallerIntent,
   callerClosingSpeech,
   discoveryContextLimits,
   minimumCallerControlMs,
   unknownAnswer,
-  type DiscoveryOutcome,
   type DiscoveryQuestion,
   type QuestionAnswerLink,
   type QuestionContext,
@@ -556,7 +558,7 @@ class RelayConnection {
       const durable = this.options.VOICE_DISCOVERY_MODE === "durable";
       if (!durable && !callerControl && requestsRemaining > 0)
         this.modelRequests++;
-      const outcome: DiscoveryOutcome = await this.discovery(
+      const outcome: VoiceDiscoveryOutcome = await this.discovery(
         { session, eventId },
         {
           signal: generation.controller.signal,
@@ -631,7 +633,7 @@ class RelayConnection {
     session: Session,
     sequence: number,
     epoch: number,
-    outcome: DiscoveryOutcome,
+    outcome: VoiceDiscoveryOutcome,
   ) {
     if (!this.current(epoch)) return;
     this.trace("voice_discovery_outcome", {
@@ -657,6 +659,34 @@ class RelayConnection {
       case "replay":
         // A cancelled generation and an already-applied replay own no speech.
         return;
+      case "operation_recovery": {
+        if (outcome.state === "in_progress") return;
+        const closure = outcome.progress?.decision;
+        if (closure && "closure" in closure && closure.closure) {
+          if (closure.closure.reason === "caller_stop")
+            this.callerStopping = true;
+          await this.closeDiscovery(
+            session,
+            sequence,
+            epoch,
+            closure.closure.reason === "duration_expired"
+              ? "timeout"
+              : "discovery",
+            undefined,
+            { ...closure.closure, sourceRevision: closure.discoveryRevision },
+          );
+          return;
+        }
+        const delivery = outcome.progress?.assistant?.delivery;
+        if (
+          delivery === "pending" ||
+          delivery === "partially_delivered" ||
+          delivery === "confirmed_delivered"
+        )
+          return;
+        await this.closeDiscovery(session, sequence, epoch, "discovery");
+        return;
+      }
       case "close":
         if (outcome.reason === "caller_stop") this.callerStopping = true;
         await this.closeDiscovery(
@@ -673,6 +703,7 @@ class RelayConnection {
             completion: outcome.completion,
             sourceRevision: outcome.committed?.discovery.revision,
           },
+          outcome.decisionKey,
         );
         return;
       case "failure":
@@ -712,6 +743,7 @@ class RelayConnection {
                       sourceRevision: outcome.committed?.discovery.revision,
                     }
                   : undefined,
+                outcome.decisionKey,
               );
               return;
             }
@@ -740,6 +772,7 @@ class RelayConnection {
       question.speech,
       Date.now(),
       question,
+      outcome.decisionKey,
     );
     if (!sent && this.current(epoch)) this.finishAuthorityLoss(session);
   }
@@ -761,7 +794,7 @@ class RelayConnection {
       ]);
       const generation = { controller };
       this.generation = generation;
-      let outcome: DiscoveryOutcome | undefined;
+      let outcome: VoiceDiscoveryOutcome | undefined;
       try {
         outcome = await Promise.race([
           this.discovery(
@@ -785,6 +818,13 @@ class RelayConnection {
       } finally {
         if (this.generation === generation) this.generation = undefined;
         controller.abort();
+      }
+      if (outcome?.kind === "operation_recovery") {
+        // Direct caller stop still ends the active call, without resending acknowledgement.
+        if (outcome.state === "in_progress") this.finish("discovery");
+        else await this.respondToDiscovery(session, sequence, epoch, outcome);
+        if (this.current(epoch)) this.finish("discovery");
+        return;
       }
       if (
         (outcome?.kind === "close" && outcome.reason === "caller_stop") ||
@@ -823,9 +863,18 @@ class RelayConnection {
     reason: "timeout" | "discovery",
     speech?: string,
     decision?: DiscoveryClosure,
+    decisionKey?: string,
   ) {
     if (speech && remainingMs({ at: this.liveDeadline }) >= minimumWriteMs)
-      await this.speak(session, sequence, epoch, speech);
+      await this.speak(
+        session,
+        sequence,
+        epoch,
+        speech,
+        undefined,
+        undefined,
+        decisionKey,
+      );
     if (this.current(epoch)) {
       if (decision) this.discoveryClosure = decision;
       this.finish(reason);
@@ -886,6 +935,7 @@ class RelayConnection {
     speech: string,
     responseAt?: number,
     question?: DiscoveryQuestion,
+    decisionKey?: string,
   ) {
     const id = "assistant:" + session.sessionSid + "_" + sequence;
     if (!this.current(epoch)) return false;
@@ -904,6 +954,7 @@ class RelayConnection {
       new Date().toISOString(),
       this.activeBudget(),
       this.options.VOICE_DISCOVERY_MODE === "durable" ? question : undefined,
+      decisionKey,
     );
     if (!persisted || !this.current(epoch)) return false;
     return this.repository.output(

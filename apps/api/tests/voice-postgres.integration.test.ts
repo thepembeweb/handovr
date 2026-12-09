@@ -1208,22 +1208,28 @@ run("M1 real PostgreSQL and local WebSocket integration", () => {
         consentStatus: "granted",
       });
       expect(analyze).not.toHaveBeenCalled();
-      const rows = await pool.query<{ body: string; delivery: string | null }>(
-        "SELECT body, delivery FROM handovr_m1.turns WHERE interview_id = $1 ORDER BY sequence",
-        [invite.interviewId],
-      );
-      expect(rows.rows.slice(-4)).toEqual([
-        { body: "Should we finish here?", delivery: null },
-        {
-          body: "Would you like to end the interview here?",
-          delivery: "pending",
-        },
-        { body: "No.", delivery: null },
-        {
-          body: "Could you continue describing the process?",
-          delivery: "pending",
-        },
-      ]);
+      // The WebSocket frame can arrive before PostgreSQL commits the submission marker.
+      await vi.waitFor(async () => {
+        const rows = await pool.query<{
+          body: string;
+          delivery: string | null;
+        }>(
+          "SELECT body, delivery FROM handovr_m1.turns WHERE interview_id = $1 ORDER BY sequence",
+          [invite.interviewId],
+        );
+        expect(rows.rows.slice(-4)).toEqual([
+          { body: "Should we finish here?", delivery: null },
+          {
+            body: "Would you like to end the interview here?",
+            delivery: "pending",
+          },
+          { body: "No.", delivery: null },
+          {
+            body: "Could you continue describing the process?",
+            delivery: "pending",
+          },
+        ]);
+      });
     } finally {
       await app.close();
     }

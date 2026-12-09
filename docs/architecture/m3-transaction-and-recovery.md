@@ -27,7 +27,7 @@ The lifecycle revision fences M1 binding and closure. Discovery advances its own
 
 ## Operation identity and commit acknowledgement
 
-The scoped canonical provider event is the operation key, and its canonical turn is also unique in the ledger. An unstarted reservation can be reclaimed after its bounded lease. The old token loses authority. Once a model attempt is durably started, unattended takeover is disabled, even if its lease expires. Model accounting can remain unresolved if the function dies before a result arrives. The finish record distinguishes deterministic caller control and other processed outcomes from committed changes.
+The scoped canonical provider event is the operation key, and its canonical turn is also unique in the ledger. An unstarted reservation can be reclaimed after its bounded lease. The old token loses authority. Once a model attempt is durably started, unattended takeover is disabled, even if its lease expires. Model accounting can remain unresolved if the function dies before a result arrives. The knowledge result and the subsequent canonical action are distinct durability boundaries. The action records its discovery revision, reason, optional question metadata and optional closure assessment. It links to the assistant turn when that turn commits. A previously confirmed action can be reconciled from a different instance without rerunning model work.
 
 ```mermaid
 sequenceDiagram
@@ -42,7 +42,7 @@ sequenceDiagram
   Note over A,B: Reconciled commits emit no duplicate speech
 ```
 
-Pre-commit failures roll back the entire mutation. If cancellation is observed after confirmed commit, knowledge remains visible and stale speech is suppressed. If acknowledgement is lost, reconciliation queries the original project, interview, session, operation key, turn and lifecycle revision. A conflicting receipt fails. An unavailable read leaves uncertainty explicit. [Operations runbook](../runbooks/m3-discovery-reconciliation.md)
+Pre-commit failures roll back the entire mutation. If cancellation is observed after confirmed commit, knowledge remains visible and stale speech is suppressed. If acknowledgement is lost, reconciliation queries the original project, interview, session, operation key, turn and lifecycle revision. A conflicting receipt fails. An unavailable read leaves uncertainty explicit. A valid live owner suppresses duplicate handling. An unresolved current operation or a finished operation with no submitted speech closes safely without replay. Recovery can read a historical action after authority loss while the live path continues to enforce consent, deadline and generation fences. [Operations runbook](../runbooks/m3-discovery-reconciliation.md)
 
 ## Withdrawal and closure
 
@@ -56,4 +56,4 @@ flowchart TD
   P --> B[Preserve original consent and winning terminal state]
 ```
 
-Callbacks do not reopen terminal interviews. Ordinary closure allows only the existing bounded receipt drain. Withdrawal blocks subsequent processing and cancels eligible pending or leased generation work. Recorded speech submission is best effort and playback remains unknown.
+A signed callback can recover a committed closure receipt from the latest compatible SME operation. It preserves the winning transport outcome and the assessment stays absent when no decision was committed. Callbacks do not reopen terminal interviews. Ordinary closure allows only the existing bounded receipt drain. Withdrawal blocks subsequent processing and cancels eligible pending or leased generation work. Recorded speech submission is best effort and playback remains unknown.

@@ -1,5 +1,6 @@
 import { randomUUID } from "node:crypto";
 import type { Pool } from "pg";
+import { advanceGeneration } from "./handoff.js";
 import {
   artifactSchema,
   claimReviewAuditEventSchema,
@@ -173,6 +174,7 @@ export class PostgresClaimReview
           WHERE project_id = $1 AND interview_id = $2 AND status IN ('pending','leased')`,
           scope,
         );
+        await advanceGeneration(client, input);
         return {
           ok: true,
           value: {

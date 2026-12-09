@@ -26,6 +26,7 @@ export const operationFailureSchema = z.enum([
   "lease_lost",
   "consent_withdrawn",
   "persistence_failure",
+  "invalid_source",
 ]);
 export const invitationAdmissionInputSchema = z
   .object({

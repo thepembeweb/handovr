@@ -15,3 +15,7 @@ Live operations lock the call and then the scoped interview. Knowledge and sourc
 The M2 graph prepares an opaque command. The repository verifies the command, the current source evidence and all authority again before committing knowledge and a receipt together. The receipt is the reconciliation point if commit acknowledgement is lost.
 
 A committed turn is the first durable receipt for an authenticated final Relay frame. Speech submission and playback remain external facts. M3 records the question before the output fence attempts submission. M4 receives scoped source data and a fenced job lease.
+
+Migration 005 distinguishes the committed knowledge result from the subsequent canonical action and its linked assistant turn. The action receipt holds bounded metadata. The assistant turn carries any persisted speech. An old receipt confers no live generation authority.
+
+Initial generation progresses through source revision identities after review. Completed artifacts remain historical, and post-generation review records a requirement for explicit future authorization. Generation qualifies historical dependencies while preserving the discovery assessment used at closure. [M3-R01 design and evidence](../acceptance/M3-R01-durable-recovery-generation-consistency.md)

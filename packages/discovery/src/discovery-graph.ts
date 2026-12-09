@@ -53,6 +53,7 @@ type Execution = {
   request: DiscoveryTurnRequest;
   control: DiscoveryControl;
   traceId: string;
+  modelInvocations: number;
   committed?: TurnChanges;
 };
 
@@ -472,6 +473,7 @@ export function createDiscoveryExecutor(
         execution.control.signal,
         Math.max(1, Math.min(modelTimeoutMs, Math.ceil(liveUntil - now()))),
         () => {
+          execution.modelInvocations++;
           execution.control.onModelRequested?.();
           observe(execution, { event: "model_requested", invocationCount: 1 });
         },
@@ -784,6 +786,7 @@ export function createDiscoveryExecutor(
       request: request.data,
       control,
       traceId: randomUUID(),
+      modelInvocations: 0,
     };
     if (
       [
@@ -852,6 +855,7 @@ export function createDiscoveryExecutor(
     observe(execution, {
       event: "turn_finished",
       outcome: outcome.kind,
+      invocationCount: execution.modelInvocations,
       reason: "reason" in outcome ? outcome.reason : undefined,
       elapsedMs: performance.now() - started,
     });

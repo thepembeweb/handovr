@@ -13,6 +13,7 @@ const migrationFiles = [
   "002_voice_lifecycle.sql",
   "003_discovery.sql",
   "004_generation_handoff.sql",
+  "005_discovery_recovery_and_generation_consistency.sql",
 ] as const;
 
 export const migrateVoice = (pool: Pool) => migrate(pool, 2);

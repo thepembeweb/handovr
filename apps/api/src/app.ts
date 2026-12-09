@@ -107,7 +107,7 @@ export async function buildApp(
           pool,
           (client) =>
             client.query(
-              "SELECT version FROM handovr_m1.migrations WHERE version = 4",
+              "SELECT version FROM handovr_m1.migrations WHERE version = 5",
             ),
           databaseBudget(),
         );

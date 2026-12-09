@@ -25,6 +25,7 @@ const deletionSchema = z
 const scopedTables = [
   "artifact_claims",
   "artifacts",
+  "generation_requirements",
   "generation_job_attempts",
   "generation_jobs",
   "claim_reviews",
