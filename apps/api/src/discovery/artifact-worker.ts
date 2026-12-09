@@ -134,13 +134,16 @@ export async function generateOneArtifactJob(
   );
   const exhausted = { status: "budget_exhausted" } as const;
   if (!hasGenerationTime(deadline, 1)) return exhausted;
+  const selectionDeadline = generationDbBudget(deadline);
   let next: (Scope & { id: string }) | undefined;
   try {
-    next = candidate ?? (await nextGenerationJob(pool, deadline));
+    next = candidate ?? (await nextGenerationJob(pool, selectionDeadline));
   } catch (error) {
+    // The watchdog uses whole milliseconds and can fire before a clock
+    // recheck observes zero. Use the deadline that actually capped selection.
     if (
       error instanceof VoiceDatabaseDeadline &&
-      !hasGenerationTime(deadline, 1)
+      (selectionDeadline.at === deadline.at || !hasGenerationTime(deadline, 1))
     )
       return exhausted;
     return { status: "unavailable" } as const;

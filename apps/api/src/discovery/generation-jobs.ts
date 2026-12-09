@@ -83,7 +83,7 @@ async function artifactVersions(client: VoiceTransaction, scope: Scope) {
   ) as Partial<Record<Artifact["type"], number>>;
 }
 
-export async function nextGenerationJob(pool: Pool, deadline?: VoiceDeadline) {
+export async function nextGenerationJob(pool: Pool, deadline: VoiceDeadline) {
   return transaction(
     pool,
     async (client) => {
@@ -109,7 +109,7 @@ export async function nextGenerationJob(pool: Pool, deadline?: VoiceDeadline) {
       ORDER BY ready_at, id LIMIT 1`);
       return row;
     },
-    generationDbBudget(deadline),
+    deadline,
   );
 }
 type Job = ReturnType<typeof durableJobSchema.parse>;
