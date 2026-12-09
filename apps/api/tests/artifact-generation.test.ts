@@ -1,10 +1,13 @@
+import { Pool, type PoolClient } from "pg";
 import { describe, expect, it, vi } from "vitest";
 import { artifactSynthesisSchema } from "@handovr/contracts";
 import {
   artifactInstructions,
   artifactLimits,
   buildArtifactContext,
+  type ArtifactGenerationModel,
 } from "../src/discovery/artifact-context.js";
+import { generateOneArtifactJob } from "../src/discovery/artifact-worker.js";
 import { openAiArtifactModel } from "../src/discovery/artifact-model-adapter.js";
 import {
   prepareArtifactBatch,
@@ -59,6 +62,40 @@ const response = (value: unknown, status = "completed") =>
       input_tokens_details: { cached_tokens: 100 },
     },
   });
+
+describe("artifact worker selection budget", () => {
+  it.each([
+    { deadlineMs: 180, watchdogMs: 180, status: "budget_exhausted" },
+    { deadlineMs: 5000, watchdogMs: 2500, status: "unavailable" },
+  ])(
+    "reports $status when the selection watchdog stops checkout",
+    async ({ deadlineMs, watchdogMs, status }) => {
+      const pool = new Pool();
+      const connect = vi
+        .spyOn(pool, "connect")
+        .mockImplementation(() => new Promise<PoolClient>(() => {}));
+      const generate = vi.fn<ArtifactGenerationModel["generate"]>();
+      vi.useFakeTimers({ toFake: ["setTimeout", "clearTimeout"] });
+      const now = vi.spyOn(performance, "now").mockReturnValue(0);
+      try {
+        const model = { modelId: "scripted", generate };
+        const result = generateOneArtifactJob(pool, model, undefined, {
+          deadlineMs,
+        });
+        // The watchdog can fire before the worker observes zero remaining time.
+        now.mockReturnValue(watchdogMs - 1.1);
+        await vi.advanceTimersByTimeAsync(watchdogMs);
+        expect(await result).toEqual({ status });
+        expect(generate).not.toHaveBeenCalled();
+      } finally {
+        now.mockRestore();
+        vi.useRealTimers();
+        connect.mockRestore();
+        await pool.end();
+      }
+    },
+  );
+});
 
 describe("M4 artifact preparation", () => {
   it("passes the three independent scripted rubrics and semantic negative controls", () => {
