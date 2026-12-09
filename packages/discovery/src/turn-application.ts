@@ -300,7 +300,10 @@ export function validateAuthoritativeTurnContext(
   };
 }
 
-function gapKey(dimensionId: string, description: string): string {
+export function discoveryGapKey(
+  dimensionId: string,
+  description: string,
+): string {
   return (
     dimensionId +
     ":" +
@@ -396,11 +399,11 @@ export function prepareValidatedTurnChanges(
   const knownGaps = new Set(
     gaps
       .filter((gap) => gap.status === "open")
-      .map((gap) => gapKey(gap.dimensionId, gap.description)),
+      .map((gap) => discoveryGapKey(gap.dimensionId, gap.description)),
   );
   const newGaps = proposal.newGaps.flatMap((item) => {
     const relatedClaimIds = resolve(item.relatedClaimRefs);
-    const key = gapKey(item.dimensionId, item.description);
+    const key = discoveryGapKey(item.dimensionId, item.description);
     if (knownGaps.has(key)) return [];
     knownGaps.add(key);
     return [

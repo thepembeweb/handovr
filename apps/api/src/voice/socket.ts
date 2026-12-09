@@ -9,6 +9,7 @@ import {
   type AcceptedEvidence,
 } from "./evidence.js";
 import type { VoiceModel } from "./model.js";
+import type { DiscoveryClosure } from "../discovery/handoff.js";
 import type { CompletedTurnDiscovery } from "../discovery/voice-adapter.js";
 import {
   assessCallerIntent,
@@ -89,6 +90,7 @@ class RelayConnection {
   private utterances: string[] = [];
   private modelRequests = 0;
   private discoveryFailures = 0;
+  private discoveryClosure?: DiscoveryClosure;
   private readonly discoveryQuestions: DiscoveryQuestion[] = [];
   private recentExchanges: QuestionAnswerLink[] = [];
   private lastQuestion: QuestionContext | undefined;
@@ -435,6 +437,9 @@ class RelayConnection {
       [receipt],
       () => this.mayWriteEvidence(),
       this.activeBudget(this.evidenceAbort.signal),
+      this.options.VOICE_DISCOVERY_MODE === "durable"
+        ? precedingQuestion?.assistantEventId
+        : undefined,
     );
     this.receipts.delete(receipt.sequence);
     if (!persisted.includes(receipt.eventId)) return;
@@ -457,7 +462,12 @@ class RelayConnection {
           answer: unknownAnswer(text) ? "unknown" : "answered",
         };
       if (this.callerStopping || this.withdrawalSequence !== undefined) return;
-      const direction = assessCallerIntent(text, precedingQuestion);
+      const direction = assessCallerIntent(
+        text,
+        this.options.VOICE_DISCOVERY_MODE === "durable"
+          ? undefined
+          : precedingQuestion,
+      );
       callerControl = direction !== "continue";
       if (direction === "stop") {
         // This decision comes from an admitted final transcript. A later prompt
@@ -521,7 +531,10 @@ class RelayConnection {
     callerControl = false,
   ) {
     const eligible = () =>
-      this.current(epoch) && (callerControl || this.canStartModel(epoch));
+      this.current(epoch) &&
+      (this.options.VOICE_DISCOVERY_MODE === "durable" ||
+        callerControl ||
+        this.canStartModel(epoch));
     if (!eligible()) return;
     if (!(await this.repository.isLive(session, this.activeBudget()))) {
       if (this.current(epoch)) this.finishAuthorityLoss(session);
@@ -540,13 +553,20 @@ class RelayConnection {
       generation.controller.abort();
     };
     if (this.discovery) {
-      if (!callerControl && requestsRemaining > 0) this.modelRequests++;
+      const durable = this.options.VOICE_DISCOVERY_MODE === "durable";
+      if (!durable && !callerControl && requestsRemaining > 0)
+        this.modelRequests++;
       const outcome: DiscoveryOutcome = await this.discovery(
         { session, eventId },
         {
           signal: generation.controller.signal,
           questions: [...this.discoveryQuestions],
           requestsRemaining: callerControl ? 0 : requestsRemaining,
+          onModelRequested: durable
+            ? () => {
+                this.modelRequests++;
+              }
+            : undefined,
           consecutiveFailures: this.discoveryFailures,
           precedingQuestion,
           recentExchanges: this.recentExchanges,
@@ -648,6 +668,11 @@ class RelayConnection {
             (outcome.reason === "request_budget"
               ? "Thank you for your time. We need to finish here."
               : undefined),
+          {
+            reason: outcome.reason,
+            completion: outcome.completion,
+            sourceRevision: outcome.committed?.discovery.revision,
+          },
         );
         return;
       case "failure":
@@ -680,6 +705,13 @@ class RelayConnection {
                 epoch,
                 "discovery",
                 "I’m having trouble continuing the interview. We’ll finish here for now.",
+                outcome.close
+                  ? {
+                      reason: outcome.close,
+                      completion: outcome.completion,
+                      sourceRevision: outcome.committed?.discovery.revision,
+                    }
+                  : undefined,
               );
               return;
             }
@@ -780,6 +812,7 @@ class RelayConnection {
       epoch,
       "discovery",
       callerClosingSpeech,
+      { reason: "caller_stop" },
     );
   }
 
@@ -789,10 +822,14 @@ class RelayConnection {
     epoch: number,
     reason: "timeout" | "discovery",
     speech?: string,
+    decision?: DiscoveryClosure,
   ) {
     if (speech && remainingMs({ at: this.liveDeadline }) >= minimumWriteMs)
       await this.speak(session, sequence, epoch, speech);
-    if (this.current(epoch)) this.finish(reason);
+    if (this.current(epoch)) {
+      if (decision) this.discoveryClosure = decision;
+      this.finish(reason);
+    }
   }
 
   private canStartModel(epoch: number) {
@@ -866,6 +903,7 @@ class RelayConnection {
       speech,
       new Date().toISOString(),
       this.activeBudget(),
+      this.options.VOICE_DISCOVERY_MODE === "durable" ? question : undefined,
     );
     if (!persisted || !this.current(epoch)) return false;
     return this.repository.output(
@@ -999,6 +1037,9 @@ class RelayConnection {
               session,
               undefined,
               deadline,
+              this.options.VOICE_DISCOVERY_MODE === "durable"
+                ? { ...this.discoveryClosure, transportReason: reason }
+                : undefined,
             ))
           ) {
             throw new Error("Ordinary closure not confirmed");

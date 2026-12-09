@@ -24,6 +24,7 @@ export const discoveryTurnRequestSchema = z
     turnId: domainIdSchema,
     idempotencyKey: idempotencyKeySchema,
     expectedInterviewRevision: revisionSchema,
+    reservationToken: z.string().uuid().optional(),
   })
   .strict();
 
@@ -34,6 +35,8 @@ export const minimumCallerControlMs = 400;
 
 export interface DiscoveryControl {
   signal: AbortSignal;
+  beforeModel?: () => Promise<boolean>;
+  onModelRequested?: (() => void) | undefined;
   questionHistory?: readonly string[];
   questionAttempts?: readonly DiscoveryQuestion[];
   precedingQuestion?: QuestionContext | undefined;
@@ -115,13 +118,18 @@ export interface QuestionAnswerLink {
   preceding: QuestionContext;
 }
 
-export interface DiscoveryCompletionAssessment {
-  disposition: "sufficient" | "incomplete";
-  coverageScore: number | undefined;
-  unresolvedCriticalGapIds: string[];
-  unresolvedContradictionIds: string[];
-  exhaustedObjectiveKeys: string[];
-}
+export const discoveryCompletionAssessmentSchema = z
+  .object({
+    disposition: z.enum(["sufficient", "incomplete"]),
+    coverageScore: z.number().min(0).max(100).optional(),
+    unresolvedCriticalGapIds: z.array(domainIdSchema),
+    unresolvedContradictionIds: z.array(domainIdSchema),
+    exhaustedObjectiveKeys: z.array(z.string().min(1).max(500)),
+  })
+  .strict();
+export type DiscoveryCompletionAssessment = z.infer<
+  typeof discoveryCompletionAssessmentSchema
+>;
 
 export type ClosureReason =
   | "caller_stop"

@@ -5,17 +5,29 @@ import { z } from "zod";
 import { loadEnvironment } from "../config.js";
 import { enqueueDemoJob } from "./jobs.js";
 import { openVoicePool, transaction } from "./postgres.js";
-import { secret, ttl } from "./settings.js";
+import { secret, ttl, voiceDiscoveryModeSchema } from "./settings.js";
 import { VoiceStore } from "./store.js";
 
-export async function migrateVoice(pool: Pool) {
-  const [initial, lifecycle] = await Promise.all(
-    ["001_voice.sql", "002_voice_lifecycle.sql"].map((name) =>
-      readFile(new URL("../../migrations/" + name, import.meta.url), "utf8"),
-    ),
+const migrationFiles = [
+  "001_voice.sql",
+  "002_voice_lifecycle.sql",
+  "003_discovery.sql",
+  "004_generation_handoff.sql",
+] as const;
+
+export const migrateVoice = (pool: Pool) => migrate(pool, 2);
+export const migrateDatabase = (pool: Pool) =>
+  migrate(pool, migrationFiles.length);
+
+async function migrate(pool: Pool, count: number) {
+  const [initial, ...forward] = await Promise.all(
+    migrationFiles
+      .slice(0, count)
+      .map((name) =>
+        readFile(new URL("../../migrations/" + name, import.meta.url), "utf8"),
+      ),
   );
-  if (initial === undefined || lifecycle === undefined)
-    throw new Error("Voice migration files are missing");
+  if (!initial) throw new Error("Initial migration is missing");
   await transaction(pool, async (client) => {
     await client.query("SELECT pg_advisory_xact_lock(68471001)");
     const {
@@ -24,13 +36,16 @@ export async function migrateVoice(pool: Pool) {
       "SELECT to_regclass('handovr_m1.migrations') IS NOT NULL AS present",
     );
     if (!existing?.present) await client.query(initial);
-    const { rowCount } = await client.query(
-      "SELECT version FROM handovr_m1.migrations WHERE version = 2",
+    const { rows } = await client.query<{ version: number }>(
+      "SELECT version FROM handovr_m1.migrations ORDER BY version",
     );
-    if (rowCount === 0) {
-      await client.query(lifecycle);
+    for (const [index, sql] of forward.entries()) {
+      const version = index + 2;
+      if (rows.some((row) => row.version === version)) continue;
+      await client.query(sql);
       await client.query(
-        "INSERT INTO handovr_m1.migrations (version) VALUES (2)",
+        "INSERT INTO handovr_m1.migrations (version) VALUES ($1)",
+        [version],
       );
     }
   });
@@ -53,8 +68,8 @@ async function run() {
   const pool = openVoicePool(url);
   try {
     if (operation === "migrate") {
-      await migrateVoice(pool);
-      process.stdout.write("M1 migration applied or already current\n");
+      await migrateDatabase(pool);
+      process.stdout.write("Database migrations applied or already current\n");
     } else if (operation === "enqueue") {
       process.stdout.write("Job ID " + (await enqueueDemoJob(pool)) + "\n");
     } else {
@@ -64,6 +79,8 @@ async function run() {
         pool,
         secret.parse(process.env.INVITATION_VERIFIER_SECRET),
         5,
+        voiceDiscoveryModeSchema.parse(process.env.VOICE_DISCOVERY_MODE) ===
+          "durable",
       );
       const invite = await store.createSyntheticInterview(
         ttl.parse(process.env.INVITATION_TTL_SECONDS),

@@ -146,6 +146,8 @@ function resultFailure(code: string): DiscoveryFailure {
       return "revision_conflict";
     case "consent_required":
       return "consent_required";
+    case "consent_withdrawn":
+      return "consent_withdrawn";
     case "invalid_state":
       return "lifecycle_closed";
     case "commit_unconfirmed":
@@ -456,14 +458,23 @@ export function createDiscoveryExecutor(
       const outcome = stopped(state);
       if (outcome) return { outcome };
       const { execution, analysis, liveUntil } = state;
+      if (
+        execution.control.beforeModel &&
+        !(await execution.control.beforeModel())
+      )
+        return failureOutcome("persistence_failure");
+      const afterReservation = stopped(state);
+      if (afterReservation) return { outcome: afterReservation };
       const start = performance.now();
       const result = await invokeModel(
         model,
         analysis,
         execution.control.signal,
         Math.max(1, Math.min(modelTimeoutMs, Math.ceil(liveUntil - now()))),
-        () =>
-          observe(execution, { event: "model_requested", invocationCount: 1 }),
+        () => {
+          execution.control.onModelRequested?.();
+          observe(execution, { event: "model_requested", invocationCount: 1 });
+        },
       );
       observe(execution, {
         event: "model_responded",
@@ -627,6 +638,8 @@ export function createDiscoveryExecutor(
           : { failure: resultFailure(applied.code) }),
       });
       if (!applied.ok) {
+        if (applied.code === "commit_unconfirmed")
+          return failureOutcome("commit_unconfirmed");
         const after = stopped(state);
         if (after) return { outcome: after };
         if (
@@ -801,8 +814,11 @@ export function createDiscoveryExecutor(
       const callerStopped =
         result.outcome.kind === "close" &&
         result.outcome.reason === "caller_stop";
+      const commitUnconfirmed =
+        result.outcome.kind === "failure" &&
+        result.outcome.reason === "commit_unconfirmed";
       outcome =
-        callerStopped && !control.signal.aborted
+        commitUnconfirmed || (callerStopped && !control.signal.aborted)
           ? result.outcome
           : (stopped(result) ?? result.outcome);
     } catch {

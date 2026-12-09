@@ -16,6 +16,7 @@ export type CompletedTurnDiscovery = (
     precedingQuestion?: QuestionContext | undefined;
     recentExchanges?: readonly QuestionAnswerLink[];
     onResolvedTurn?: (turnId: string) => void;
+    onModelRequested?: (() => void) | undefined;
     modelWindowAvailable?: () => boolean;
     controlWindowAvailable?: () => boolean;
     requestsRemaining: number;

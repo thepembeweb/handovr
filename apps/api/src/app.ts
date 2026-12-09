@@ -8,16 +8,20 @@ import {
 import { redactSensitiveFields } from "./logging.js";
 import { addDispatchRoute, protectDispatch } from "./voice/jobs.js";
 import { openAiVoiceModel, type VoiceModel } from "./voice/model.js";
-import { openVoicePool } from "./voice/postgres.js";
+import { openVoicePool, transaction } from "./voice/postgres.js";
 import { addVoiceRoutes } from "./voice/routes.js";
 import { addRelaySocket } from "./voice/socket.js";
 import { VoiceStore } from "./voice/store.js";
 import type { CompletedTurnDiscovery } from "./discovery/voice-adapter.js";
+import type { DiscoveryAnalysisModel } from "@handovr/discovery/runtime";
+import { createDurableVoiceDiscovery } from "./discovery/durable-runtime.js";
+import { databaseBudget } from "./discovery/records.js";
 
 export async function buildApp(
   environmentInput?: Partial<Environment>,
   voiceModel?: VoiceModel,
   localDiscovery?: CompletedTurnDiscovery,
+  localDurableModel?: DiscoveryAnalysisModel,
 ): Promise<FastifyInstance> {
   const environment = environmentInput
     ? environmentSchema.parse(environmentInput)
@@ -96,10 +100,28 @@ export async function buildApp(
   if (environment.voice) {
     const options = environment.voice;
     const pool = openVoicePool(options.DATABASE_URL);
+    const durable = options.VOICE_DISCOVERY_MODE === "durable";
+    if (durable) {
+      try {
+        const ready = await transaction(
+          pool,
+          (client) =>
+            client.query(
+              "SELECT version FROM handovr_m1.migrations WHERE version = 4",
+            ),
+          databaseBudget(),
+        );
+        if (!ready.rowCount) throw new Error("Missing migration");
+      } catch {
+        await pool.end();
+        throw new Error("Durable voice requires the M3 PostgreSQL migrations");
+      }
+    }
     const store = new VoiceStore(
       pool,
       options.INVITATION_VERIFIER_SECRET,
       options.INVITATION_MAX_ATTEMPTS,
+      durable,
     );
     addVoiceRoutes(app, options, store);
     addRelaySocket(
@@ -107,7 +129,17 @@ export async function buildApp(
       options,
       store,
       voiceModel ?? openAiVoiceModel(options),
-      environment.NODE_ENV === "production" ? undefined : localDiscovery,
+      durable
+        ? createDurableVoiceDiscovery(
+            pool,
+            options,
+            environment.NODE_ENV === "production"
+              ? undefined
+              : localDurableModel,
+          )
+        : environment.NODE_ENV === "production"
+          ? undefined
+          : localDiscovery,
     );
     addDispatchRoute(app, pool, options.CRON_SECRET);
     app.addHook("onClose", async () => pool.end());

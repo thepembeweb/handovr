@@ -7,7 +7,20 @@ import {
   interviewSchema,
   invitationAdmissionInputSchema,
   persistFinalTurnInputSchema,
+  projectSchema,
 } from "@handovr/contracts";
+import type { DiscoveryQuestion } from "@handovr/discovery/runtime";
+import {
+  cancelGenerationForWithdrawal,
+  recordDiscoveryHandoff,
+  type DiscoveryClosure,
+} from "../discovery/handoff.js";
+import {
+  bindAnswer,
+  markQuestionSubmitted,
+  saveQuestion,
+} from "../discovery/questions.js";
+import { insertProject } from "../discovery/records.js";
 import {
   assertInterviewDiscoveryAllowed,
   validateTerminalNotification,
@@ -45,7 +58,7 @@ type CallRow = {
   closed_at: Date | null;
   expired: boolean;
 };
-type InterviewRow = {
+export type InterviewRow = {
   id: string;
   project_id: string;
   participant_id: string;
@@ -53,6 +66,7 @@ type InterviewRow = {
   expires_at: Date;
   failed_attempts: number;
   invitation_locked: boolean;
+  discovery_enabled?: boolean;
   live_until: Date | null;
   session_sid: string | null;
   consent_step: string | null;
@@ -94,7 +108,7 @@ function storedState(value: Interview) {
   return state;
 }
 
-function canonical(row: InterviewRow): Interview {
+export function canonicalInterview(row: InterviewRow): Interview {
   return interviewSchema.parse({
     ...row.state,
     revision: row.revision,
@@ -170,6 +184,7 @@ export class VoiceStore {
     private readonly pool: Pool,
     private readonly verifierSecret: string,
     private readonly maxAttempts: number,
+    private readonly durableDiscovery = false,
   ) {}
 
   async createSyntheticInterview(
@@ -214,14 +229,44 @@ export class VoiceStore {
           [this.selector(code)],
         );
         if (slot.rowCount) return false;
-        await client.query(
-          "INSERT INTO handovr_m1.projects VALUES ($1, 'Synthetic interview')",
-          [projectId],
-        );
-        await client.query(
-          "INSERT INTO handovr_m1.participants VALUES ($1, $2)",
-          [projectId, participantId],
-        );
+        if (this.durableDiscovery) {
+          await insertProject(
+            client,
+            projectSchema.parse({
+              id: projectId,
+              name: "Synthetic interview",
+              objective: {
+                statement:
+                  "Document the process described by the synthetic participant.",
+              },
+              discoveryProfileId: "business-process-v1",
+              status: "active",
+              creatorId: "user:synthetic-operator",
+              revision: 0,
+              createdAt: now.toISOString(),
+              updatedAt: now.toISOString(),
+              participants: [
+                {
+                  id: participantId,
+                  projectId,
+                  displayName: "Synthetic participant",
+                  role: "invited_sme",
+                  accountRequired: false,
+                  createdAt: now.toISOString(),
+                },
+              ],
+            }),
+          );
+        } else {
+          await client.query(
+            "INSERT INTO handovr_m1.projects (id, name) VALUES ($1, 'Synthetic interview')",
+            [projectId],
+          );
+          await client.query(
+            "INSERT INTO handovr_m1.participants (project_id, id) VALUES ($1, $2)",
+            [projectId, participantId],
+          );
+        }
         const inserted = await client.query(
           `
           INSERT INTO handovr_m1.interviews
@@ -343,7 +388,7 @@ export class VoiceStore {
             [sid, row.project_id, row.id],
           );
           await saveInterview(client, row, {
-            ...canonical(row),
+            ...canonicalInterview(row),
             status: "awaiting_consent",
             consentDisclosureVersion: disclosureVersion,
             updatedAt: at,
@@ -383,7 +428,7 @@ export class VoiceStore {
           : undefined;
       if (!row || row.state.status !== "awaiting_consent")
         return { kind: "ended" };
-      const value = canonical(row);
+      const value = canonicalInterview(row);
       if (value.consentStatus === "granted") {
         const matchesGrant =
           row.consent_step === step &&
@@ -463,7 +508,7 @@ export class VoiceStore {
             return;
           const row = await findInterview(client, sid);
           if (!row || row.live_until) return;
-          const value = canonical(row);
+          const value = canonicalInterview(row);
           if (
             !validateTransition(
               value.status,
@@ -509,6 +554,15 @@ export class VoiceStore {
             [relaySid, new Date(liveUntil), row.project_id, row.id],
           );
           if (!claimed.rowCount) return;
+          if (this.durableDiscovery) {
+            const enabled = await client.query(
+              `UPDATE handovr_m1.interviews i SET discovery_enabled = true
+                FROM handovr_m1.projects p WHERE i.project_id = $1 AND i.id = $2
+                  AND p.id = i.project_id AND p.objective IS NOT NULL`,
+              [row.project_id, row.id],
+            );
+            if (!enabled.rowCount) throw setupCancelled;
+          }
           await saveInterview(client, row, active);
           const traceId = randomUUID();
           // This trace identifies the actual activation attempt, including when its COMMIT receipt is lost.
@@ -558,7 +612,7 @@ export class VoiceStore {
           !ownsSession(row, session, call.trace_id)
         )
           return;
-        const value = canonical(row);
+        const value = canonicalInterview(row);
         assertInterviewDiscoveryAllowed(value);
         return work(client, value);
       },
@@ -573,6 +627,7 @@ export class VoiceStore {
     text: string,
     at: string,
     deadline?: VoiceDeadline,
+    question?: DiscoveryQuestion,
   ) {
     return this.withLive(
       session,
@@ -625,6 +680,13 @@ export class VoiceStore {
             turn.deliveryStatus ?? null,
           ],
         );
+        if (
+          inserted.rowCount === 1 &&
+          role === "assistant" &&
+          question &&
+          this.durableDiscovery
+        )
+          await saveQuestion(client, session, turn.id, question);
         return inserted.rowCount === 1;
       },
       deadline,
@@ -636,6 +698,7 @@ export class VoiceStore {
     receipts: readonly AcceptedEvidence[],
     mayCommit: () => boolean,
     budget?: VoiceDeadline,
+    precedingAssistantEventId?: string,
   ): Promise<string[]> {
     if (
       !receipts.length ||
@@ -657,7 +720,7 @@ export class VoiceStore {
             !mayCommit()
           )
             return [];
-          const value = canonical(row);
+          const value = canonicalInterview(row);
           if (
             value.consentStatus !== "granted" ||
             !value.consentRecord ||
@@ -749,6 +812,22 @@ export class VoiceStore {
               JSON.stringify(candidates),
             ],
           );
+          if (row.discovery_enabled && inserted.rowCount) {
+            const receipt = eligible[0];
+            if (
+              !call.closed &&
+              eligible.length === 1 &&
+              receipt &&
+              precedingAssistantEventId
+            )
+              await bindAnswer(
+                client,
+                session,
+                receipt,
+                precedingAssistantEventId,
+              );
+            if (call.closed) await recordDiscoveryHandoff(client, session);
+          }
           if (!mayCommit() || Date.now() >= lastWrite) throw discardEvidence;
           return inserted.rows.map(({ event_id }) => event_id);
         },
@@ -775,7 +854,7 @@ export class VoiceStore {
         [session.callSid, session.revision],
       );
       if (!row || !ownsSession(row, session, row.trace_id)) return false;
-      assertInterviewDiscoveryAllowed(canonical(row));
+      assertInterviewDiscoveryAllowed(canonicalInterview(row));
       return true;
     };
     return deadline ? transaction(this.pool, read, deadline) : read(this.pool);
@@ -794,7 +873,7 @@ export class VoiceStore {
         const row = call && (await findInterview(client, session.callSid));
         if (!call || !row || !ownsSession(row, session, call.trace_id))
           return false;
-        const value = canonical(row);
+        const value = canonicalInterview(row);
         if (value.consentStatus === "withdrawn") return !!row.withdrawn_at;
         if (
           value.consentStatus !== "granted" ||
@@ -834,6 +913,12 @@ export class VoiceStore {
           ],
         );
         if (!call.closed) await closeCall(client, session.callSid);
+        if (row.discovery_enabled) {
+          await cancelGenerationForWithdrawal(client, session);
+          await recordDiscoveryHandoff(client, session, {
+            transportReason: "withdraw",
+          });
+        }
         return true;
       },
       deadline,
@@ -857,7 +942,14 @@ export class VoiceStore {
           [session.sessionSid, eventId],
         );
         if (updated.rowCount !== 1) return false;
-        if (send()) return true;
+        const submittedAt = this.durableDiscovery
+          ? new Date().toISOString()
+          : undefined;
+        if (send()) {
+          if (submittedAt)
+            await markQuestionSubmitted(client, session, eventId, submittedAt);
+          return true;
+        }
         await client.query(
           `
         UPDATE handovr_m1.turns SET delivery = 'failed' WHERE session_sid = $1 AND event_id = $2
@@ -893,6 +985,7 @@ export class VoiceStore {
     session?: Session,
     callSeconds?: number,
     deadline?: VoiceDeadline,
+    discoveryClosure?: DiscoveryClosure,
   ) {
     return transaction(
       this.pool,
@@ -908,9 +1001,13 @@ export class VoiceStore {
             [sid, callSeconds],
           );
         }
-        if (call.closed) return true;
+        if (call.closed) {
+          if (row?.discovery_enabled && discoveryClosure && session)
+            await recordDiscoveryHandoff(client, session, discoveryClosure);
+          return true;
+        }
         if (row) {
-          const value = canonical(row);
+          const value = canonicalInterview(row);
           const next =
             status === "completed" && value.status !== "active"
               ? "interrupted"
@@ -929,6 +1026,13 @@ export class VoiceStore {
           }
         }
         await closeCall(client, sid);
+        if (row?.discovery_enabled)
+          await recordDiscoveryHandoff(
+            client,
+            { projectId: row.project_id, interviewId: row.id },
+            discoveryClosure ??
+              (!session ? { transportReason: "provider_callback" } : undefined),
+          );
         return true;
       },
       deadline,
