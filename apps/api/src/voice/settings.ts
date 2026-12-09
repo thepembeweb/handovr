@@ -17,6 +17,8 @@ const httpsOrigin = z
     return url.protocol === "https:" && value === url.origin && !url.port;
   }, "Use a canonical HTTPS origin without a port, credentials or path");
 
+export const voiceDiscoveryModeSchema = z.enum(["m1", "durable"]).default("m1");
+
 export const voiceSettingsSchema = z
   .object({
     PUBLIC_BASE_URL: httpsOrigin,
@@ -42,6 +44,7 @@ export const voiceSettingsSchema = z
       .max(180)
       .default(60),
     VOICE_SILENCE_SECONDS: positiveSeconds.default(45),
+    VOICE_DISCOVERY_MODE: voiceDiscoveryModeSchema,
     VOICE_MAX_MODEL_REQUESTS: z.coerce
       .number()
       .int()

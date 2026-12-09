@@ -24,6 +24,7 @@ export const discoveryTurnRequestSchema = z
     turnId: domainIdSchema,
     idempotencyKey: idempotencyKeySchema,
     expectedInterviewRevision: revisionSchema,
+    reservationToken: z.string().uuid().optional(),
   })
   .strict();
 
@@ -34,6 +35,8 @@ export const minimumCallerControlMs = 400;
 
 export interface DiscoveryControl {
   signal: AbortSignal;
+  beforeModel?: () => Promise<boolean>;
+  onModelRequested?: (() => void) | undefined;
   questionHistory?: readonly string[];
   questionAttempts?: readonly DiscoveryQuestion[];
   precedingQuestion?: QuestionContext | undefined;
@@ -85,14 +88,16 @@ export interface DiscoveryAnalysisModel {
   >;
 }
 
-export type QuestionIntent =
-  | "clarify"
-  | "clarify_stop"
-  | "confirm"
-  | "investigate_contradiction"
-  | "explore_exception"
-  | "resolve_gap"
-  | "explore_dimension";
+export const questionIntentSchema = z.enum([
+  "clarify",
+  "clarify_stop",
+  "confirm",
+  "investigate_contradiction",
+  "explore_exception",
+  "resolve_gap",
+  "explore_dimension",
+]);
+export type QuestionIntent = z.infer<typeof questionIntentSchema>;
 
 export interface DiscoveryQuestion {
   intent: QuestionIntent;
@@ -115,37 +120,49 @@ export interface QuestionAnswerLink {
   preceding: QuestionContext;
 }
 
-export interface DiscoveryCompletionAssessment {
-  disposition: "sufficient" | "incomplete";
-  coverageScore: number | undefined;
-  unresolvedCriticalGapIds: string[];
-  unresolvedContradictionIds: string[];
-  exhaustedObjectiveKeys: string[];
-}
+export const discoveryCompletionAssessmentSchema = z
+  .object({
+    disposition: z.enum(["sufficient", "incomplete"]),
+    coverageScore: z.number().min(0).max(100).optional(),
+    unresolvedCriticalGapIds: z.array(domainIdSchema),
+    unresolvedContradictionIds: z.array(domainIdSchema),
+    exhaustedObjectiveKeys: z.array(z.string().min(1).max(500)),
+  })
+  .strict();
+export type DiscoveryCompletionAssessment = z.infer<
+  typeof discoveryCompletionAssessmentSchema
+>;
 
-export type ClosureReason =
-  | "caller_stop"
-  | "caller_intent_unclear"
-  | "duration_expired"
-  | "request_budget"
-  | "coverage_target"
-  | "failure_budget"
-  | "questions_exhausted";
+export const closureReasonSchema = z.enum([
+  "caller_stop",
+  "caller_intent_unclear",
+  "duration_expired",
+  "request_budget",
+  "coverage_target",
+  "failure_budget",
+  "questions_exhausted",
+]);
+export type ClosureReason = z.infer<typeof closureReasonSchema>;
 
-export type DiscoveryFailure =
-  | ProviderFailureCategory
-  | "invalid_evidence"
-  | "invalid_claim_reference"
-  | "scope_conflict"
-  | "revision_conflict"
-  | "consent_withdrawn"
-  | "consent_required"
-  | "lifecycle_closed"
-  | "authority_lost"
-  | "configuration_error"
-  | "context_budget"
-  | "persistence_failure"
-  | "commit_unconfirmed";
+export const discoveryFailureSchema = z.enum([
+  "timeout",
+  "invalid_output",
+  "rate_limit",
+  "provider_unavailable",
+  "invalid_evidence",
+  "invalid_claim_reference",
+  "scope_conflict",
+  "revision_conflict",
+  "consent_withdrawn",
+  "consent_required",
+  "lifecycle_closed",
+  "authority_lost",
+  "configuration_error",
+  "context_budget",
+  "persistence_failure",
+  "commit_unconfirmed",
+]);
+export type DiscoveryFailure = z.infer<typeof discoveryFailureSchema>;
 
 export type DiscoveryOutcome =
   | { kind: "continue"; question: DiscoveryQuestion; committed: TurnChanges }

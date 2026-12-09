@@ -6,7 +6,17 @@ import {
   type QuestionAnswerLink,
   type QuestionContext,
 } from "@handovr/discovery/runtime";
+import type { RecoveryState } from "./telemetry.js";
+import type { DecisionProgress } from "./decisions.js";
 import type { Session } from "../voice/store.js";
+
+export type VoiceDiscoveryOutcome =
+  | (DiscoveryOutcome & { decisionKey?: string | undefined })
+  | {
+      kind: "operation_recovery";
+      state: RecoveryState;
+      progress?: DecisionProgress | undefined;
+    };
 
 export type CompletedTurnDiscovery = (
   input: { session: Session; eventId: string },
@@ -16,15 +26,18 @@ export type CompletedTurnDiscovery = (
     precedingQuestion?: QuestionContext | undefined;
     recentExchanges?: readonly QuestionAnswerLink[];
     onResolvedTurn?: (turnId: string) => void;
+    onModelRequested?: (() => void) | undefined;
     modelWindowAvailable?: () => boolean;
     controlWindowAvailable?: () => boolean;
     requestsRemaining: number;
     consecutiveFailures: number;
   },
-) => Promise<DiscoveryOutcome>;
+) => Promise<VoiceDiscoveryOutcome>;
 
 export function createVoiceDiscoveryHandler(
-  execute: DiscoveryExecutor,
+  execute: (
+    ...args: Parameters<DiscoveryExecutor>
+  ) => Promise<VoiceDiscoveryOutcome>,
   findCommittedTurnId: (
     session: Session,
     eventId: string,

@@ -1,0 +1,2754 @@
+import { randomUUID } from "node:crypto";
+import { once } from "node:events";
+import { readFile } from "node:fs/promises";
+import type { AddressInfo } from "node:net";
+import { Pool, type PoolClient, type QueryResult } from "pg";
+import { afterAll, beforeAll, describe, expect, it, vi } from "vitest";
+import { WebSocket } from "ws";
+import {
+  artifactSchema,
+  type AnalyzeTurnResult,
+  type KnowledgeClaim,
+} from "@handovr/contracts";
+import {
+  businessProcessDiscoveryProfile,
+  prepareValidatedTurnChanges,
+  type OperationResult,
+} from "@handovr/discovery";
+import type {
+  DiscoveryAnalysisModel,
+  DiscoveryObservation,
+  DiscoveryOutcome,
+  DiscoveryQuestion,
+  DiscoveryTurnRequest,
+} from "@handovr/discovery/runtime";
+import { buildApp } from "../src/app.js";
+import { createDurableVoiceDiscovery } from "../src/discovery/durable-runtime.js";
+import { PostgresGenerationJobs } from "../src/discovery/generation-jobs.js";
+import { PostgresDiscoveryRepository } from "../src/discovery/postgres-adapter.js";
+import { readQuestionControl } from "../src/discovery/questions.js";
+import {
+  PostgresParticipants,
+  PostgresProjects,
+  readKnowledge,
+} from "../src/discovery/records.js";
+import { deleteProject } from "../src/discovery/retention.js";
+import { readDiscoveryTrace } from "../src/discovery/telemetry.js";
+import {
+  PostgresArtifacts,
+  PostgresClaimReview,
+} from "../src/discovery/review.js";
+import { acceptEvidence } from "../src/voice/evidence.js";
+import { migrateDatabase, migrateVoice } from "../src/voice/operators.js";
+import { openVoicePool } from "../src/voice/postgres.js";
+import {
+  canonicalStreamUrl,
+  normalizeRelayEvent,
+} from "../src/voice/protocol.js";
+import { VoiceStore, type Session } from "../src/voice/store.js";
+import {
+  config,
+  origin,
+  setup,
+  sid,
+  signature,
+  signedForm,
+} from "./voice-fixtures.js";
+
+const url = process.env.M1_TEST_DATABASE_URL;
+const run = url ? describe : describe.skip;
+const signal = () => new AbortController().signal;
+const at = () => new Date().toISOString();
+const statement = "Finance approves each supplier before activation.";
+const emptyKnowledge = {
+  discovery: undefined,
+  claims: [],
+  gaps: [],
+  contradictions: [],
+};
+const bind = ({ projectId, interviewId }: Session) => [projectId, interviewId];
+const actor = (projectId: string) => ({
+  userId: "user:integration-reviewer",
+  role: "knowledge_manager" as const,
+  projectIds: [projectId],
+});
+
+function value<T>(result: OperationResult<T>): T {
+  if (!result.ok) throw new Error("Expected success, received " + result.code);
+  return result.value;
+}
+function proposal(id: string): AnalyzeTurnResult {
+  return {
+    newClaims: [
+      {
+        proposalRef: "proposal:finance",
+        type: "business_rule",
+        statement,
+        sourceTurnIds: [id],
+        confidence: 0.85,
+      },
+    ],
+    confirmedClaimIds: [],
+    potentialContradictions: [],
+    newGaps: [
+      {
+        dimensionId: "exceptions",
+        description: "Emergency approval path is unknown.",
+        followUpQuestion: "Who approves an emergency supplier?",
+        suggestedPriority: "critical",
+        relatedClaimRefs: ["proposal:finance"],
+      },
+    ],
+    resolvedGaps: [],
+    coverageUpdates: [
+      { dimensionId: "rules", state: "addressed", evidenceTurnIds: [id] },
+    ],
+    proposedNextAction: "ask_follow_up",
+    spokenResponse: "Who approves an emergency supplier?",
+  };
+}
+
+function setupFault(
+  pool: Pool,
+  after: (sql: string, result: QueryResult) => void,
+) {
+  let restore: (() => void) | undefined;
+  pool.once("acquire", (client: PoolClient) => {
+    const original = client.query;
+    const query = original.bind(client) as (
+      text: string,
+      values?: unknown[],
+    ) => Promise<QueryResult>;
+    // Run the real driver statement and intercept its acknowledgement.
+    client.query = (async (sql: string, values?: unknown[]) => {
+      const result = await query(sql, values);
+      after(sql, result);
+      return result;
+    }) as PoolClient["query"];
+    restore = () => {
+      client.query = original;
+    };
+  });
+  return () => restore?.();
+}
+
+run("M3 disposable PostgreSQL persistence", () => {
+  let admin: Pool;
+  let pool: Pool;
+  let second: Pool;
+  let databaseUrl: string;
+  let cleanup: () => Promise<void>;
+  let voice: VoiceStore;
+  let discovery: PostgresDiscoveryRepository;
+  let remote: PostgresDiscoveryRepository;
+  const timings = new Map<string, number[]>();
+  async function measure<T>(name: string, work: () => Promise<T>) {
+    const start = performance.now();
+    try {
+      return await work();
+    } finally {
+      const samples = timings.get(name) ?? [];
+      samples.push(performance.now() - start);
+      timings.set(name, samples);
+    }
+  }
+
+  async function database() {
+    const target = new URL(url!);
+    const name = "handovr_m1_m3_" + randomUUID().replaceAll("-", "");
+    await admin.query("CREATE DATABASE " + name);
+    target.pathname = "/" + name;
+    const local = openVoicePool(target.toString());
+    return {
+      pool: local,
+      url: target.toString(),
+      async close() {
+        await local.end();
+        await admin.query("DROP DATABASE " + name);
+      },
+    };
+  }
+
+  beforeAll(async () => {
+    const target = new URL(url!);
+    if (
+      !["localhost", "127.0.0.1", "[::1]"].includes(target.hostname) ||
+      !/^\/handovr_m1(?:_\w+)?$/.test(target.pathname)
+    )
+      throw new Error("M3 requires a disposable local PostgreSQL test server");
+    admin = openVoicePool(target.toString());
+    const local = await database();
+    cleanup = local.close;
+    pool = local.pool;
+    databaseUrl = local.url;
+    second = openVoicePool(databaseUrl);
+    await Promise.all([migrateDatabase(pool), migrateDatabase(second)]);
+    voice = new VoiceStore(pool, config.INVITATION_VERIFIER_SECRET, 5, true);
+    discovery = new PostgresDiscoveryRepository(pool);
+    remote = new PostgresDiscoveryRepository(second);
+  }, 15000);
+
+  afterAll(async () => {
+    if (process.env.M3_TIMING === "1") {
+      const summary = [...timings].map(([operation, values]) => {
+        const sorted = [...values].sort((a, b) => a - b);
+        return {
+          operation,
+          samples: sorted.length,
+          medianMs: Number(sorted[Math.floor(sorted.length / 2)]!.toFixed(2)),
+        };
+      });
+      console.info(JSON.stringify({ localhostPostgresTiming: summary }));
+    }
+    await second?.end();
+    await cleanup?.();
+    await admin?.end();
+  }, 15000);
+
+  async function invite(store = voice, accept = true) {
+    const invitation = await store.createSyntheticInterview(1800, 900, 1800);
+    const call = sid();
+    const initial = await store.inbound(call);
+    if (initial.kind !== "initial") throw new Error("Missing initial step");
+    const admission = await store.admit(call, initial.step, invitation.code);
+    if (admission.kind !== "consent") throw new Error("Missing consent step");
+    await store.consent(call, admission.step, accept);
+    return { invitation, call, step: admission.step };
+  }
+
+  async function session(store = voice) {
+    const { call, step } = await invite(store);
+    const active = await store.start(call, sid("VX"), step, () => 120);
+    if (!active) throw new Error("Session did not start");
+    return active;
+  }
+
+  async function admit(
+    active: Session,
+    sequence = 2,
+    text = statement,
+    assistantEventId?: string,
+  ) {
+    const frame = normalizeRelayEvent(active, sequence, at(), {
+      type: "prompt",
+      voicePrompt: text,
+      last: true,
+      lang: "en-US",
+    });
+    if (frame?.type !== "final_transcript")
+      throw new Error("Expected a final transcript");
+    const receipt = acceptEvidence(active, frame);
+    if (!receipt) throw new Error("Invalid test receipt");
+    expect(
+      await voice.persistAcceptedEvidence(
+        active,
+        [receipt],
+        () => true,
+        undefined,
+        assistantEventId,
+      ),
+    ).toEqual([receipt.eventId]);
+    const turnId = await discovery.findCommittedTurnId(
+      active,
+      receipt.eventId,
+      signal(),
+    );
+    if (!turnId) throw new Error("Missing canonical turn");
+    return {
+      projectId: active.projectId,
+      interviewId: active.interviewId,
+      sessionId: active.sessionSid,
+      turnId,
+      idempotencyKey: receipt.eventId,
+      expectedInterviewRevision: active.revision,
+    };
+  }
+
+  async function reserve(input: DiscoveryTurnRequest) {
+    const result = value(
+      await measure("operation reservation", () =>
+        discovery.reserve(input, signal()),
+      ),
+    );
+    if (result.kind !== "acquired")
+      throw new Error("Reservation was not acquired");
+    return result.request;
+  }
+
+  async function prepare(
+    input: DiscoveryTurnRequest,
+    analysis = proposal(input.turnId),
+  ) {
+    const { context } = value(
+      await measure("authority load", () =>
+        discovery.loadTurn(input, signal()),
+      ),
+    );
+    return prepareValidatedTurnChanges(analysis, context, {
+      now: at,
+      generateId: (prefix) => prefix + ":" + randomUUID(),
+    });
+  }
+
+  async function apply(input: DiscoveryTurnRequest) {
+    const ticket = await reserve(input);
+    const command = await prepare(ticket);
+    const result = await measure("turn application", () =>
+      discovery.applyTurnChanges(command, ticket, signal()),
+    );
+    if (!result.ok) throw new Error("Application failed: " + result.code);
+    return result.value;
+  }
+
+  async function readyJob(active: Session) {
+    const {
+      rows: [job],
+    } = await pool.query<{ id: string }>(
+      "UPDATE handovr_m1.generation_jobs SET available_at=clock_timestamp()-interval '1 second' WHERE project_id=$1 AND interview_id=$2 RETURNING id",
+      bind(active),
+    );
+    if (!job) throw new Error("Terminal handoff is missing");
+    return job.id;
+  }
+
+  const lease = (jobId: string, leaseToken: string = randomUUID()) => ({
+    jobId,
+    type: "generate_artifacts" as const,
+    leaseOwner: "local-worker",
+    leaseToken,
+    now: at(),
+    leaseExpiresAt: new Date(Date.now() + 60000).toISOString(),
+  });
+  const completion = (jobId: string, leaseToken: string) => ({
+    jobId,
+    leaseToken,
+    now: at(),
+    idempotencyKey: "completion:" + randomUUID(),
+  });
+
+  it("migrates fresh databases concurrently and supports replay", async () => {
+    await migrateDatabase(pool);
+    expect(
+      (
+        await pool.query(
+          "SELECT version FROM handovr_m1.migrations ORDER BY version",
+        )
+      ).rows,
+    ).toEqual([1, 2, 3, 4, 5].map((version) => ({ version })));
+  });
+
+  it.each([1, 2])(
+    "upgrades migration %i and preserves M1 state",
+    async (version) => {
+      const legacy = await database();
+      try {
+        if (version === 1) {
+          await legacy.pool.query(
+            await readFile(
+              new URL("../migrations/001_voice.sql", import.meta.url),
+              "utf8",
+            ),
+          );
+          await legacy.pool.query(
+            "INSERT INTO handovr_m1.projects VALUES ('project:old','legacy')",
+          );
+          await legacy.pool.query(
+            "INSERT INTO handovr_m1.participants VALUES ('project:old','participant:old')",
+          );
+          const call = sid();
+          const relay = sid("VX");
+          const stamp = at();
+          await legacy.pool.query(
+            "INSERT INTO handovr_m1.calls (sid, trace_id, step, closed) VALUES ($1,$2,$3,true)",
+            [call, randomUUID(), randomUUID()],
+          );
+          await legacy.pool.query(
+            "INSERT INTO handovr_m1.interviews (project_id,id,participant_id,invitation_id,selector,verifier,expires_at,call_sid,session_sid,revision,live_until,state) VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,3,$10,$11)",
+            [
+              "project:old",
+              "interview:old",
+              "participant:old",
+              "invitation:old",
+              Buffer.alloc(32, 1),
+              Buffer.alloc(32, 2),
+              stamp,
+              call,
+              relay,
+              stamp,
+              {
+                id: "interview:old",
+                projectId: "project:old",
+                participantId: "participant:old",
+                status: "completed",
+                consentStatus: "granted",
+                startedAt: stamp,
+                endedAt: stamp,
+                terminationReason: "completed",
+                providerCall: {
+                  provider: "twilio",
+                  callId: call,
+                  sessionId: relay,
+                },
+              },
+            ],
+          );
+          await legacy.pool.query(
+            "INSERT INTO handovr_m1.turns (project_id,interview_id,session_sid,turn_id,event_id,sequence,role,body,recorded_at,delivery) VALUES ('project:old','interview:old',$1,'turn:legacy','voice:legacy',1,'user',$2,$3,NULL)",
+            [relay, statement, stamp],
+          );
+        } else {
+          await migrateVoice(legacy.pool);
+          const old = new VoiceStore(
+            legacy.pool,
+            config.INVITATION_VERIFIER_SECRET,
+            5,
+          );
+          const active = await session(old);
+          await old.persistTurn(
+            active,
+            "voice:legacy",
+            "user",
+            statement,
+            at(),
+          );
+          await old.persistTurn(
+            active,
+            "assistant:legacy",
+            "assistant",
+            "Who approves exceptions?",
+            at(),
+          );
+          await old.output(active, "assistant:legacy", () => true);
+          await old.interrupt(active, "assistant:legacy");
+          await old.end(active.callSid, "completed", "completed", active);
+          await old.withdrawConsent(active, 4);
+        }
+        await legacy.pool.query(
+          "INSERT INTO handovr_m1.jobs (id) VALUES ($1)",
+          [randomUUID()],
+        );
+        const snapshot = async () => ({
+          turns: (
+            await legacy.pool.query(
+              "SELECT * FROM handovr_m1.turns ORDER BY sequence",
+            )
+          ).rows,
+          interviews: (
+            await legacy.pool.query(
+              "SELECT state, revision, live_until, invitation_id, call_sid, session_sid FROM handovr_m1.interviews",
+            )
+          ).rows,
+          withdrawal:
+            version === 2
+              ? (
+                  await legacy.pool.query(
+                    "SELECT withdrawn_at, withdrawal_event_id FROM handovr_m1.interviews",
+                  )
+                ).rows
+              : [],
+          jobs: (await legacy.pool.query("SELECT * FROM handovr_m1.jobs")).rows,
+        });
+        const before = await snapshot();
+        await migrateDatabase(legacy.pool);
+        expect(await snapshot()).toEqual(before);
+        expect(
+          (await legacy.pool.query("SELECT * FROM handovr_m1.discovery_states"))
+            .rowCount,
+        ).toBe(0);
+        await expect(
+          invite(
+            new VoiceStore(legacy.pool, config.INVITATION_VERIFIER_SECRET, 5),
+          ),
+        ).resolves.toHaveProperty("step");
+      } finally {
+        await legacy.close();
+      }
+    },
+    15000,
+  );
+
+  async function reviewedSchema(target: Pool) {
+    await migrateVoice(target);
+    for (const [i, name] of [
+      "003_discovery.sql",
+      "004_generation_handoff.sql",
+    ].entries()) {
+      const sql = await readFile(
+        new URL("../migrations/" + name, import.meta.url),
+        "utf8",
+      );
+      await target.query(sql);
+      await target.query("INSERT INTO handovr_m1.migrations VALUES ($1)", [
+        i + 3,
+      ]);
+    }
+  }
+
+  it("upgrades reviewed M3 data, repairs a stranded job and leaves legacy decisions and events explicitly partial", async () => {
+    const legacy = await database();
+    try {
+      await reviewedSchema(legacy.pool);
+      const old = new VoiceStore(
+        legacy.pool,
+        config.INVITATION_VERIFIER_SECRET,
+        5,
+        true,
+      );
+      const active = await session(old);
+      const eventId = "voice:" + active.sessionSid + "_2";
+      await old.persistTurn(active, eventId, "user", statement, at());
+      const {
+        rows: [turn],
+      } = await legacy.pool.query<{ turn_id: string; sequence: number }>(
+        "SELECT turn_id,sequence FROM handovr_m1.turns WHERE project_id=$1 AND interview_id=$2",
+        bind(active),
+      );
+      if (!turn) throw new Error("Missing legacy evidence");
+      const claimId = "claim:" + randomUUID();
+      const stamp = at();
+      const claim = {
+        id: claimId,
+        projectId: active.projectId,
+        interviewId: active.interviewId,
+        type: "fact",
+        statement,
+        confidence: 0.8,
+        revision: 1,
+        reviewStatus: "rejected",
+        sourceTurnIds: [turn.turn_id],
+        createdAt: stamp,
+        updatedAt: stamp,
+      };
+      await legacy.pool.query(
+        "INSERT INTO handovr_m1.claims (project_id,interview_id,id,revision,payload) VALUES ($1,$2,$3,1,$4)",
+        [...bind(active), claimId, claim],
+      );
+      await legacy.pool.query(
+        "INSERT INTO handovr_m1.claim_evidence (project_id,interview_id,claim_id,turn_id) VALUES ($1,$2,$3,$4)",
+        [...bind(active), claimId, turn.turn_id],
+      );
+      const reviewer = "user:synthetic-operator";
+      const audit = {
+        id: "review:" + randomUUID(),
+        projectId: active.projectId,
+        interviewId: active.interviewId,
+        claimId,
+        reviewerId: reviewer,
+        action: "reject",
+        expectedRevision: 0,
+        resultingRevision: 1,
+        timestamp: stamp,
+      };
+      await legacy.pool.query(
+        "INSERT INTO handovr_m1.claim_reviews VALUES ($1,$2,$3,1,$4,$5,$6)",
+        [
+          ...bind(active),
+          claimId,
+          reviewer,
+          audit,
+          { ...claim, revision: 0, reviewStatus: "draft" },
+        ],
+      );
+      await legacy.pool.query(
+        "UPDATE handovr_m1.interviews SET state=state || $3::jsonb, revision=revision+1, review_revision=1 WHERE project_id=$1 AND id=$2",
+        [
+          ...bind(active),
+          {
+            status: "interrupted",
+            terminationReason: "interruption",
+            endedAt: stamp,
+            updatedAt: stamp,
+          },
+        ],
+      );
+      await legacy.pool.query(
+        "UPDATE handovr_m1.calls SET closed=true, closed_at=clock_timestamp()+interval '1ms' WHERE sid=$1",
+        [active.callSid],
+      );
+      await legacy.pool.query(
+        "INSERT INTO handovr_m1.discovery_completion (project_id,interview_id,source_revision) VALUES ($1,$2,0)",
+        bind(active),
+      );
+      const oldId = "job:" + randomUUID();
+      await legacy.pool.query(
+        "INSERT INTO handovr_m1.generation_jobs (id,project_id,interview_id,idempotency_key,source_revision,source_review_revision,source_sequence,status,attempt,available_at,completed_at,failure) VALUES ($3,$1,$2,'generation:initial',0,0,$4,'cancelled',1,clock_timestamp(),clock_timestamp(),'source_changed')",
+        [...bind(active), oldId, turn.sequence],
+      );
+      const token = randomUUID();
+      await legacy.pool.query(
+        "INSERT INTO handovr_m1.generation_job_attempts (project_id,interview_id,job_id,attempt,lease_token) VALUES ($1,$2,$3,1,$4)",
+        [...bind(active), oldId, token],
+      );
+      await legacy.pool.query(
+        "INSERT INTO handovr_m1.discovery_operations (project_id,interview_id,operation_key,turn_id,session_sid,interview_revision,token,lease_until,finished_at,control_outcome) VALUES ($1,$2,$3,$4,$5,$6,$7,clock_timestamp(),clock_timestamp(),'close')",
+        [
+          ...bind(active),
+          eventId,
+          turn.turn_id,
+          active.sessionSid,
+          active.revision,
+          randomUUID(),
+        ],
+      );
+      await legacy.pool.query(
+        "INSERT INTO handovr_m1.discovery_events (event_id,project_id,interview_id,turn_id,trace_id,stage) VALUES ($3,$1,$2,$4,$5,'turn_finished')",
+        [...bind(active), randomUUID(), turn.turn_id, randomUUID()],
+      );
+      await migrateDatabase(legacy.pool);
+      await migrateDatabase(legacy.pool);
+      expect(
+        (
+          await legacy.pool.query(
+            "SELECT status,source_review_revision,source_sequence,replaces_job_id FROM handovr_m1.generation_jobs ORDER BY source_review_revision",
+          )
+        ).rows,
+      ).toEqual([
+        {
+          status: "cancelled",
+          source_review_revision: 0,
+          source_sequence: turn.sequence,
+          replaces_job_id: null,
+        },
+        {
+          status: "pending",
+          source_review_revision: 1,
+          source_sequence: turn.sequence,
+          replaces_job_id: oldId,
+        },
+      ]);
+      expect(
+        (
+          await legacy.pool.query(
+            "SELECT lease_token FROM handovr_m1.generation_job_attempts",
+          )
+        ).rows,
+      ).toEqual([{ lease_token: token }]);
+      expect(
+        (await legacy.pool.query("SELECT audit FROM handovr_m1.claim_reviews"))
+          .rows,
+      ).toEqual([{ audit }]);
+      expect(
+        await new PostgresDiscoveryRepository(legacy.pool).reconcile({
+          projectId: active.projectId,
+          interviewId: active.interviewId,
+          sessionId: active.sessionSid,
+          idempotencyKey: eventId,
+          turnId: turn.turn_id,
+          expectedInterviewRevision: active.revision,
+        }),
+      ).toEqual({ kind: "finished", legacyOutcome: "close" });
+      expect(await readDiscoveryTrace(legacy.pool, active)).toMatchObject([
+        { metadata: null, operation_key: null },
+      ]);
+    } finally {
+      await legacy.close();
+    }
+  }, 15000);
+
+  it("rolls back migration 005 independently and then applies it concurrently", async () => {
+    const legacy = await database();
+    try {
+      await reviewedSchema(legacy.pool);
+      await legacy.pool.query(
+        "CREATE TABLE handovr_m1.generation_requirements (sentinel integer)",
+      );
+      await expect(migrateDatabase(legacy.pool)).rejects.toMatchObject({
+        code: "42P07",
+      });
+      expect(
+        (
+          await legacy.pool.query(
+            "SELECT max(version) AS version FROM handovr_m1.migrations",
+          )
+        ).rows,
+      ).toEqual([{ version: 4 }]);
+      expect(
+        (
+          await legacy.pool.query(
+            "SELECT column_name FROM information_schema.columns WHERE table_schema='handovr_m1' AND table_name='generation_jobs' AND column_name='replaces_job_id'",
+          )
+        ).rowCount,
+      ).toBe(0);
+      await legacy.pool.query("DROP TABLE handovr_m1.generation_requirements");
+      await Promise.all([
+        migrateDatabase(legacy.pool),
+        migrateDatabase(legacy.pool),
+      ]);
+      expect(
+        (
+          await legacy.pool.query(
+            "SELECT max(version) AS version FROM handovr_m1.migrations",
+          )
+        ).rows,
+      ).toEqual([{ version: 5 }]);
+    } finally {
+      await legacy.close();
+    }
+  }, 15000);
+
+  it("rolls back early schema changes after a real DDL failure", async () => {
+    const legacy = await database();
+    try {
+      await migrateVoice(legacy.pool);
+      await legacy.pool.query(
+        "CREATE TABLE handovr_m1.generation_jobs (sentinel integer)",
+      );
+      await expect(migrateDatabase(legacy.pool)).rejects.toMatchObject({
+        code: "42P07",
+      });
+      expect(
+        (
+          await legacy.pool.query(
+            "SELECT to_regclass('handovr_m1.discovery_states') AS state",
+          )
+        ).rows,
+      ).toEqual([{ state: null }]);
+      await legacy.pool.query("DROP TABLE handovr_m1.generation_jobs");
+      await migrateDatabase(legacy.pool);
+    } finally {
+      await legacy.close();
+    }
+  });
+
+  it("allows runtime schema reads with no migration or DDL privileges", async () => {
+    const role = "m3_runtime_" + randomUUID().replaceAll("-", "");
+    const connection = await pool.connect();
+    try {
+      await connection.query("CREATE ROLE " + role + " NOLOGIN");
+      await connection.query("GRANT USAGE ON SCHEMA handovr_m1 TO " + role);
+      await connection.query(
+        "GRANT SELECT ON handovr_m1.migrations TO " + role,
+      );
+      await connection.query(
+        "GRANT SELECT ON ALL TABLES IN SCHEMA handovr_m1 TO " + role,
+      );
+      await connection.query(
+        "GRANT UPDATE ON handovr_m1.interviews, handovr_m1.calls TO " + role,
+      );
+      await connection.query(
+        "GRANT INSERT, UPDATE ON handovr_m1.discovery_operations, handovr_m1.discovery_states, handovr_m1.claims, handovr_m1.claim_evidence, handovr_m1.gaps, handovr_m1.gap_claims, handovr_m1.discovery_assessment_evidence TO " +
+          role,
+      );
+      await connection.query(
+        "GRANT DELETE ON handovr_m1.gap_claims, handovr_m1.discovery_assessment_evidence TO " +
+          role,
+      );
+      await connection.query("SET ROLE " + role);
+      expect(
+        (
+          await connection.query(
+            "SELECT max(version) AS version FROM handovr_m1.migrations",
+          )
+        ).rows,
+      ).toEqual([{ version: 5 }]);
+      await expect(
+        connection.query("CREATE TABLE handovr_m1.forbidden (id integer)"),
+      ).rejects.toMatchObject({ code: "42501" });
+      await expect(
+        connection.query("INSERT INTO handovr_m1.migrations VALUES (99)"),
+      ).rejects.toMatchObject({ code: "42501" });
+      const active = await session();
+      const input = await admit(active);
+      const runtime = new Pool({
+        connectionString: databaseUrl,
+        options: "-c role=" + role,
+        max: 1,
+      });
+      try {
+        const repository = new PostgresDiscoveryRepository(runtime);
+        const reserved = value(await repository.reserve(input, signal()));
+        if (reserved.kind !== "acquired")
+          throw new Error("Runtime role cannot reserve");
+        expect(
+          (
+            await repository.applyTurnChanges(
+              await prepare(reserved.request),
+              reserved.request,
+              signal(),
+            )
+          ).ok,
+        ).toBe(true);
+      } finally {
+        await runtime.end();
+      }
+    } finally {
+      await connection.query("RESET ROLE");
+      await connection.query("DROP OWNED BY " + role);
+      await connection.query("DROP ROLE " + role);
+      connection.release();
+    }
+  });
+
+  it("persists a project and participant with explicit objectives and scoped identity", async () => {
+    const projects = new PostgresProjects(pool);
+    const participants = new PostgresParticipants(second);
+    const project = value(
+      await projects.create(
+        {
+          name: "Approvals",
+          objective: { statement: "Document approvals", successCriteria: [] },
+          participantDisplayName: "Synthetic participant",
+        },
+        actor("project:other"),
+      ),
+    );
+    expect(value(await projects.findById(project.id))).toEqual(project);
+    expect(
+      value(await participants.find(project.id, project.participants[0]!.id)),
+    ).toEqual(project.participants[0]);
+    expect(
+      await participants.find("project:other", project.participants[0]!.id),
+    ).toEqual({ ok: false, code: "not_found" });
+  });
+
+  it("commits scoped knowledge with evidence and supports canonical replay across pools", async () => {
+    const active = await session();
+    const input = await admit(active);
+    const applied = await apply(input);
+    expect(applied.claims).toHaveLength(1);
+    expect(applied.gaps).toHaveLength(1);
+    expect(applied.discovery).toMatchObject({ revision: 1, coverageScore: 15 });
+    expect(
+      await measure("operation reconciliation", () => remote.reconcile(input)),
+    ).toEqual({ kind: "committed", result: applied });
+    expect(
+      value(await remote.loadTurn(input, signal())).previousCommit,
+    ).toEqual(applied);
+    expect(
+      (
+        await second.query(
+          "SELECT turn_id FROM handovr_m1.claim_evidence WHERE project_id=$1 AND interview_id=$2",
+          bind(active),
+        )
+      ).rows,
+    ).toEqual([{ turn_id: input.turnId }]);
+    expect(
+      await remote.reserve(
+        { ...input, idempotencyKey: "voice:conflicting" },
+        signal(),
+      ),
+    ).toEqual({ ok: false, code: "duplicate" });
+  });
+
+  it("fences concurrent operations, forged commands and stale lease tokens", async () => {
+    const active = await session();
+    const input = await admit(active);
+    const outcomes = (
+      await Promise.all([
+        discovery.reserve(input, signal()),
+        remote.reserve(input, signal()),
+      ])
+    ).map(value);
+    expect(outcomes.map(({ kind }) => kind).sort()).toEqual([
+      "acquired",
+      "in_progress",
+    ]);
+    const first = outcomes.find((item) => item.kind === "acquired");
+    if (!first) throw new Error("Missing reservation");
+    const command = await prepare(first.request);
+    await pool.query(
+      "UPDATE handovr_m1.discovery_operations SET lease_until=clock_timestamp()-interval '1 second' WHERE project_id=$1 AND interview_id=$2",
+      bind(active),
+    );
+    const winner = await reserve(input);
+    expect(
+      await remote.applyTurnChanges(command, first.request, signal()),
+    ).toEqual({ ok: false, code: "lease_lost" });
+    expect(
+      await remote.applyTurnChanges(structuredClone(command), winner, signal()),
+    ).toEqual({ ok: false, code: "invalid_state" });
+    const committed = await discovery.applyTurnChanges(
+      command,
+      winner,
+      signal(),
+    );
+    expect(committed.ok).toBe(true);
+    expect(await remote.applyTurnChanges(command, winner, signal())).toEqual(
+      committed,
+    );
+    expect((await readKnowledge(pool, active)).claims).toHaveLength(1);
+  });
+
+  it("persists a contradiction and evidence-backed gap resolution atomically", async () => {
+    const active = await session();
+    const first = await apply(await admit(active));
+    const existing = first.claims[0]!;
+    const gap = first.gaps[0]!;
+    const correction =
+      "In an emergency Procurement may activate a supplier without Finance approval.";
+    const request = await reserve(await admit(active, 3, correction));
+    const analysis = proposal(request.turnId);
+    analysis.newClaims[0]!.statement = correction;
+    analysis.newGaps = [];
+    analysis.potentialContradictions = [
+      {
+        claimRefs: [existing.id, "proposal:finance"],
+        description: "The accounts differ on emergency approval.",
+      },
+    ];
+    analysis.resolvedGaps = [
+      { gapId: gap.id, supportingClaimRefs: ["proposal:finance"] },
+    ];
+    const applied = await remote.applyTurnChanges(
+      await prepare(request, analysis),
+      request,
+      signal(),
+    );
+    if (!applied.ok) throw new Error("Application failed: " + applied.code);
+    const result = applied.value;
+    expect(result.gaps).toMatchObject([
+      { id: gap.id, status: "resolved", revision: 1 },
+    ]);
+    expect(result.contradictions[0]?.claimIds).toEqual([
+      existing.id,
+      result.claims[0]!.id,
+    ]);
+    expect(
+      (
+        await pool.query(
+          "SELECT claim_id FROM handovr_m1.contradiction_claims WHERE project_id=$1 AND interview_id=$2",
+          bind(active),
+        )
+      ).rowCount,
+    ).toBe(2);
+  });
+
+  it("preserves undefined coverage across a durable replay when every dimension is not applicable", async () => {
+    const active = await session();
+    const request = await reserve(await admit(active));
+    const analysis = proposal(request.turnId);
+    analysis.newClaims = [];
+    analysis.newGaps = [];
+    analysis.coverageUpdates = businessProcessDiscoveryProfile.dimensions.map(
+      ({ id }) => ({
+        dimensionId: id,
+        state: "not_applicable",
+        reason: "Excluded by the scripted scope.",
+        evidenceTurnIds: [request.turnId],
+      }),
+    );
+    const result = await discovery.applyTurnChanges(
+      await prepare(request, analysis),
+      request,
+      signal(),
+    );
+    expect(result.ok).toBe(true);
+    expect(
+      (await readKnowledge(second, active)).discovery?.coverageScore,
+    ).toBeUndefined();
+    expect(await remote.reconcile(request)).toMatchObject({
+      kind: "committed",
+    });
+  });
+
+  it("rejects incorrect scope, session, turn and revisions", async () => {
+    const active = await session();
+    const other = await session();
+    const input = await admit(active);
+    for (const [request, code] of [
+      [{ ...input, projectId: other.projectId }, "scope_mismatch"],
+      [{ ...input, interviewId: other.interviewId }, "scope_mismatch"],
+      [{ ...input, sessionId: other.sessionSid }, "lease_lost"],
+      [{ ...input, turnId: "turn:missing" }, "not_found"],
+      [
+        { ...input, expectedInterviewRevision: active.revision + 1 },
+        "revision_conflict",
+      ],
+    ] as const)
+      expect(await discovery.loadTurn(request, signal())).toEqual({
+        ok: false,
+        code,
+      });
+  });
+
+  it("enforces scope and SME role on claim evidence foreign keys", async () => {
+    const active = await session();
+    const unrelated = await admit(await session());
+    const input = await admit(active);
+    const claim = (await apply(input)).claims[0]!;
+    const insert =
+      "INSERT INTO handovr_m1.claim_evidence (project_id, interview_id, claim_id, turn_id) VALUES ($1,$2,$3,$4)";
+    await expect(
+      pool.query(insert, [...bind(active), claim.id, unrelated.turnId]),
+    ).rejects.toMatchObject({ code: "23503" });
+    await voice.persistTurn(
+      active,
+      "assistant:fixture",
+      "assistant",
+      "What happens next?",
+      at(),
+    );
+    const {
+      rows: [assistant],
+    } = await pool.query<{ turn_id: string }>(
+      "SELECT turn_id FROM handovr_m1.turns WHERE project_id=$1 AND interview_id=$2 AND role='assistant'",
+      bind(active),
+    );
+    await expect(
+      pool.query(insert, [...bind(active), claim.id, assistant?.turn_id]),
+    ).rejects.toMatchObject({ code: "23503" });
+  });
+
+  it("rejects a stale application after a newer generation advances discovery", async () => {
+    const active = await session();
+    const old = await reserve(await admit(active));
+    const command = await prepare(old);
+    await apply(await admit(active, 3));
+    expect(await discovery.applyTurnChanges(command, old, signal())).toEqual({
+      ok: false,
+      code: "revision_conflict",
+    });
+    expect((await readKnowledge(pool, active)).discovery?.revision).toBe(1);
+  });
+
+  it.each(["withdraw", "close", "deadline"] as const)(
+    "rechecks %s inside the application fence",
+    async (event) => {
+      const active = await session();
+      const request = await reserve(await admit(active));
+      const command = await prepare(request);
+      const other = new VoiceStore(
+        second,
+        config.INVITATION_VERIFIER_SECRET,
+        5,
+        true,
+      );
+      if (event === "withdraw") await other.withdrawConsent(active, 4);
+      if (event === "close")
+        await other.end(active.callSid, "interrupted", "interruption");
+      if (event === "deadline")
+        await second.query(
+          "UPDATE handovr_m1.interviews SET live_until=clock_timestamp()-interval '1ms' WHERE project_id=$1 AND id=$2",
+          bind(active),
+        );
+      expect(
+        await discovery.applyTurnChanges(command, request, signal()),
+      ).toEqual({
+        ok: false,
+        code:
+          event === "withdraw"
+            ? "consent_withdrawn"
+            : event === "close"
+              ? "invalid_state"
+              : "lease_lost",
+      });
+      expect(await readKnowledge(second, active)).toEqual(emptyKnowledge);
+    },
+  );
+
+  it.each([
+    "INSERT INTO handovr_m1.claims",
+    "INSERT INTO handovr_m1.gaps",
+    "UPDATE handovr_m1.discovery_operations SET finished_at",
+  ])(
+    "rolls back all changes on failure after real execution of %s",
+    async (injected) => {
+      const active = await session();
+      const request = await reserve(await admit(active));
+      const command = await prepare(request);
+      const restore = setupFault(second, (sql) => {
+        if (sql.includes(injected))
+          throw new Error("Injected statement acknowledgement failure");
+      });
+      try {
+        expect(
+          await remote.applyTurnChanges(command, request, signal()),
+        ).toEqual({ ok: false, code: "persistence_failure" });
+        expect(await readKnowledge(pool, active)).toEqual(emptyKnowledge);
+        expect(await discovery.reconcile(request)).toEqual({
+          kind: "reserved",
+        });
+        expect(
+          (await discovery.applyTurnChanges(command, request, signal())).ok,
+        ).toBe(true);
+      } finally {
+        restore();
+      }
+    },
+  );
+
+  it("reconciles lost acknowledgement of a real committed transaction", async () => {
+    const active = await session();
+    const request = await reserve(await admit(active));
+    const command = await prepare(request);
+    const restore = setupFault(second, (sql, result) => {
+      if (sql === "COMMIT" && result.command === "COMMIT")
+        throw new Error("Injected loss of COMMIT acknowledgement");
+    });
+    try {
+      expect(await remote.applyTurnChanges(command, request, signal())).toEqual(
+        { ok: false, code: "commit_unconfirmed" },
+      );
+      const [first, concurrent] = await Promise.all([
+        discovery.reconcile(request),
+        discovery.reconcile(request),
+      ]);
+      expect(first).toMatchObject({
+        kind: "committed",
+        result: { discovery: { revision: 1 } },
+      });
+      expect(concurrent).toEqual(first);
+      expect((await readKnowledge(pool, active)).claims).toHaveLength(1);
+    } finally {
+      restore();
+    }
+  });
+
+  it("retains unresolved accounting and never claims a second invocation after expiry", async () => {
+    const active = await session();
+    const request = await reserve(await admit(active));
+    expect(
+      await discovery.beginInvocation(
+        request,
+        signal(),
+        "scripted",
+        "test-prompt",
+      ),
+    ).toBe(true);
+    await second.query(
+      "UPDATE handovr_m1.discovery_operations SET lease_until=clock_timestamp()-interval '1 second' WHERE project_id=$1 AND interview_id=$2",
+      bind(active),
+    );
+    expect(await remote.reconcile(request)).toEqual({ kind: "unresolved" });
+    expect(value(await discovery.reserve(request, signal()))).toEqual({
+      kind: "unresolved",
+    });
+  });
+
+  it("cancels an authority lock wait and cancels before COMMIT without applying knowledge", async () => {
+    const active = await session();
+    const request = await reserve(await admit(active));
+    const command = await prepare(request);
+    const held = await pool.connect();
+    await held.query("BEGIN");
+    await held.query(
+      "SELECT sid FROM handovr_m1.calls WHERE sid=$1 FOR UPDATE",
+      [active.callSid],
+    );
+    try {
+      expect(
+        await remote.applyTurnChanges(
+          command,
+          request,
+          AbortSignal.timeout(70),
+        ),
+      ).toEqual({ ok: false, code: "lease_lost" });
+    } finally {
+      await held.query("ROLLBACK");
+      held.release();
+    }
+    const controller = new AbortController();
+    const restore = setupFault(second, (sql) => {
+      if (
+        sql.includes("UPDATE handovr_m1.discovery_operations SET finished_at")
+      )
+        controller.abort();
+    });
+    try {
+      expect(
+        await remote.applyTurnChanges(command, request, controller.signal),
+      ).toEqual({ ok: false, code: "lease_lost" });
+      expect(await discovery.reconcile(request)).toEqual({ kind: "reserved" });
+      expect(await readKnowledge(pool, active)).toEqual(emptyKnowledge);
+    } finally {
+      restore();
+    }
+  });
+
+  it("bounds pool checkout and preserves a confirmed commit if the caller then cancels", async () => {
+    const active = await session();
+    const request = await reserve(await admit(active));
+    const command = await prepare(request);
+    const bounded = new Pool({ connectionString: databaseUrl, max: 1 });
+    const held = await bounded.connect();
+    const repository = new PostgresDiscoveryRepository(bounded);
+    try {
+      expect(
+        await repository.applyTurnChanges(
+          command,
+          request,
+          AbortSignal.timeout(60),
+        ),
+      ).toEqual({ ok: false, code: "lease_lost" });
+    } finally {
+      held.release();
+      await bounded.end();
+    }
+    const controller = new AbortController();
+    const confirmed = await discovery.applyTurnChanges(
+      command,
+      request,
+      controller.signal,
+    );
+    controller.abort();
+    expect(confirmed.ok).toBe(true);
+    expect(await remote.reconcile(request)).toMatchObject({
+      kind: "committed",
+    });
+  });
+
+  it("loads attempts after restart and binds interrupted delivery to only one adjacent answer", async () => {
+    const active = await session();
+    const first = await admit(active);
+    const eventId = "assistant:" + active.sessionSid + "_2";
+    const question: DiscoveryQuestion = {
+      key: "dimension:rules",
+      intent: "explore_dimension",
+      speech: "What rule governs approval?",
+      attempt: 1,
+      sourceTurnId: first.turnId,
+    };
+    await measure("question persistence", () =>
+      voice.persistTurn(
+        active,
+        eventId,
+        "assistant",
+        question.speech,
+        at(),
+        undefined,
+        question,
+      ),
+    );
+    expect(await voice.output(active, eventId, () => true)).toBe(true);
+    await voice.interrupt(active, eventId);
+    const answer = await admit(active, 3, "Yes.", eventId);
+    const control = await readQuestionControl(second, answer);
+    expect(control.precedingQuestion).toMatchObject({
+      assistantEventId: eventId,
+      delivery: "pending",
+      interrupted: true,
+    });
+    expect(control.questionAttempts).toEqual([question]);
+    const later = await admit(active, 4, "Yes.", eventId);
+    expect(
+      (await readQuestionControl(second, later)).precedingQuestion,
+    ).toBeUndefined();
+  });
+
+  it("enforces the persisted attempt limit with high coverage and unresolved critical knowledge", async () => {
+    const active = await session();
+    let current = await admit(active);
+    const ticket = await reserve(current);
+    const analysis = proposal(ticket.turnId);
+    analysis.newClaims[0]!.type = "fact";
+    analysis.coverageUpdates = businessProcessDiscoveryProfile.dimensions.map(
+      ({ id }) => ({
+        dimensionId: id,
+        state: "addressed",
+        evidenceTurnIds: [current.turnId],
+      }),
+    );
+    const applied = await discovery.applyTurnChanges(
+      await prepare(ticket, analysis),
+      ticket,
+      signal(),
+    );
+    if (!applied.ok) throw new Error("Fixture turn failed: " + applied.code);
+    const gap = applied.value.gaps[0]!;
+    for (const [index, speech] of [
+      "Who approves an emergency supplier?",
+      "Which role handles emergency approval?",
+      "Who owns emergency supplier approval?",
+    ].entries()) {
+      const eventId = "assistant:" + active.sessionSid + "_" + (index + 2);
+      await voice.persistTurn(
+        active,
+        eventId,
+        "assistant",
+        speech,
+        at(),
+        undefined,
+        {
+          key: gap.id,
+          intent: "resolve_gap",
+          speech,
+          attempt: index + 1,
+          sourceTurnId: current.turnId,
+        },
+      );
+      await voice.output(active, eventId, () => true);
+      current = await admit(
+        active,
+        index + 3,
+        "The standard path involves Finance.",
+        eventId,
+      );
+    }
+    const execute = createDurableVoiceDiscovery(second, config, {
+      modelId: "scripted-attempts",
+      analyzeTurn: async () => ({
+        ok: true,
+        value: {
+          ...proposal(current.turnId),
+          newClaims: [],
+          newGaps: [],
+          coverageUpdates: [],
+        },
+      }),
+    });
+    const outcome = await execute(
+      { session: active, eventId: current.idempotencyKey },
+      {
+        signal: signal(),
+        questions: [],
+        requestsRemaining: 2,
+        consecutiveFailures: 0,
+      },
+    );
+    expect(outcome).toMatchObject({
+      kind: "close",
+      reason: "questions_exhausted",
+      completion: {
+        disposition: "incomplete",
+        coverageScore: 100,
+        unresolvedCriticalGapIds: [gap.id],
+        exhaustedObjectiveKeys: [gap.id],
+      },
+    });
+    if (outcome.kind !== "close")
+      throw new Error("Expected authoritative closure");
+    await voice.end(
+      active.callSid,
+      "completed",
+      "completed",
+      active,
+      undefined,
+      undefined,
+      {
+        reason: outcome.reason,
+        completion: outcome.completion,
+        sourceRevision: outcome.committed?.discovery.revision,
+      },
+    );
+    const id = await readyJob(active);
+    const worker = new PostgresGenerationJobs(pool, active);
+    const authority = lease(id);
+    value(await worker.claim(authority));
+    expect(
+      value(await worker.loadInput(id, authority.leaseToken)).completion,
+    ).toMatchObject({ disposition: "incomplete", coverageScore: 100 });
+  });
+
+  it("creates a handoff for eligible late-drained evidence without starting post-closure discovery", async () => {
+    const active = await session();
+    const event = normalizeRelayEvent(active, 4, at(), {
+      type: "prompt",
+      voicePrompt: statement,
+      last: true,
+      lang: "en-US",
+    });
+    if (event?.type !== "final_transcript") throw new Error("Missing receipt");
+    const receipt = acceptEvidence(active, event);
+    if (!receipt) throw new Error("Missing accepted evidence");
+    await vi.waitFor(
+      () => expect(Date.now()).toBeGreaterThan(receipt.receivedAt),
+      { interval: 1, timeout: 150 },
+    );
+    await voice.end(active.callSid, "interrupted", "interruption");
+    expect(
+      await voice.persistAcceptedEvidence(active, [receipt], () => true),
+    ).toEqual([receipt.eventId]);
+    expect(await discovery.listUnapplied(active)).toMatchObject([
+      { operation_status: "absent", lifecycle: "interrupted" },
+    ]);
+    const id = await readyJob(active);
+    const worker = new PostgresGenerationJobs(pool, active);
+    const authority = lease(id);
+    value(await worker.claim(authority));
+    const source = value(await worker.loadInput(id, authority.leaseToken));
+    expect(source).toMatchObject({
+      sourceRevision: 0,
+      turns: [{ text: statement }],
+      terminationReason: "interruption",
+    });
+    expect(source.completion).toBeUndefined();
+  });
+
+  it("fences concurrent job claims and stale attempts and stops after two retries", async () => {
+    const active = await session();
+    await apply(await admit(active));
+    await measure("closure handoff", () =>
+      voice.end(active.callSid, "interrupted", "interruption", active),
+    );
+    await voice.end(active.callSid, "completed", "completed");
+    const jobId = await readyJob(active);
+    const first = new PostgresGenerationJobs(pool, active);
+    const other = new PostgresGenerationJobs(second, active);
+    const results = await Promise.all(
+      [first, other].map((worker) =>
+        measure("job claim", () => worker.claim(lease(jobId))),
+      ),
+    );
+    expect(results.filter((result) => result.ok)).toHaveLength(1);
+    const oldToken = results.find((result) => result.ok)?.value.leaseToken;
+    if (!oldToken) throw new Error("Missing first lease");
+    await second.query(
+      "UPDATE handovr_m1.generation_jobs SET lease_until=clock_timestamp()-interval '1 second' WHERE id=$1",
+      [jobId],
+    );
+    const current = lease(jobId);
+    expect(value(await other.claim(current)).attemptCount).toBe(2);
+    expect(await first.fail(completion(jobId, oldToken))).toEqual({
+      ok: false,
+      code: "lease_lost",
+    });
+    expect(
+      value(await other.fail(completion(jobId, current.leaseToken))).status,
+    ).toBe("pending");
+    expect(await first.claim(lease(jobId))).toEqual({
+      ok: false,
+      code: "lease_lost",
+    });
+    await readyJob(active);
+    expect(await first.claim(lease(jobId, oldToken))).toEqual({
+      ok: false,
+      code: "lease_lost",
+    });
+    const last = lease(jobId);
+    expect(value(await first.claim(last)).attemptCount).toBe(3);
+    expect(
+      value(await first.fail(completion(jobId, last.leaseToken))).status,
+    ).toBe("failed");
+    expect(await other.claim(lease(jobId))).toEqual({
+      ok: false,
+      code: "invalid_state",
+    });
+    expect(
+      (
+        await pool.query(
+          "SELECT id FROM handovr_m1.generation_jobs WHERE project_id=$1 AND interview_id=$2",
+          bind(active),
+        )
+      ).rowCount,
+    ).toBe(1);
+  });
+
+  it("skips empty interviews and revokes the job after withdrawal", async () => {
+    const empty = await session();
+    await voice.end(empty.callSid, "completed", "completed", empty);
+    expect(
+      (
+        await pool.query(
+          "SELECT id FROM handovr_m1.generation_jobs WHERE project_id=$1 AND interview_id=$2",
+          bind(empty),
+        )
+      ).rowCount,
+    ).toBe(0);
+    const active = await session();
+    await admit(active);
+    await voice.end(active.callSid, "completed", "completed", active);
+    const id = await readyJob(active);
+    const worker = new PostgresGenerationJobs(pool, active);
+    const authority = lease(id);
+    value(await worker.claim(authority));
+    await voice.withdrawConsent(active, 5);
+    expect(await worker.loadInput(id, authority.leaseToken)).toEqual({
+      ok: false,
+      code: "lease_lost",
+    });
+    expect(
+      (
+        await pool.query(
+          "SELECT status, failure FROM handovr_m1.generation_jobs WHERE id=$1",
+          [id],
+        )
+      ).rows,
+    ).toEqual([{ status: "cancelled", failure: "withdrawn" }]);
+  });
+
+  it.each([
+    "caller_stop",
+    "caller_intent_unclear",
+    "request_budget",
+    "duration_expired",
+    "coverage_target",
+    "questions_exhausted",
+  ] as const)(
+    "recovers the exact %s decision before speech and after a terminal callback",
+    async (reason) => {
+      const active = await session();
+      const input = await reserve(await admit(active));
+      const completion = {
+        disposition: "incomplete" as const,
+        coverageScore: 0,
+        unresolvedCriticalGapIds: [],
+        unresolvedContradictionIds: [],
+        exhaustedObjectiveKeys: [],
+      };
+      const outcome = {
+        kind: "close" as const,
+        reason,
+        completion,
+        speech: "Synthetic closing acknowledgement.",
+      };
+      const settled = value(await discovery.settle(input, outcome));
+      expect(value(await remote.settle(input, outcome))).toEqual(settled);
+      expect(
+        await remote.settle(input, {
+          ...outcome,
+          reason: reason === "caller_stop" ? "request_budget" : "caller_stop",
+        }),
+      ).toEqual({ ok: false, code: "duplicate" });
+      expect(
+        await remote.settle(
+          { ...input, reservationToken: randomUUID() },
+          outcome,
+        ),
+      ).toEqual({ ok: false, code: "lease_lost" });
+      await new VoiceStore(
+        second,
+        config.INVITATION_VERIFIER_SECRET,
+        5,
+        true,
+      ).end(active.callSid, "interrupted", "interruption");
+      expect(await remote.reconcile(input)).toEqual({
+        kind: "finished",
+        progress: settled,
+      });
+      expect(
+        (
+          await pool.query(
+            "SELECT assessment, discovery_reason, termination_event FROM handovr_m1.discovery_completion WHERE project_id=$1 AND interview_id=$2",
+            bind(active),
+          )
+        ).rows,
+      ).toEqual([
+        {
+          assessment: completion,
+          discovery_reason: reason,
+          termination_event: "provider_callback",
+        },
+      ]);
+      expect(
+        (
+          await pool.query(
+            "SELECT role FROM handovr_m1.turns WHERE project_id=$1 AND interview_id=$2",
+            bind(active),
+          )
+        ).rows,
+      ).toEqual([{ role: "user" }]);
+    },
+  );
+
+  it.each([
+    "clarify_intent",
+    "resume_discovery",
+    "recoverable",
+    "terminal",
+  ] as const)(
+    "keeps the canonical %s decision distinct from cancellation",
+    async (kind) => {
+      const active = await session();
+      const input = await reserve(await admit(active));
+      const question: DiscoveryQuestion = {
+        intent: kind === "clarify_intent" ? "clarify_stop" : "clarify",
+        key: "clarify:fixture",
+        speech: "Would you like to stop?",
+        attempt: 1,
+        sourceTurnId: input.turnId,
+      };
+      const outcome: DiscoveryOutcome =
+        kind === "recoverable"
+          ? { kind: "failure", reason: "invalid_output", question }
+          : kind === "terminal"
+            ? {
+                kind: "failure",
+                reason: "provider_unavailable",
+                close: "failure_budget",
+              }
+            : { kind, question };
+      value(await discovery.settle(input, outcome));
+      const model = vi.fn<DiscoveryAnalysisModel["analyzeTurn"]>();
+      const execute = createDurableVoiceDiscovery(second, config, {
+        modelId: "scripted-recovery",
+        analyzeTurn: model,
+      });
+      const recovered = await execute(
+        { session: active, eventId: input.idempotencyKey },
+        {
+          signal: signal(),
+          questions: [],
+          consecutiveFailures: 0,
+          requestsRemaining: 1,
+        },
+      );
+      expect(recovered).toMatchObject({
+        kind: "operation_recovery",
+        state: "finished",
+        progress: {
+          decision: {
+            kind: outcome.kind,
+            ...("reason" in outcome && { reason: outcome.reason }),
+            ...(kind === "terminal"
+              ? { terminal: true, closure: { reason: "failure_budget" } }
+              : { question: { sourceTurnId: input.turnId, attempt: 1 } }),
+          },
+        },
+      });
+      expect(model).not.toHaveBeenCalled();
+    },
+  );
+
+  it("preserves ownership, unresolved invocation and authority loss as distinct live outcomes", async () => {
+    const active = await session();
+    const input = await reserve(await admit(active));
+    const model = vi.fn<DiscoveryAnalysisModel["analyzeTurn"]>();
+    const execute = createDurableVoiceDiscovery(second, config, {
+      modelId: "scripted-recovery",
+      analyzeTurn: model,
+    });
+    const request = { session: active, eventId: input.idempotencyKey };
+    const control = {
+      signal: signal(),
+      questions: [],
+      consecutiveFailures: 0,
+      requestsRemaining: 1,
+    };
+    expect(await execute(request, control)).toEqual({
+      kind: "operation_recovery",
+      state: "in_progress",
+    });
+    expect(
+      await discovery.beginInvocation(
+        input,
+        signal(),
+        "scripted",
+        "business-process-analysis-v3",
+      ),
+    ).toBe(true);
+    await pool.query(
+      "UPDATE handovr_m1.discovery_operations SET lease_until = clock_timestamp() WHERE project_id=$1 AND interview_id=$2",
+      bind(active),
+    );
+    expect(await execute(request, control)).toEqual({
+      kind: "operation_recovery",
+      state: "unresolved",
+    });
+    expect(
+      await execute(request, { ...control, signal: AbortSignal.abort() }),
+    ).toEqual({ kind: "cancelled" });
+    await voice.withdrawConsent(active, 5);
+    expect(await execute(request, control)).toMatchObject({ kind: "failure" });
+    expect(
+      await discovery.settle(input, { kind: "close", reason: "caller_stop" }),
+    ).toEqual({ ok: false, code: "consent_withdrawn" });
+    expect(model).not.toHaveBeenCalled();
+  });
+
+  it("validates redacted telemetry, preserves zeroes, deduplicates retries and isolates supplemental failures", async () => {
+    const active = await session();
+    const request = await reserve(await admit(active));
+    const command = await prepare(request);
+    expect(
+      (await discovery.applyTurnChanges(command, request, signal())).ok,
+    ).toBe(true);
+    const traceId = randomUUID();
+    const fixture = {
+      projectId: request.projectId,
+      interviewId: request.interviewId,
+      turnId: request.turnId,
+      traceId,
+      modelId: "scripted-telemetry",
+      promptVersion: "business-process-analysis-v3",
+      event: "question_selected",
+      intent: "resolve_gap",
+      targetCategory: "gap",
+      attempt: 2,
+      qualification: "pending_fragment",
+      coverageBefore: 0,
+      coverageAfter: 101,
+      invocationCount: 0,
+      claims: 0,
+      gaps: -1,
+      contradictions: 0,
+      unresolvedCriticalGaps: 0,
+      unresolvedContradictions: 0,
+      exhaustedObjectives: 0,
+      omittedItems: 0,
+      failure: "arbitrary error details",
+      transcript: "secret-bearing SME text",
+      question: "hidden wording",
+    };
+    const events = [
+      fixture as unknown as DiscoveryObservation,
+      {
+        ...fixture,
+        failure: "invalid_evidence",
+        event: "closure_selected",
+        disposition: "incomplete",
+      } as unknown as DiscoveryObservation,
+    ];
+    await discovery.recordObservation(request, events);
+    await remote.recordObservation(request, events);
+    const scoped = await readDiscoveryTrace(second, active);
+    expect(scoped).toHaveLength(2);
+    expect(
+      scoped.find(({ stage }) => stage === "question_selected")?.metadata,
+    ).toMatchObject({
+      modelId: "scripted",
+      intent: "resolve_gap",
+      targetCategory: "gap",
+      attempt: 2,
+      qualification: "pending_fragment",
+      coverageBefore: 0,
+      invocationCount: 0,
+      claims: 0,
+      contradictions: 0,
+      unresolvedCriticalGaps: 0,
+      unresolvedContradictions: 0,
+      exhaustedObjectives: 0,
+      omittedItems: 0,
+    });
+    expect(
+      scoped.find(({ stage }) => stage === "closure_selected")?.metadata,
+    ).toMatchObject({ failure: "invalid_evidence", disposition: "incomplete" });
+    expect(JSON.stringify(scoped)).not.toMatch(
+      /secret-bearing|hidden wording|arbitrary error|coverageAfter|"gaps"/,
+    );
+    const unrelated = await session();
+    expect(await readDiscoveryTrace(second, unrelated)).toEqual([]);
+
+    const restore = setupFault(second, (sql) => {
+      if (sql.includes("INSERT INTO handovr_m1.discovery_events"))
+        throw new Error("Injected trace outage");
+    });
+    try {
+      await expect(
+        remote.recordObservation(
+          request,
+          events.map((event) => ({ ...event, traceId: randomUUID() })),
+        ),
+      ).rejects.toThrow();
+      expect(await discovery.reconcile(request)).toMatchObject({
+        kind: "committed",
+      });
+    } finally {
+      restore();
+    }
+    await voice.end(active.callSid, "completed", "completed", active);
+    expect(
+      (
+        await deleteProject(pool, {
+          projectId: active.projectId,
+          expectedRevision: 0,
+          actor: actor(active.projectId),
+        })
+      ).ok,
+    ).toBe(true);
+    expect(await readDiscoveryTrace(second, active)).toEqual([]);
+  });
+
+  function fixtureArtifact(active: Session, claim: KnowledgeClaim) {
+    const now = at();
+    return artifactSchema.parse({
+      id: "artifact:" + randomUUID(),
+      projectId: active.projectId,
+      interviewId: active.interviewId,
+      type: "knowledge_document",
+      version: 1,
+      reviewStatus: "draft",
+      staleness: { stale: false },
+      generation: { generatedAt: now },
+      createdAt: now,
+      updatedAt: now,
+      claimDependencies: [{ claimId: claim.id, claimRevision: claim.revision }],
+      sections: [
+        {
+          content: claim.statement,
+          sourceClaimIds: [claim.id],
+          support: "direct",
+        },
+      ],
+    });
+  }
+
+  function reviewClaim(
+    active: Session,
+    claim: KnowledgeClaim,
+    action: "approve" | "reject" | "edit",
+  ) {
+    const reviewer = actor(active.projectId);
+    return new PostgresClaimReview(second).reviewAndInvalidate({
+      projectId: active.projectId,
+      interviewId: active.interviewId,
+      claimId: claim.id,
+      expectedRevision: claim.revision,
+      reviewer,
+      action: {
+        targetId: claim.id,
+        expectedRevision: claim.revision,
+        reviewerId: reviewer.userId,
+        timestamp: at(),
+        ...(action === "edit"
+          ? {
+              action,
+              editedValue: {
+                statement: "Finance authorizes standard requests.",
+              },
+            }
+          : { action }),
+      },
+    });
+  }
+
+  async function makeClaimable(id: string) {
+    await pool.query(
+      "UPDATE handovr_m1.generation_jobs SET available_at = clock_timestamp() - interval '1 second' WHERE id = $1",
+      [id],
+    );
+  }
+
+  it.each(["reject", "edit"] as const)(
+    "runs discovery to replacement artifact with %s of a consequential claim",
+    async (action) => {
+      const active = await session();
+      const first = await admit(active);
+      const correction =
+        "In an emergency Procurement may activate a supplier without Finance approval.";
+      const model = vi.fn<DiscoveryAnalysisModel["analyzeTurn"]>(
+        async ({ data }) => {
+          const analysis = proposal(data.currentTurn.id);
+          if (data.currentTurn.id !== first.turnId) {
+            analysis.newClaims[0]!.statement = correction;
+            analysis.newGaps = [];
+            analysis.coverageUpdates = [
+              {
+                dimensionId: "exceptions",
+                state: "addressed",
+                evidenceTurnIds: [data.currentTurn.id],
+              },
+            ];
+            analysis.resolvedGaps = [
+              {
+                gapId: data.gaps[0]!.id,
+                supportingClaimRefs: ["proposal:finance"],
+              },
+            ];
+            analysis.potentialContradictions = [
+              {
+                claimRefs: [data.claims[0]!.id, "proposal:finance"],
+                description: "The accounts differ on emergency activation.",
+              },
+            ];
+          }
+          return {
+            ok: true,
+            value: analysis,
+            usage: { inputTokens: 20, outputTokens: 11 },
+          };
+        },
+      );
+      const execute = createDurableVoiceDiscovery(pool, config, {
+        modelId: "scripted-remediation",
+        analyzeTurn: model,
+      });
+      const invoke = (eventId: string) =>
+        execute(
+          { session: active, eventId },
+          {
+            signal: signal(),
+            questions: [],
+            consecutiveFailures: 0,
+            requestsRemaining: 5,
+          },
+        );
+      const opening = await invoke(first.idempotencyKey);
+      if (opening.kind !== "continue")
+        throw new Error("Expected first question, received " + opening.kind);
+      const firstClaim = opening.committed.claims[0]!;
+      expect(await invoke(first.idempotencyKey)).toMatchObject({
+        kind: "operation_recovery",
+        state: "committed",
+      });
+      expect(model).toHaveBeenCalledTimes(1);
+      const assistantEvent = "assistant:" + active.sessionSid + "_2";
+      await voice.persistTurn(
+        active,
+        assistantEvent,
+        "assistant",
+        opening.question.speech,
+        at(),
+        undefined,
+        opening.question,
+        opening.decisionKey,
+      );
+      await voice.output(active, assistantEvent, () => true);
+      const next = await admit(active, 3, correction, assistantEvent);
+      const followup = await invoke(next.idempotencyKey);
+      if (followup.kind !== "continue")
+        throw new Error("Expected second question, received " + followup.kind);
+      const invalidated = followup.committed.claims[0]!;
+      const stop = await admit(active, 4, "Please stop the interview.");
+      expect(await invoke(stop.idempotencyKey)).toMatchObject({
+        kind: "close",
+        reason: "caller_stop",
+        completion: { coverageScore: 30, disposition: "incomplete" },
+      });
+      // The callback has no in-process closure decision.
+      await voice.end(active.callSid, "interrupted", "interruption");
+      const initialId = await readyJob(active);
+      const worker = new PostgresGenerationJobs(second, active);
+      const initialLease = lease(initialId);
+      value(await worker.claim(initialLease));
+      const prior = value(
+        await worker.loadInput(initialId, initialLease.leaseToken),
+      );
+      expect(prior.claims).toHaveLength(2);
+      const reviewed = value(
+        await reviewClaim(active, invalidated, action),
+      ).claim;
+      const jobs = await pool.query<{
+        id: string;
+        status: string;
+        source_review_revision: number;
+        replaces_job_id: string | null;
+      }>(
+        "SELECT id, status, source_review_revision, replaces_job_id FROM handovr_m1.generation_jobs WHERE project_id=$1 AND interview_id=$2 ORDER BY source_review_revision",
+        bind(active),
+      );
+      expect(jobs.rows).toMatchObject([
+        { id: initialId, status: "cancelled", source_review_revision: 0 },
+        {
+          status: "pending",
+          source_review_revision: 1,
+          replaces_job_id: initialId,
+        },
+      ]);
+      const replacement = jobs.rows[1]!;
+      const artifact = fixtureArtifact(active, firstClaim);
+      expect(
+        await worker.complete(completion(initialId, initialLease.leaseToken), [
+          artifact,
+        ]),
+      ).toEqual({ ok: false, code: "lease_lost" });
+      await makeClaimable(replacement.id);
+      const authority = lease(replacement.id);
+      value(await worker.claim(authority));
+      const before = await readKnowledge(pool, active);
+      const source = value(
+        await worker.loadInput(replacement.id, authority.leaseToken),
+      );
+      const eligibility = action === "reject" ? "rejected" : "superseded";
+      expect(source).toMatchObject({
+        sourceReviewRevision: 1,
+        sourceRevision: 2,
+        sourceSequence: prior.sourceSequence,
+        replacesJobId: initialId,
+        historicalCoverage: 30,
+        historicalCompletion: { coverageScore: 30 },
+        historicalDependencies: [
+          { claimId: invalidated.id, eligibility, use: "historical_only" },
+        ],
+        gaps: [
+          {
+            status: "resolved",
+            generationDisposition: "reassess_resolution",
+            resolutionDependencies: [{ claimId: invalidated.id, eligibility }],
+          },
+        ],
+        contradictions: [
+          {
+            resolutionStatus: "open",
+            generationDisposition: "historical_support_changed",
+            competingDependencies: [
+              { claimId: firstClaim.id, eligibility: "eligible" },
+              { claimId: invalidated.id, eligibility },
+            ],
+          },
+        ],
+        generationLimitations: expect.arrayContaining([
+          "ineligible_knowledge",
+          "actionable_gaps",
+          "unresolved_disagreements",
+        ]),
+      });
+      expect(source.claims.map((claim) => claim.id).sort()).toEqual(
+        [firstClaim.id, ...(action === "edit" ? [reviewed.id] : [])].sort(),
+      );
+      expect(await readKnowledge(pool, active)).toEqual(before);
+      const finish = completion(replacement.id, authority.leaseToken);
+      expect(
+        await worker.complete(finish, [fixtureArtifact(active, invalidated)]),
+      ).toEqual({ ok: false, code: "invalid_state" });
+      expect(value(await worker.complete(finish, [artifact])).status).toBe(
+        "succeeded",
+      );
+      expect(value(await worker.complete(finish, [artifact])).status).toBe(
+        "succeeded",
+      );
+      expect(
+        (
+          await pool.query(
+            "SELECT id FROM handovr_m1.artifacts WHERE project_id=$1 AND interview_id=$2",
+            bind(active),
+          )
+        ).rows,
+      ).toEqual([{ id: artifact.id }]);
+      expect(await remote.reconcile(first)).toMatchObject({
+        kind: "committed",
+        progress: {
+          decision: { kind: "continue", question: { intent: "confirm" } },
+          assistant: { delivery: "pending" },
+        },
+      });
+      expect(await remote.reconcile(stop)).toMatchObject({
+        kind: "finished",
+        progress: {
+          decision: {
+            kind: "close",
+            closure: {
+              reason: "caller_stop",
+              completion: { coverageScore: 30 },
+            },
+          },
+        },
+      });
+      const trace = await readDiscoveryTrace(second, active);
+      expect(
+        trace.filter((item) => item.stage === "model_requested"),
+      ).toHaveLength(2);
+      expect(trace).toEqual(
+        expect.arrayContaining([
+          expect.objectContaining({
+            stage: "proposal_checked",
+            metadata: expect.objectContaining({
+              qualification: "self_contained",
+            }),
+          }),
+          expect.objectContaining({
+            stage: "question_selected",
+            metadata: expect.objectContaining({ intent: "confirm" }),
+          }),
+          expect.objectContaining({
+            stage: "closure_selected",
+            metadata: expect.objectContaining({
+              reason: "caller_stop",
+              disposition: "incomplete",
+            }),
+          }),
+        ]),
+      );
+      expect(model).toHaveBeenCalledTimes(2);
+      expect(
+        (
+          await second.query(
+            "SELECT id FROM handovr_m1.generation_jobs WHERE project_id=$1 AND interview_id=$2",
+            bind(active),
+          )
+        ).rowCount,
+      ).toBe(2);
+    },
+  );
+
+  it("returns approved and draft claims with their distinct statuses in a replacement snapshot", async () => {
+    const active = await session();
+    const request = await reserve(await admit(active));
+    const analysis = proposal(request.turnId);
+    analysis.newClaims.push({
+      ...analysis.newClaims[0]!,
+      proposalRef: "proposal:scope",
+      type: "fact",
+      statement: "The procedure concerns supplier activation.",
+    });
+    const applied = await discovery.applyTurnChanges(
+      await prepare(request, analysis),
+      request,
+      signal(),
+    );
+    if (!applied.ok) throw new Error("Expected committed knowledge");
+    const [claim, draft] = applied.value.claims;
+    if (!claim || !draft) throw new Error("Expected two claims");
+    await voice.end(active.callSid, "completed", "completed", active);
+    value(await reviewClaim(active, claim, "approve"));
+    const {
+      rows: [job],
+    } = await pool.query<{ id: string }>(
+      "SELECT id FROM handovr_m1.generation_jobs WHERE project_id=$1 AND interview_id=$2 AND status='pending'",
+      bind(active),
+    );
+    if (!job) throw new Error("Missing replacement job");
+    await makeClaimable(job.id);
+    const worker = new PostgresGenerationJobs(second, active);
+    const authority = lease(job.id);
+    value(await worker.claim(authority));
+    const snapshot = value(
+      await worker.loadInput(job.id, authority.leaseToken),
+    );
+    expect(snapshot.claims).toEqual(
+      expect.arrayContaining([
+        expect.objectContaining({ id: claim.id, reviewStatus: "approved" }),
+        expect.objectContaining({ id: draft.id, reviewStatus: "draft" }),
+      ]),
+    );
+    expect(snapshot.generationLimitations).toContain("unapproved_claims");
+  });
+
+  it("rejects missing snapshot dependencies even if a stored payload is corrupted", async () => {
+    const active = await session();
+    await apply(await admit(active));
+    await voice.end(active.callSid, "completed", "completed", active);
+    const id = await readyJob(active);
+    const worker = new PostgresGenerationJobs(second, active);
+    const authority = lease(id);
+    value(await worker.claim(authority));
+    await pool.query(
+      "UPDATE handovr_m1.gaps SET payload = jsonb_set(payload,'{relatedClaimIds,0}',to_jsonb('claim:missing'::text)) WHERE project_id=$1 AND interview_id=$2",
+      bind(active),
+    );
+    expect(await worker.loadInput(id, authority.leaseToken)).toEqual({
+      ok: false,
+      code: "invalid_source",
+    });
+  });
+
+  it("reconciles replacement with late evidence before sealing and fences successive review revisions", async () => {
+    const active = await session();
+    const applied = await apply(await admit(active));
+    const claim = applied.claims[0]!;
+    const event = normalizeRelayEvent(active, 3, at(), {
+      type: "prompt",
+      voicePrompt: "Procurement holds the handoff.",
+      last: true,
+      lang: "en-US",
+    });
+    if (event?.type !== "final_transcript")
+      throw new Error("Expected final evidence");
+    const held = acceptEvidence(active, event);
+    if (!held) throw new Error("Expected a valid evidence receipt");
+    await vi.waitFor(
+      () => expect(Date.now()).toBeGreaterThan(held.receivedAt),
+      { interval: 1, timeout: 150 },
+    );
+    await voice.end(active.callSid, "interrupted", "interruption");
+    const approved = value(await reviewClaim(active, claim, "approve")).claim;
+    const jobs = async () =>
+      (
+        await pool.query<{
+          id: string;
+          status: string;
+          source_sequence: number;
+          source_review_revision: number;
+        }>(
+          "SELECT id,status,source_sequence,source_review_revision FROM handovr_m1.generation_jobs WHERE project_id=$1 AND interview_id=$2 ORDER BY source_review_revision",
+          bind(active),
+        )
+      ).rows;
+    const firstReplacement = (await jobs())[1]!;
+    const worker = new PostgresGenerationJobs(second, active);
+    expect(await worker.claim(lease(firstReplacement.id))).toEqual({
+      ok: false,
+      code: "lease_lost",
+    });
+    expect(
+      await voice.persistAcceptedEvidence(active, [held], () => true),
+    ).toEqual([held.eventId]);
+    expect((await jobs())[1]).toMatchObject({
+      id: firstReplacement.id,
+      source_sequence: firstReplacement.source_sequence + 1,
+    });
+    await voice.end(active.callSid, "completed", "completed");
+    expect(await jobs()).toHaveLength(2);
+    value(await reviewClaim(active, approved, "edit"));
+    expect(
+      (await jobs()).map(({ status, source_review_revision }) => ({
+        status,
+        source_review_revision,
+      })),
+    ).toEqual([
+      { status: "cancelled", source_review_revision: 0 },
+      { status: "cancelled", source_review_revision: 1 },
+      { status: "pending", source_review_revision: 2 },
+    ]);
+    expect((await jobs())[2]?.source_sequence).toBe(
+      firstReplacement.source_sequence + 1,
+    );
+    await voice.withdrawConsent(active, 5);
+    expect((await jobs())[2]?.status).toBe("cancelled");
+    expect(
+      await deleteProject(pool, {
+        projectId: active.projectId,
+        actor: actor(active.projectId),
+        expectedRevision: 0,
+      }),
+    ).toEqual({ ok: true, value: undefined });
+    expect(await jobs()).toEqual([]);
+  });
+
+  it.each(["claim", "complete"] as const)(
+    "serializes a worker %s racing concurrent claim review",
+    async (action) => {
+      const active = await session();
+      const claim = (await apply(await admit(active))).claims[0]!;
+      await voice.end(active.callSid, "completed", "completed", active);
+      const id = await readyJob(active);
+      const worker = new PostgresGenerationJobs(pool, active);
+      const authority = lease(id);
+      if (action === "complete") value(await worker.claim(authority));
+      const artifact = fixtureArtifact(active, claim);
+      const [worked, reviewed] = await Promise.all([
+        action === "claim"
+          ? worker.claim(authority)
+          : worker.complete(completion(id, authority.leaseToken), [artifact]),
+        reviewClaim(active, claim, "approve"),
+      ]);
+      expect(reviewed.ok).toBe(true);
+      const published = action === "complete" && worked.ok;
+      const jobs = (
+        await pool.query(
+          "SELECT status FROM handovr_m1.generation_jobs WHERE project_id=$1 AND interview_id=$2 ORDER BY source_review_revision",
+          bind(active),
+        )
+      ).rows;
+      expect(jobs).toEqual(
+        published
+          ? [{ status: "succeeded" }]
+          : [{ status: "cancelled" }, { status: "pending" }],
+      );
+      if (published) {
+        expect(
+          value(await new PostgresArtifacts(second).find(active, artifact.id))
+            .reviewStatus,
+        ).toBe("stale");
+        expect(await worker.listRegenerationRequirements()).toMatchObject([
+          { review_revision: 1, status: "awaiting_authorization" },
+        ]);
+      } else {
+        expect(await worker.loadInput(id, authority.leaseToken)).toEqual({
+          ok: false,
+          code: "lease_lost",
+        });
+      }
+    },
+  );
+
+  it("rolls back review and preserves a usable lease if creating the replacement fails", async () => {
+    const active = await session();
+    const claim = (await apply(await admit(active))).claims[0]!;
+    await voice.end(active.callSid, "completed", "completed", active);
+    const id = await readyJob(active);
+    const worker = new PostgresGenerationJobs(pool, active);
+    const authority = lease(id);
+    value(await worker.claim(authority));
+    const restore = setupFault(second, (sql) => {
+      if (sql.includes("INSERT INTO handovr_m1.generation_jobs"))
+        throw new Error("Injected replacement error");
+    });
+    try {
+      expect(await reviewClaim(active, claim, "approve")).toEqual({
+        ok: false,
+        code: "persistence_failure",
+      });
+    } finally {
+      restore();
+    }
+    expect(
+      value(await worker.loadInput(id, authority.leaseToken)).claims[0],
+    ).toMatchObject({ id: claim.id, reviewStatus: "draft", revision: 0 });
+    expect(
+      (
+        await pool.query(
+          "SELECT audit FROM handovr_m1.claim_reviews WHERE project_id=$1 AND interview_id=$2",
+          bind(active),
+        )
+      ).rowCount,
+    ).toBe(0);
+  });
+
+  it("records actual model entry separately from cancelled and unknown usage amounts", async () => {
+    const active = await session();
+    const request = await reserve(await admit(active));
+    expect(
+      await discovery.beginInvocation(
+        request,
+        signal(),
+        "scripted-accounting",
+        "business-process-analysis-v3",
+      ),
+    ).toBe(true);
+    expect(
+      (
+        await pool.query(
+          "SELECT invocation_entered_at FROM handovr_m1.discovery_usage WHERE project_id=$1 AND interview_id=$2",
+          bind(active),
+        )
+      ).rows,
+    ).toEqual([{ invocation_entered_at: null }]);
+    const common = {
+      traceId: randomUUID(),
+      projectId: request.projectId,
+      interviewId: request.interviewId,
+      turnId: request.turnId,
+      modelId: "scripted-accounting",
+      promptVersion: "business-process-analysis-v3",
+    };
+    const events = [
+      { ...common, event: "model_requested", invocationCount: 1 },
+      { ...common, event: "model_responded", outcome: "cancelled" },
+    ];
+    await discovery.recordObservation(request, events);
+    const usage = (
+      await pool.query(
+        "SELECT invocation_id,invocation_entered_at,outcome,input_tokens,estimated_micro_usd FROM handovr_m1.discovery_usage WHERE project_id=$1 AND interview_id=$2",
+        bind(active),
+      )
+    ).rows;
+    expect(usage).toMatchObject([
+      {
+        invocation_id: request.reservationToken,
+        invocation_entered_at: expect.any(Date),
+        outcome: "cancelled",
+        input_tokens: null,
+        estimated_micro_usd: null,
+      },
+    ]);
+  });
+
+  it("replaces initial generation atomically when review changes its source", async () => {
+    const active = await session();
+    const change = await apply(await admit(active));
+    const claim = change.claims[0]!;
+    await voice.end(active.callSid, "completed", "completed", active);
+    const reviewer = actor(active.projectId);
+    const result = await new PostgresClaimReview(second).reviewAndInvalidate({
+      projectId: active.projectId,
+      interviewId: active.interviewId,
+      claimId: claim.id,
+      expectedRevision: claim.revision,
+      reviewer,
+      action: {
+        action: "approve",
+        targetId: claim.id,
+        expectedRevision: claim.revision,
+        reviewerId: reviewer.userId,
+        timestamp: at(),
+      },
+    });
+    expect(result.ok).toBe(true);
+    const jobs = await pool.query(
+      "SELECT status, source_review_revision FROM handovr_m1.generation_jobs WHERE project_id=$1 AND interview_id=$2 ORDER BY source_review_revision",
+      bind(active),
+    );
+    expect(jobs.rows).toEqual([
+      { status: "cancelled", source_review_revision: 0 },
+      { status: "pending", source_review_revision: 1 },
+    ]);
+  });
+
+  it("fences artifact admission, audits review, invalidates dependencies and deletes only its scope", async () => {
+    const active = await session();
+    const unrelated = await session();
+    const changes = await apply(await admit(active));
+    const claim = changes.claims[0]!;
+    await voice.end(
+      active.callSid,
+      "completed",
+      "completed",
+      active,
+      undefined,
+      undefined,
+      {
+        reason: "caller_stop",
+        sourceRevision: changes.discovery.revision,
+        completion: {
+          disposition: "incomplete",
+          coverageScore: 15,
+          unresolvedCriticalGapIds: [changes.gaps[0]!.id],
+          unresolvedContradictionIds: [],
+          exhaustedObjectiveKeys: [],
+        },
+      },
+    );
+    const id = await readyJob(active);
+    const worker = new PostgresGenerationJobs(second, active);
+    const authority = lease(id);
+    value(await worker.claim(authority));
+    const source = value(await worker.loadInput(id, authority.leaseToken));
+    expect(source).toMatchObject({
+      completion: { disposition: "incomplete" },
+      terminationReason: "completed",
+      sourceRevision: 1,
+    });
+    expect(source.turns.map((turn) => turn.id)).toEqual(claim.sourceTurnIds);
+    const now = at();
+    const artifact = artifactSchema.parse({
+      id: "artifact:" + randomUUID(),
+      projectId: active.projectId,
+      interviewId: active.interviewId,
+      type: "knowledge_document",
+      version: 1,
+      reviewStatus: "draft",
+      staleness: { stale: false },
+      generation: { generatedAt: now },
+      createdAt: now,
+      updatedAt: now,
+      claimDependencies: [{ claimId: claim.id, claimRevision: claim.revision }],
+      sections: [
+        {
+          content: claim.statement,
+          sourceClaimIds: [claim.id],
+          support: "direct",
+        },
+      ],
+    });
+    const finish = completion(id, authority.leaseToken);
+    expect(
+      await worker.complete(finish, [
+        {
+          ...artifact,
+          claimDependencies: [{ claimId: claim.id, claimRevision: 3 }],
+        },
+      ]),
+    ).toEqual({ ok: false, code: "invalid_state" });
+    expect(
+      value(
+        await measure("job completion", () =>
+          worker.complete(finish, [artifact]),
+        ),
+      ).status,
+    ).toBe("succeeded");
+    expect(
+      value(
+        await measure("job completion", () =>
+          worker.complete(finish, [artifact]),
+        ),
+      ).status,
+    ).toBe("succeeded");
+    expect(
+      await worker.complete(finish, [{ ...artifact, version: 2 }]),
+    ).toEqual({ ok: false, code: "duplicate" });
+    const reviewer = actor(active.projectId);
+    const review = {
+      projectId: active.projectId,
+      interviewId: active.interviewId,
+      claimId: claim.id,
+      expectedRevision: claim.revision,
+      reviewer,
+      action: {
+        action: "edit" as const,
+        targetId: claim.id,
+        reviewerId: reviewer.userId,
+        expectedRevision: claim.revision,
+        timestamp: now,
+        editedValue: { statement: "Finance approves supplier activation." },
+      },
+    };
+    const reviews = new PostgresClaimReview(pool);
+    expect(
+      await reviews.reviewAndInvalidate({
+        ...review,
+        reviewer: actor(unrelated.projectId),
+      }),
+    ).toEqual({ ok: false, code: "scope_mismatch" });
+    expect(value(await reviews.reviewAndInvalidate(review))).toMatchObject({
+      claim: { supersedesClaimId: claim.id, reviewStatus: "draft" },
+      staleArtifactIds: [artifact.id],
+    });
+    expect(await reviews.reviewAndInvalidate(review)).toEqual({
+      ok: false,
+      code: "revision_conflict",
+    });
+    expect(
+      value(await new PostgresArtifacts(second).find(active, artifact.id))
+        .reviewStatus,
+    ).toBe("stale");
+    expect(await worker.listRegenerationRequirements()).toMatchObject([
+      {
+        review_revision: 1,
+        discovery_revision: 1,
+        status: "awaiting_authorization",
+        previous_job_id: id,
+      },
+    ]);
+    expect(
+      (
+        await pool.query(
+          "SELECT audit FROM handovr_m1.claim_reviews WHERE project_id=$1 AND interview_id=$2",
+          bind(active),
+        )
+      ).rowCount,
+    ).toBe(1);
+    expect(
+      await deleteProject(pool, {
+        projectId: unrelated.projectId,
+        expectedRevision: 0,
+        actor: actor(unrelated.projectId),
+      }),
+    ).toEqual({ ok: false, code: "invalid_state" });
+    expect(
+      await deleteProject(pool, {
+        projectId: active.projectId,
+        expectedRevision: 0,
+        actor: reviewer,
+      }),
+    ).toEqual({ ok: true, value: undefined });
+    expect(
+      (
+        await pool.query("SELECT id FROM handovr_m1.projects WHERE id=$1", [
+          unrelated.projectId,
+        ])
+      ).rowCount,
+    ).toBe(1);
+    expect(
+      (
+        await pool.query(
+          "SELECT result FROM handovr_m1.discovery_operations WHERE project_id=$1",
+          [active.projectId],
+        )
+      ).rowCount,
+    ).toBe(0);
+  });
+
+  it("closes a current signed conversation with an unresolved invocation without replaying speech", async () => {
+    // The trigger plants an expired prior owner only on this synthetic fixture.
+    await pool.query(`
+      CREATE FUNCTION handovr_m1.fixture_unresolved() RETURNS trigger LANGUAGE plpgsql AS $$
+      BEGIN
+        IF NEW.role = 'user' AND NEW.body = 'Synthetic unresolved invocation checkpoint.' THEN
+          INSERT INTO handovr_m1.discovery_operations
+            (project_id, interview_id, operation_key, turn_id, session_sid, interview_revision, token, lease_until, invocation_started_at)
+          SELECT NEW.project_id, NEW.interview_id, NEW.event_id, NEW.turn_id, NEW.session_sid, i.revision,
+            gen_random_uuid(), clock_timestamp() - interval '1 second', clock_timestamp() - interval '2 seconds'
+          FROM handovr_m1.interviews i WHERE i.project_id = NEW.project_id AND i.id = NEW.interview_id;
+        END IF;
+        RETURN NEW;
+      END $$;
+      CREATE TRIGGER fixture_unresolved AFTER INSERT ON handovr_m1.turns
+        FOR EACH ROW EXECUTE FUNCTION handovr_m1.fixture_unresolved();
+    `);
+    const { invitation, call, step } = await invite();
+    const model = vi.fn<DiscoveryAnalysisModel["analyzeTurn"]>();
+    const app = await buildApp(
+      {
+        NODE_ENV: "test",
+        LOG_LEVEL: "silent",
+        voice: {
+          ...config,
+          DATABASE_URL: databaseUrl,
+          VOICE_DISCOVERY_MODE: "durable",
+        },
+      },
+      undefined,
+      undefined,
+      { modelId: "scripted-unresolved", analyzeTurn: model },
+    );
+    let socket: WebSocket | undefined;
+    try {
+      await app.listen({ host: "127.0.0.1", port: 0 });
+      const { port } = app.server.address() as AddressInfo;
+      const ws = new WebSocket("ws://127.0.0.1:" + port + "/api/voice/stream", {
+        headers: {
+          "x-twilio-signature": signature(canonicalStreamUrl(origin)),
+        },
+      });
+      socket = ws;
+      const next = async () =>
+        JSON.parse(
+          String(
+            (
+              await once(ws, "message", { signal: AbortSignal.timeout(5000) })
+            )[0],
+          ),
+        ) as unknown;
+      await once(ws, "open", { signal: AbortSignal.timeout(5000) });
+      const opening = next();
+      ws.send(JSON.stringify(setup(call, sid("VX"), step)));
+      expect(await opening).toMatchObject({ type: "text" });
+      const ended = next();
+      ws.send(
+        JSON.stringify({
+          type: "prompt",
+          voicePrompt: "Synthetic unresolved invocation checkpoint.",
+          last: true,
+          lang: "en-US",
+        }),
+      );
+      expect(await ended).toMatchObject({ type: "end" });
+      expect(model).not.toHaveBeenCalled();
+      expect(
+        (
+          await pool.query(
+            "SELECT decision, result, finished_at FROM handovr_m1.discovery_operations WHERE project_id=$1",
+            [invitation.projectId],
+          )
+        ).rows,
+      ).toEqual([{ decision: null, result: null, finished_at: null }]);
+      expect(await readDiscoveryTrace(second, invitation)).toMatchObject([
+        {
+          stage: "operation_recovery",
+          metadata: { recoveryState: "unresolved", invocationCount: 0 },
+        },
+      ]);
+      expect(
+        (
+          await pool.query(
+            "SELECT role FROM handovr_m1.turns WHERE project_id=$1 ORDER BY sequence",
+            [invitation.projectId],
+          )
+        ).rows,
+      ).toEqual([{ role: "assistant" }, { role: "user" }]);
+    } finally {
+      socket?.terminate();
+      await app.close();
+      await pool.query(
+        "DROP TRIGGER fixture_unresolved ON handovr_m1.turns; DROP FUNCTION handovr_m1.fixture_unresolved()",
+      );
+    }
+  });
+
+  it("reports reconciliation unavailable without treating an unknown operation as absent", async () => {
+    const active = await session();
+    const request = await reserve(await admit(active));
+    const restore = setupFault(second, (sql) => {
+      if (sql.includes("FOR SHARE OF c"))
+        throw new Error("Injected reconciliation read failure");
+    });
+    try {
+      expect(await remote.reconcile(request)).toEqual({ kind: "unavailable" });
+    } finally {
+      restore();
+    }
+    expect(await discovery.reconcile(request)).toEqual({ kind: "reserved" });
+  });
+
+  it("runs scripted M2 over a signed local WebSocket through canonical answers and one generation handoff", async () => {
+    const { invitation, call, step } = await invite();
+    const model = vi.fn<DiscoveryAnalysisModel["analyzeTurn"]>(
+      async ({ data }) => ({
+        ok: true,
+        value: proposal(data.currentTurn.id),
+        usage: { inputTokens: 20, outputTokens: 10 },
+      }),
+    );
+    const app = await buildApp(
+      {
+        NODE_ENV: "test",
+        LOG_LEVEL: "silent",
+        voice: {
+          ...config,
+          DATABASE_URL: databaseUrl,
+          VOICE_DISCOVERY_MODE: "durable",
+        },
+      },
+      undefined,
+      undefined,
+      { modelId: "scripted-m3", analyzeTurn: model },
+    );
+    let socket: WebSocket | undefined;
+    try {
+      await app.listen({ host: "127.0.0.1", port: 0 });
+      const { port } = app.server.address() as AddressInfo;
+      socket = new WebSocket("ws://127.0.0.1:" + port + "/api/voice/stream", {
+        headers: {
+          "x-twilio-signature": signature(canonicalStreamUrl(origin)),
+        },
+      });
+      const ws = socket;
+      const next = async () =>
+        JSON.parse(String((await once(ws, "message"))[0])) as unknown;
+      const prompt = (voicePrompt: string) =>
+        ws.send(
+          JSON.stringify({
+            type: "prompt",
+            voicePrompt,
+            last: true,
+            lang: "en-US",
+          }),
+        );
+      await once(ws, "open");
+      const intro = next();
+      ws.send(JSON.stringify(setup(call, sid("VX"), step)));
+      expect(await intro).toMatchObject({ type: "text" });
+      const question = next();
+      prompt(statement);
+      expect(await question).toMatchObject({
+        type: "text",
+        token: expect.stringMatching(/^Does this rule apply as stated/),
+      });
+      const clarification = next();
+      prompt("Yes.");
+      expect(await clarification).toMatchObject({ type: "text" });
+      expect(
+        (
+          await pool.query(
+            "SELECT id FROM handovr_m1.claims WHERE project_id=$1",
+            [invitation.projectId],
+          )
+        ).rowCount,
+      ).toBe(1);
+      const closing = next();
+      prompt("Please stop the interview.");
+      expect(await closing).toMatchObject({
+        type: "text",
+        token: "Understood. Thank you for your time.",
+      });
+      expect(await next()).toMatchObject({ type: "end" });
+      expect(model).toHaveBeenCalledTimes(2);
+      const selected = await pool.query(
+        "SELECT metadata FROM handovr_m1.discovery_events WHERE project_id=$1 AND stage='question_selected' ORDER BY recorded_at LIMIT 1",
+        [invitation.projectId],
+      );
+      expect(selected.rows).toMatchObject([
+        {
+          metadata: { intent: "confirm", attempt: 1, targetCategory: "claim" },
+        },
+      ]);
+      expect(
+        model.mock.calls[1]?.[0].data.currentTurn.precedingQuestion?.delivery,
+      ).toBe("pending");
+      expect(
+        (
+          await pool.query(
+            "SELECT assessment, discovery_reason FROM handovr_m1.discovery_completion WHERE project_id=$1",
+            [invitation.projectId],
+          )
+        ).rows,
+      ).toMatchObject([
+        {
+          discovery_reason: "caller_stop",
+          assessment: { disposition: "incomplete" },
+        },
+      ]);
+      expect(
+        (
+          await pool.query(
+            "SELECT delivery FROM handovr_m1.question_answers WHERE project_id=$1",
+            [invitation.projectId],
+          )
+        ).rows,
+      ).toEqual(Array.from({ length: 3 }, () => ({ delivery: "pending" })));
+      expect(
+        (
+          await pool.query(
+            "SELECT outcome, input_tokens FROM handovr_m1.discovery_usage WHERE project_id=$1",
+            [invitation.projectId],
+          )
+        ).rows,
+      ).toEqual(
+        Array.from({ length: 2 }, () => ({ outcome: "ok", input_tokens: 20 })),
+      );
+      expect(
+        (
+          await app.inject(
+            signedForm("/api/voice/status", {
+              AccountSid: config.TWILIO_ACCOUNT_SID,
+              CallSid: call,
+              CallStatus: "completed",
+              CallDuration: "10",
+            }),
+          )
+        ).statusCode,
+      ).toBe(204);
+      expect(
+        (
+          await second.query(
+            "SELECT id FROM handovr_m1.generation_jobs WHERE project_id=$1",
+            [invitation.projectId],
+          )
+        ).rowCount,
+      ).toBe(1);
+    } finally {
+      socket?.terminate();
+      await app.close();
+    }
+  }, 15000);
+});
