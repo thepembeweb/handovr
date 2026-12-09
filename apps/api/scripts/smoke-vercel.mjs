@@ -42,6 +42,7 @@ if (durableUrl) {
       const claim = context.eligibleClaims[0];
       return Response.json({
         status: "completed",
+        model: request.model,
         output: [
           ...reasoning,
           {
@@ -109,6 +110,7 @@ if (durableUrl) {
     };
     return Response.json({
       status: "completed",
+      model: request.model,
       output: [
         ...reasoning,
         {

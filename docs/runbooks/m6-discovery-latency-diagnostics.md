@@ -64,3 +64,5 @@ Stop after one attempt and reconcile usage without resending when the result is 
 Before another approved telephone window, review the diagnostic and current quote, verify both M1 restore targets and distinct staging scopes, coordinate overlapping active intervals, and prepare meaningful caller-side timing and silence closure. Use the normal release procedure for any separately authorized deployment. [Live acceptance procedure](m6-live-acceptance.md)
 
 Use the recorded LA01 measurement for the legacy comparison. A replacement-model comparison uses the explicit candidate profile, current prices and a new owner authorization. [Model-profile evaluation](m6-model-profile-evaluation.md)
+
+When interpreting the standalone result, read requested identity, `responseAccounting`, provider completion and proposal schema validity separately. Unverified identity or pricing can accompany known token counts. An invalid receipt is a rejected envelope. [R01 accounting policy](../acceptance/M6-B2-R01-provider-identity-and-usage-accounting-integrity.md)

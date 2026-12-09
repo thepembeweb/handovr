@@ -17,7 +17,7 @@ import { zodToJsonSchema } from "zod-to-json-schema";
 import {
   openAiProfileRequestOptions,
   openAiStructuredEnvelope,
-  readOpenAiUsage,
+  readOpenAiResponseAccounting,
 } from "./openai-responses.js";
 
 export const supportedDiscoveryModel = legacyOpenAiModel;
@@ -214,25 +214,23 @@ export function openAiDiscoveryModel(
         } catch {
           return invalidEnvelope();
         }
-        const envelope = recordSchema.safeParse(payload).data;
-        report("response_parsed", {
-          providerCompleted: envelope?.status === "completed",
-        });
-        const usage = readOpenAiUsage(
-          payload,
-          profile,
-          discoveryContextLimits.outputTokens,
-        );
+        const { usage, accounting, acceptsMetadata, providerCompleted } =
+          readOpenAiResponseAccounting(
+            payload,
+            profile,
+            discoveryContextLimits.outputTokens,
+          );
+        report("response_parsed", { providerCompleted });
         const content = readProposalText(payload, profile);
-        const rawUsage = envelope?.usage;
-        if (content === undefined || (rawUsage != null && usage === undefined))
-          return { ...invalidEnvelope(), ...(usage && { usage }) };
+        if (!acceptsMetadata || content === undefined)
+          return { ...invalidEnvelope(), usage, accounting };
         const invalidProposal = () => {
           report("model_diagnostic", { diagnostic: "invalid_proposal" });
           return {
             ok: false as const,
             category: "invalid_output" as const,
             usage,
+            accounting,
           };
         };
         let proposal: unknown;
@@ -246,7 +244,7 @@ export function openAiDiscoveryModel(
         );
         report("proposal_schema_checked");
         return validated.success
-          ? { ok: true, value: validated.data, usage }
+          ? { ok: true, value: validated.data, usage, accounting }
           : invalidProposal();
       } catch {
         if (!isActive()) return aborted();

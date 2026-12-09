@@ -4,6 +4,7 @@ import {
   discoveryModelProfileIdSchema,
   estimateOpenAiMicroUsd,
   legacyDiscoveryProfile,
+  openAiResponseAccountingSchema,
   resolveOpenAiProfile,
 } from "@handovr/contracts";
 import {
@@ -87,6 +88,8 @@ export const discoveryDiagnosticMeasurementsSchema = z
     responseConfirmed: z.boolean(),
     responseCompleted: z.boolean(),
     providerCompleted: z.boolean().nullable(),
+    proposalSchemaValid: z.boolean().nullable(),
+    responseAccounting: openAiResponseAccountingSchema.nullable(),
     durationsMs: z.object({
       submissionToHeaders: elapsed.nullable(),
       bodyTransfer: elapsed.nullable(),
@@ -107,6 +110,7 @@ export const discoveryDiagnosticMeasurementsSchema = z
         })
         .strict(),
       z.object({ state: z.literal("unknown") }).strict(),
+      z.object({ state: z.literal("invalid") }).strict(),
     ]),
     observations: z.array(observationSchema).max(9),
   })
@@ -187,8 +191,10 @@ export function discoveryDiagnosticIdentity(
     runId: randomUUID(),
     sourceSha: sourceShaSchema.safeParse(sourceSha).data ?? null,
     model: profile.modelId,
+    requestedModelId: profile.modelId,
     modelSnapshot: profile.model.snapshot,
     modelProfileId: profile.id,
+    requestedProfileId: profile.id,
     modelProfileVersion: profile.version,
     promptVersion: discoveryPromptVersion,
     scenario: diagnosticScenario,
@@ -354,6 +360,13 @@ export async function runDiscoveryDiagnostic(options: {
     providerCompleted:
       observations.find(({ event }) => event === "response_parsed")
         ?.providerCompleted ?? null,
+    proposalSchemaValid:
+      reported === "invalid_proposal"
+        ? false
+        : result?.ok && outcome === "ok"
+          ? true
+          : null,
+    responseAccounting: result?.accounting ?? null,
     durationsMs: {
       submissionToHeaders: duration("http_submitted", "http_headers"),
       bodyTransfer: duration("http_headers", "http_body_completed"),
@@ -365,7 +378,12 @@ export async function runDiscoveryDiagnostic(options: {
     },
     usage: result?.usage
       ? { state: "known" as const, ...result.usage }
-      : { state: "unknown" as const },
+      : {
+          state:
+            result?.accounting?.usageReceipt === "invalid"
+              ? "invalid"
+              : "unknown",
+        },
     observations,
   });
   return { ...identity, ...measurements };

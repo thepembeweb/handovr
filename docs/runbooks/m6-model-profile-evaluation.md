@@ -30,7 +30,15 @@ This package prepares the live mode. A future owner-approved window requires a c
 
 The live CLI switches are `--execute-live`, `--profile`, `--confirm-owner-approval`, `--confirm-usage-reconciled`, `--remaining-usd` and `--verified-estimate-usd`. Supply the project key through the operator environment only after authorization and reconciliation. Stop when the one request completes or expires. Treat a timeout as potentially billable and reconcile before another independently authorized attempt. Use LA01's existing result for the legacy comparison.
 
+Use the prepared command only after recording explicit owner approval and setting both amounts from the verified preflight.
+
+```powershell
+pnpm --filter @handovr/api discovery:envelope --execute-live --profile openai-6-luna-discovery-v1 --confirm-owner-approval --confirm-usage-reconciled --remaining-usd $verifiedRemainingUsd --verified-estimate-usd $verifiedEstimateUsd
+```
+
 Record run ID, exact SHA, provider model and snapshot availability, profile/version, prompt version, scenario, request settings and bytes, output ceiling, mode, adapter and submission counts, HTTP status, response stages, elapsed and stage durations, outcome, known or unknown usage, estimated cost and zero retries. Keep only the redacted diagnostic result. Body transfer completion and completed provider status are recorded separately. Capture prospective account access as pending until verified. The diagnostic discards provider bodies, reasoning and raw proposal text.
+
+Require an exact `gpt-6-luna` returned identity to pass the model compatibility check. Record `responseAccounting` and `proposalSchemaValid` alongside the requested model and profile. An absent receipt remains unknown. An invalid receipt rejects the envelope. A mismatched, missing or unsafe model identity fails candidate compatibility even when token counts are valid. Unresolved pricing remains unknown, including when a request may have incurred expenditure. [Provider identity and accounting policy](../acceptance/M6-B2-R01-provider-identity-and-usage-accounting-integrity.md)
 
 One successful screen can establish basic operability for the exact fixture. For a later sample, record all completions and failures and report sample size and exclusions. Standalone design objectives are a typical complete response within 1.5 s and a nearest-rank P95 within 3 s. The production discovery deadline stays at 6.5 s. Caller-perceived meaningful adaptive reply targets remain median at most 2 s and nearest-rank P95 at most 4 s. A single observation cannot establish either latency distribution.
 

@@ -297,7 +297,10 @@ export async function generateOneArtifactJob(
       context.value,
       providerWindow,
     );
-    const counts = generationTraceSchema.safeParse(result.usage ?? {});
+    const counts = generationTraceSchema.safeParse({
+      ...result.usage,
+      ...result.accounting,
+    });
     observations = {
       ...observations,
       ...(counts.success ? counts.data : {}),

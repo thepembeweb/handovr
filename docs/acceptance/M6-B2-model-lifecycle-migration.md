@@ -2,6 +2,8 @@
 
 M6-B2 introduces explicit model profiles and prepares a controlled evaluation. Candidate evidence is documentary and scripted. M6-LIVE-001 remains open.
 
+M6-B2-R01 tightened response identity and usage receipt admission and distinguished token counts from estimated cost. [Remediation findings and evidence](M6-B2-R01-provider-identity-and-usage-accounting-integrity.md)
+
 ## Baseline
 
 PR #12 merged at `479aef5345873e87efcf1af8ebecd55bcdd823dc`. The first attempt of post-merge CI #57 failed in `studio-postgres.integration.test.ts:367`. The first artifact dispatch returned `publication_uncertain` where the test expected `succeeded`. This identifies an unconfirmed completion and reconciliation outcome. The original cause of the database commit uncertainty is unknown. The unchanged exact-baseline Studio suite passed locally against disposable PostgreSQL 17, all 12 tests. One rerun of CI #57 on the same SHA passed the full workflow. The baseline contained 607 repository tests, 179 disposable PostgreSQL integrations and zero skips. [Accepted PR](https://github.com/thepembeweb/handovr/pull/12) · [Failed attempt](https://github.com/thepembeweb/handovr/actions/runs/48410149291/attempts/1) · [Passing attempt](https://github.com/thepembeweb/handovr/actions/runs/48410149291/attempts/2)

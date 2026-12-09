@@ -2,6 +2,7 @@ import {
   discoveryModelProfileIdSchema,
   domainIdSchema,
   openAiModelIdSchema,
+  openAiResponseAccountingSchema,
 } from "@handovr/contracts";
 import {
   closureReasonSchema,
@@ -127,6 +128,7 @@ export const observationMetadataSchema = z
     modelProfileId: optional(discoveryModelProfileIdSchema),
     cachedInputTokens: optional(count),
     reasoningTokens: optional(count),
+    ...openAiResponseAccountingSchema.partial().shape,
   })
   .strict();
 
@@ -184,6 +186,11 @@ function redact(
     modelProfileId,
     cachedInputTokens,
     reasoningTokens,
+    returnedModelId,
+    modelIdentity,
+    usageReceipt,
+    usageFailure,
+    pricingAttribution,
   } = event;
   const metadata = observationMetadataSchema.parse({
     outcome,
@@ -213,6 +220,11 @@ function redact(
     modelProfileId,
     cachedInputTokens,
     reasoningTokens,
+    returnedModelId,
+    modelIdentity,
+    usageReceipt,
+    usageFailure,
+    pricingAttribution,
   });
   return { ...envelope.data, index, metadata };
 }

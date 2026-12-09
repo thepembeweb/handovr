@@ -3,6 +3,31 @@ import { z } from "zod";
 export const legacyOpenAiModel = "gpt-4.1-mini-2025-04-14";
 export const openAiModelIdSchema = z.enum([legacyOpenAiModel, "gpt-6-luna"]);
 
+export const openAiResponseAccountingSchema = z
+  .object({
+    returnedModelId: openAiModelIdSchema.optional(),
+    modelIdentity: z.enum(["exact_match", "missing", "mismatch", "invalid"]),
+    usageReceipt: z.enum(["absent", "valid", "invalid"]),
+    usageFailure: z
+      .enum([
+        "invalid_structure",
+        "invalid_token_count",
+        "cached_input_exceeds_total",
+        "cache_writes_exceed_input",
+        "reasoning_exceeds_output",
+        "output_limit_exceeded",
+        "context_limit_exceeded",
+        "inconsistent_total",
+      ])
+      .optional(),
+    pricingAttribution: z.enum(["profile_rates", "unresolved"]),
+  })
+  .strict();
+
+export type OpenAiResponseAccounting = z.infer<
+  typeof openAiResponseAccountingSchema
+>;
+
 const isoDate = z.string().date();
 export const openAiLifecycleSchema = z
   .object({
@@ -45,6 +70,7 @@ const modelSchema = z
         uncachedInputPerMillion: z.number().finite().nonnegative(),
         cachedInputPerMillion: z.number().finite().nonnegative(),
         outputPerMillion: z.number().finite().nonnegative(),
+        standardInputUpTo: z.number().int().positive().optional(),
       })
       .readonly(),
   })
@@ -92,6 +118,7 @@ const openAiModels = {
       uncachedInputPerMillion: 0.1,
       cachedInputPerMillion: 0.01,
       outputPerMillion: 0.5,
+      standardInputUpTo: 272_000,
     },
   }),
 } as const;

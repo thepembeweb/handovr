@@ -2,7 +2,7 @@ import type {
   ArtifactSynthesis,
   GenerationLimitation,
 } from "@handovr/contracts";
-import type { DiscoveryUsage } from "@handovr/discovery/runtime";
+import type { DiscoveryModelAccounting } from "@handovr/discovery/runtime";
 import type { GenerationInput } from "./generation-jobs.js";
 import { unknownDocumentOptions } from "./artifact-unknown.js";
 import {
@@ -42,19 +42,20 @@ export type ArtifactContextLimits = Record<
 >;
 
 export type ArtifactContext = { readonly json: string; readonly bytes: number };
-export type ArtifactModelResult = { usage?: DiscoveryUsage | undefined } & (
-  | { ok: true; proposal: ArtifactSynthesis }
-  | {
-      ok: false;
-      code:
-        | "rate_limit"
-        | "provider_unavailable"
-        | "timeout"
-        | "cancelled"
-        | "invalid_output";
-      responseConfirmed: boolean;
-    }
-);
+export type ArtifactModelResult = DiscoveryModelAccounting &
+  (
+    | { ok: true; proposal: ArtifactSynthesis }
+    | {
+        ok: false;
+        code:
+          | "rate_limit"
+          | "provider_unavailable"
+          | "timeout"
+          | "cancelled"
+          | "invalid_output";
+        responseConfirmed: boolean;
+      }
+  );
 export interface ArtifactGenerationModel {
   readonly modelId: string;
   readonly modelProfileId?: string;

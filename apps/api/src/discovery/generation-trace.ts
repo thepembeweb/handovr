@@ -1,6 +1,7 @@
 import {
   artifactModelProfileIdSchema,
   openAiModelIdSchema,
+  openAiResponseAccountingSchema,
 } from "@handovr/contracts";
 import { z } from "zod";
 import { artifactLimits } from "./artifact-context.js";
@@ -23,6 +24,7 @@ export const generationTraceSchema = z
     estimatedMicroUsd: z.number().min(0).max(1_000_000).optional(),
     modelMs: boundedInteger(artifactLimits.deadlineMs).optional(),
     usage: z.enum(["known", "unknown"]).optional(),
+    ...openAiResponseAccountingSchema.partial().shape,
     validation: z.enum(["passed", "failed"]).optional(),
     artifacts: boundedInteger(6).optional(),
     dependencies: boundedInteger(600).optional(),

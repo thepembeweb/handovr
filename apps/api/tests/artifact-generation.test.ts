@@ -2,6 +2,7 @@ import { Pool, type PoolClient } from "pg";
 import { describe, expect, it, vi } from "vitest";
 import {
   artifactSynthesisSchema,
+  legacyOpenAiModel,
   lunaArtifactProfile,
 } from "@handovr/contracts";
 import {
@@ -51,6 +52,7 @@ const toWire = () => {
 };
 const responseEnvelope = (value: unknown, status = "completed") => ({
   status,
+  model: legacyOpenAiModel,
   output: [
     {
       type: "message",
@@ -353,12 +355,106 @@ describe("M4 artifact preparation", () => {
 });
 
 describe("M4 structured Responses transport", () => {
+  it.each([
+    ["absent receipt", { usage: undefined }, true, "absent", "exact_match"],
+    ["null receipt", { usage: null }, true, "absent", "exact_match"],
+    [
+      "malformed receipt",
+      { usage: { input_tokens: 200, output_tokens: -1 } },
+      false,
+      "invalid",
+      "exact_match",
+    ],
+    ["mismatched model", { model: "gpt-6-luna" }, false, "valid", "mismatch"],
+    [
+      "invalid model",
+      { model: "https://example.invalid/private-fixture" },
+      false,
+      "valid",
+      "invalid",
+    ],
+    ["missing legacy model", { model: undefined }, true, "valid", "missing"],
+  ] as const)(
+    "applies shared provider metadata policy for %s",
+    async (_label, fields, ok, usageReceipt, modelIdentity) => {
+      const transport = vi.fn<typeof fetch>().mockResolvedValue(
+        Response.json({
+          ...responseEnvelope(toWire()),
+          ...fields,
+        }),
+      );
+      const model = openAiArtifactModel({ apiKey: "synthetic" }, transport);
+      const result = await model.generate(
+        context(),
+        new AbortController().signal,
+      );
+      expect(result).toMatchObject({
+        ok,
+        accounting: {
+          usageReceipt,
+          modelIdentity,
+          pricingAttribution: "unresolved",
+        },
+      });
+      if (usageReceipt === "valid")
+        expect(result.usage).toEqual({
+          inputTokens: 200,
+          outputTokens: 100,
+          cachedInputTokens: 100,
+        });
+      else expect(result.usage).toBeUndefined();
+      if (!ok) expect(result).not.toHaveProperty("proposal");
+      expect(transport).toHaveBeenCalledOnce();
+      expect(JSON.stringify(result)).not.toContain("private-fixture");
+    },
+  );
+
+  it.each([
+    ["incomplete response", { status: "incomplete" }],
+    [
+      "invalid proposal JSON",
+      {
+        output: [
+          {
+            type: "message",
+            role: "assistant",
+            content: [{ type: "output_text", text: "{" }],
+          },
+        ],
+      },
+    ],
+    ["invalid proposal schema", responseEnvelope({ invalid: true })],
+  ] as const)("retains priced usage for %s", async (_label, fields) => {
+    const transport = vi.fn<typeof fetch>().mockResolvedValue(
+      Response.json({
+        ...responseEnvelope(toWire()),
+        ...fields,
+      }),
+    );
+    const result = await openAiArtifactModel(
+      { apiKey: "synthetic" },
+      transport,
+    ).generate(context(), new AbortController().signal);
+    expect(result).toMatchObject({
+      ok: false,
+      code: "invalid_output",
+      accounting: {
+        usageReceipt: "valid",
+        modelIdentity: "exact_match",
+        pricingAttribution: "profile_rates",
+      },
+      usage: { inputTokens: 200, outputTokens: 100, estimatedMicroUsd: 210 },
+    });
+    expect(transport).toHaveBeenCalledOnce();
+  });
+
   it("validates the Luna response and prepares the same six evidence-linked artifacts", async () => {
     const privateReasoning = "private reasoning fixture";
     const baseline = responseEnvelope(toWire());
     const transport = vi.fn<typeof fetch>().mockResolvedValue(
       Response.json({
         ...baseline,
+        model: "gpt-6-luna",
         output: [
           {
             type: "reasoning",

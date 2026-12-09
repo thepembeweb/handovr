@@ -9,7 +9,7 @@ import { zodToJsonSchema } from "zod-to-json-schema";
 import {
   openAiProfileRequestOptions,
   openAiStructuredEnvelope,
-  readOpenAiUsage,
+  readOpenAiResponseAccounting,
 } from "./openai-responses.js";
 import {
   artifactInstructions,
@@ -163,14 +163,16 @@ export function openAiArtifactModel(
         const payload = await readBoundedResponse(response);
         if (signal.aborted) return aborted();
         confirmed = true;
-        const accounting = readOpenAiUsage(payload, profile, outputCeiling);
+        const { usage, accounting, acceptsMetadata } =
+          readOpenAiResponseAccounting(payload, profile, outputCeiling);
+        const metadata = { usage, accounting };
         const content = readProposalText(payload, profile);
-        if (content === undefined)
+        if (!acceptsMetadata || content === undefined)
           return {
             ok: false,
             code: "invalid_output",
             responseConfirmed: true,
-            usage: accounting,
+            ...metadata,
           };
         let proposal: unknown;
         try {
@@ -180,7 +182,7 @@ export function openAiArtifactModel(
             ok: false,
             code: "invalid_output",
             responseConfirmed: true,
-            usage: accounting,
+            ...metadata,
           };
         }
         const validated = wireProposal.safeParse(proposal);
@@ -188,13 +190,13 @@ export function openAiArtifactModel(
           ? {
               ok: true,
               proposal: canonicalWire(validated.data),
-              usage: accounting,
+              ...metadata,
             }
           : {
               ok: false,
               code: "invalid_output",
               responseConfirmed: true,
-              usage: accounting,
+              ...metadata,
             };
       } catch (error) {
         if (signal.aborted) return aborted();

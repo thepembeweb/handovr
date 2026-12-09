@@ -11,6 +11,8 @@ import { WebSocket } from "ws";
 import {
   artifactSchema,
   legacyDiscoveryProfile,
+  legacyOpenAiModel,
+  lunaArtifactProfile,
   lunaDiscoveryProfile,
   type AnalyzeTurnResult,
   type KnowledgeClaim,
@@ -32,6 +34,7 @@ import {
 import { buildApp } from "../src/app.js";
 import { createDurableVoiceDiscovery } from "../src/discovery/durable-runtime.js";
 import { openAiDiscoveryModel } from "../src/discovery/model-adapter.js";
+import { openAiArtifactModel } from "../src/discovery/artifact-model-adapter.js";
 import { PostgresGenerationJobs } from "../src/discovery/generation-jobs.js";
 import {
   issueArtifactBatch,
@@ -510,6 +513,114 @@ run("M3 disposable PostgreSQL persistence", () => {
       },
     ]);
   });
+
+  it.each([
+    [
+      "mismatched model",
+      legacyOpenAiModel,
+      30,
+      "invalid_output",
+      "mismatch",
+      "valid",
+      "unresolved",
+    ],
+    [
+      "invalid receipt",
+      "gpt-6-luna",
+      -1,
+      "invalid_output",
+      "exact_match",
+      "invalid",
+      "unresolved",
+    ],
+    [
+      "unsupported evidence",
+      "gpt-6-luna",
+      30,
+      "invalid_evidence",
+      "exact_match",
+      "valid",
+      "profile_rates",
+    ],
+  ] as const)(
+    "persists provider accounting without publishing artifacts for %s",
+    async (
+      kind,
+      model,
+      outputTokens,
+      outcome,
+      modelIdentity,
+      usageReceipt,
+      pricingAttribution,
+    ) => {
+      const { active, candidate, id } = await m4Source();
+      const transport = vi.fn<typeof fetch>(async (_url, init) => {
+        const request = JSON.parse(String(init?.body)) as {
+          input: [{ content: string }];
+        };
+        const json = request.input[0].content;
+        const proposal = m4Proposal({ json, bytes: Buffer.byteLength(json) });
+        const wire = {
+          ...proposal,
+          document: {
+            ...proposal.document,
+            sections: proposal.document.sections.map((section) => ({
+              ...section,
+              uncertainty: null,
+              ...(kind === "unsupported evidence"
+                ? { sourceClaimIds: ["claim:not-in-source"] }
+                : {}),
+            })),
+          },
+        };
+        return Response.json({
+          status: "completed",
+          model,
+          usage: { input_tokens: 80, output_tokens: outputTokens },
+          output: [
+            {
+              type: "message",
+              role: "assistant",
+              content: [{ type: "output_text", text: JSON.stringify(wire) }],
+            },
+          ],
+        });
+      });
+      const adapter = openAiArtifactModel(
+        { apiKey: "synthetic", profile: lunaArtifactProfile },
+        transport,
+      );
+      expect(await generateOneArtifactJob(pool, adapter, candidate)).toEqual({
+        status: "failed",
+      });
+      expect(await m4Artifacts(active)).toEqual([]);
+      expect(transport).toHaveBeenCalledOnce();
+      const [attempt] = await new PostgresGenerationJobs(
+        second,
+        active,
+      ).readExecution(id);
+      expect(attempt?.trace).toMatchObject({
+        model: "gpt-6-luna",
+        modelProfileId: lunaArtifactProfile,
+        returnedModelId: model,
+        modelIdentity,
+        usageReceipt,
+        pricingAttribution,
+        outcome,
+        actualInvocations: 1,
+        providerResponse: "confirmed",
+      });
+      if (usageReceipt === "valid")
+        expect(attempt?.trace).toMatchObject({
+          inputTokens: 80,
+          outputTokens: 30,
+        });
+      else expect(attempt?.trace.inputTokens).toBeUndefined();
+      if (pricingAttribution === "profile_rates")
+        expect(attempt?.trace.estimatedMicroUsd).toBe(23);
+      else expect(attempt?.trace.estimatedMicroUsd).toBeUndefined();
+    },
+  );
 
   it("rejects unknown and historical factual support and leaves actionable failure traces", async () => {
     const { active, claim, candidate, id } = await m4Source();
@@ -3382,6 +3493,7 @@ run("M3 disposable PostgreSQL persistence", () => {
   it.each([
     ["complete", "ok", undefined],
     ["luna", "ok", undefined],
+    ["luna mismatch", "invalid_output", "invalid_envelope"],
     ["headers", "timeout", "model_deadline"],
     ["body", "timeout", "body_deadline"],
     ["envelope", "invalid_output", "invalid_envelope"],
@@ -3394,8 +3506,8 @@ run("M3 disposable PostgreSQL persistence", () => {
     async (kind, outcome, diagnostic) => {
       const active = await session();
       const input = await admit(active);
-      const profile =
-        kind === "luna" ? lunaDiscoveryProfile : legacyDiscoveryProfile;
+      const candidate = kind === "luna" || kind === "luna mismatch";
+      const profile = candidate ? lunaDiscoveryProfile : legacyDiscoveryProfile;
       const cancellation = new AbortController();
       let notifyEntry!: () => void;
       const entered = new Promise<void>((resolve) => {
@@ -3408,8 +3520,9 @@ run("M3 disposable PostgreSQL persistence", () => {
       const envelope = () =>
         Response.json({
           status: "completed",
+          model: kind === "luna" ? "gpt-6-luna" : legacyOpenAiModel,
           output: [
-            ...(kind === "luna" ? [{ type: "reasoning", summary: [] }] : []),
+            ...(candidate ? [{ type: "reasoning", summary: [] }] : []),
             {
               type: "message",
               role: "assistant",
@@ -3428,7 +3541,7 @@ run("M3 disposable PostgreSQL persistence", () => {
           usage: {
             input_tokens: 100,
             output_tokens: 25,
-            ...(kind === "luna" && {
+            ...(candidate && {
               input_tokens_details: { cached_tokens: 20 },
               output_tokens_details: { reasoning_tokens: 3 },
             }),
@@ -3503,7 +3616,7 @@ run("M3 disposable PostgreSQL persistence", () => {
       const stage = (name: string) =>
         trace.find((event) => event.stage === name);
       const usageKnown =
-        kind === "complete" || kind === "proposal" || kind === "luna";
+        kind === "complete" || kind === "proposal" || candidate;
       expect(stage("model_responded")?.metadata).toMatchObject({
         outcome,
         usageKnown,
@@ -3549,16 +3662,22 @@ run("M3 disposable PostgreSQL persistence", () => {
       );
       expect(usage.rows).toMatchObject([
         {
-          model_id: kind === "luna" ? "gpt-6-luna" : "gpt-4.1-mini-2025-04-14",
+          model_id: candidate ? "gpt-6-luna" : legacyOpenAiModel,
           input_tokens: usageKnown ? 100 : null,
           output_tokens: usageKnown ? 25 : null,
         },
       ]);
-      if (kind === "luna") {
-        expect(usage.rows[0]?.estimated_micro_usd).toBeCloseTo(20.7);
+      if (candidate) {
+        if (kind === "luna")
+          expect(usage.rows[0]?.estimated_micro_usd).toBeCloseTo(20.7);
+        else expect(usage.rows[0]?.estimated_micro_usd).toBeNull();
         expect(stage("model_responded")?.metadata).toMatchObject({
           modelId: "gpt-6-luna",
           modelProfileId: lunaDiscoveryProfile,
+          returnedModelId: kind === "luna" ? "gpt-6-luna" : legacyOpenAiModel,
+          modelIdentity: kind === "luna" ? "exact_match" : "mismatch",
+          usageReceipt: "valid",
+          pricingAttribution: kind === "luna" ? "profile_rates" : "unresolved",
           cachedInputTokens: 20,
           reasoningTokens: 3,
         });

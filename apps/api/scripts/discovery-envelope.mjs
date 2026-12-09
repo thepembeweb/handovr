@@ -70,7 +70,11 @@ if (mode === "authorized_live_provider") {
       liveArguments,
     });
     console.log(JSON.stringify(result, null, 2));
-    if (result.outcome !== "ok") process.exitCode = 1;
+    if (
+      result.outcome !== "ok" ||
+      result.responseAccounting?.modelIdentity !== "exact_match"
+    )
+      process.exitCode = 1;
   } finally {
     process.off("SIGINT", interrupt);
     process.off("SIGTERM", interrupt);

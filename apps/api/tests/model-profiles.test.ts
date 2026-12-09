@@ -11,7 +11,7 @@ import {
 import { describe, expect, it, vi } from "vitest";
 import { runDiscoveryDiagnostic } from "../src/discovery/diagnostic.js";
 import { generationTraceSchema } from "../src/discovery/generation-trace.js";
-import { readOpenAiUsage } from "../src/discovery/openai-responses.js";
+import { readOpenAiResponseAccounting } from "../src/discovery/openai-responses.js";
 import {
   openAiDeploymentSchema,
   voiceSettingsSchema,
@@ -145,8 +145,9 @@ describe("OpenAI usage receipts", () => {
 
   it("uses actual model rates, charges cached input once and includes reasoning in output", () => {
     expect(
-      readOpenAiUsage(
+      readOpenAiResponseAccounting(
         {
+          model: profile.modelId,
           usage: {
             input_tokens: 100,
             input_tokens_details: { cached_tokens: 20 },
@@ -156,7 +157,7 @@ describe("OpenAI usage receipts", () => {
         },
         profile,
         2200,
-      ),
+      ).usage,
     ).toEqual({
       inputTokens: 100,
       cachedInputTokens: 20,
@@ -175,10 +176,15 @@ describe("OpenAI usage receipts", () => {
     expect(generationTraceSchema.parse(historical)).toEqual(historical);
   });
 
-  it("keeps missing or impossible receipts unknown", () => {
-    expect(readOpenAiUsage({ usage: null }, profile, 2200)).toBeUndefined();
+  it("distinguishes absent and impossible receipts without inventing usage", () => {
     expect(
-      readOpenAiUsage(
+      readOpenAiResponseAccounting({ usage: null }, profile, 2200),
+    ).toMatchObject({
+      usage: undefined,
+      accounting: { usageReceipt: "absent", pricingAttribution: "unresolved" },
+    });
+    expect(
+      readOpenAiResponseAccounting(
         {
           usage: {
             input_tokens: 1,
@@ -189,7 +195,13 @@ describe("OpenAI usage receipts", () => {
         profile,
         2200,
       ),
-    ).toBeUndefined();
+    ).toMatchObject({
+      usage: undefined,
+      accounting: {
+        usageReceipt: "invalid",
+        usageFailure: "reasoning_exceeds_output",
+      },
+    });
   });
 });
 
