@@ -22,6 +22,8 @@ import {
 } from "./discovery/generation-dispatch.js";
 import type { ArtifactGenerationModel } from "./discovery/artifact-context.js";
 import { openAiArtifactModel } from "./discovery/artifact-model-adapter.js";
+import { addStudio } from "./studio/routes.js";
+import type { Pool } from "pg";
 
 export async function buildApp(
   environmentInput?: Partial<Environment>,
@@ -105,9 +107,11 @@ export async function buildApp(
 
   protectDispatch(app);
   protectDispatch(app, generationDispatchPath, "POST");
+  let voicePool: Pool | undefined;
   if (environment.voice) {
     const options = environment.voice;
     const pool = openVoicePool(options.DATABASE_URL);
+    voicePool = pool;
     const durable = options.VOICE_DISCOVERY_MODE === "durable";
     const generation = options.ARTIFACT_GENERATION_ENABLED === "true";
     if (durable) {
@@ -177,6 +181,33 @@ export async function buildApp(
       );
     }
     app.addHook("onClose", async () => pool.end());
+  }
+
+  if (environment.studio) {
+    const pool = voicePool ?? openVoicePool(environment.studio.DATABASE_URL);
+    try {
+      const ready = await transaction(
+        pool,
+        (client) =>
+          client.query(
+            "SELECT version FROM handovr_m1.migrations WHERE version=7",
+          ),
+        databaseBudget(),
+      );
+      if (!ready.rowCount) throw new Error("Missing migration");
+    } catch {
+      await pool.end();
+      throw new Error("Studio requires PostgreSQL migration 007");
+    }
+    if (!voicePool) app.addHook("onClose", async () => pool.end());
+    addStudio(app, pool, {
+      origin: environment.studio.STUDIO_ORIGIN,
+      secure:
+        environment.NODE_ENV === "production" ||
+        environment.studio.STUDIO_ORIGIN.startsWith("https://"),
+      invitationTtl: environment.studio.INVITATION_TTL_SECONDS,
+      voice: environment.voice,
+    });
   }
 
   return app;

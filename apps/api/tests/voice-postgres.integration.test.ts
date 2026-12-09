@@ -2755,11 +2755,14 @@ run("M1 real PostgreSQL and local WebSocket integration", () => {
       const closed = once(socket, "close");
       socket.send(JSON.stringify({ type: "dtmf", digit: "9" }));
       await closed;
+      // The transport cutoff may close the socket before the async finalizer logs its outcome.
+      await vi.waitFor(() =>
+        expect(log).toHaveBeenCalledWith(
+          expect.objectContaining({ event: "voice_withdrawal_unconfirmed" }),
+        ),
+      );
       expect(frames).toEqual([]);
       expect(withdraw).not.toHaveBeenCalled();
-      expect(log).toHaveBeenCalledWith(
-        expect.objectContaining({ event: "voice_withdrawal_unconfirmed" }),
-      );
       expect((await sendTerminal(app, call)).statusCode).toBe(204);
       expect((await state(call))?.state.status).toBe("completed");
     } finally {

@@ -16,7 +16,7 @@ import {
   type ArtifactRepository,
   type ClaimRepository,
 } from "@handovr/discovery";
-import { transaction } from "../voice/postgres.js";
+import { transaction, VoiceCommitUnconfirmed } from "../voice/postgres.js";
 import { canonicalInterview, type InterviewRow } from "../voice/store.js";
 import {
   databaseBudget,
@@ -189,7 +189,13 @@ export class PostgresClaimReview
         } as const;
       },
       databaseBudget(),
-    ).catch(() => failure("persistence_failure"));
+    ).catch((error: unknown) =>
+      failure(
+        error instanceof VoiceCommitUnconfirmed
+          ? "commit_unconfirmed"
+          : "persistence_failure",
+      ),
+    );
   }
 }
 

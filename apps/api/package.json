@@ -12,7 +12,9 @@
     "lint": "eslint src tests",
     "voice:operator": "node --env-file-if-exists=../../.env --import tsx src/voice/operators.ts",
     "voice:vercel": "node scripts/build-vercel.mjs",
-    "artifacts:evaluate": "node --import tsx tests/artifact-evaluation-cli.ts"
+    "artifacts:evaluate": "node --import tsx tests/artifact-evaluation-cli.ts",
+    "studio:provision": "node --env-file-if-exists=../../.env --import tsx src/studio/provision.ts",
+    "test:e2e": "playwright test"
   },
   "dependencies": {
     "@handovr/contracts": "workspace:*",
@@ -26,6 +28,7 @@
   },
   "devDependencies": {
     "@eslint/js": "9.22.0",
+    "@playwright/test": "1.60.0",
     "@types/node": "22.13.10",
     "@types/pg": "8.23.1",
     "@types/ws": "8.18.2",

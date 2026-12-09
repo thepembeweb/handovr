@@ -16,7 +16,8 @@
     "discovery:evaluate": "pnpm --filter @handovr/discovery evaluate",
     "artifacts:evaluate": "pnpm --filter @handovr/api artifacts:evaluate",
     "format": "prettier --write .",
-    "format:check": "prettier --check ."
+    "format:check": "prettier --check .",
+    "test:e2e": "pnpm --filter @handovr/api test:e2e"
   },
   "devDependencies": {
     "@eslint/js": "9.22.0",

@@ -28,6 +28,7 @@ await cp(join(root, "apps/web/dist"), join(out, "static"), { recursive: true });
 const endpoints = [
   "api/health",
   "api/v1/info",
+  "api/studio",
   "api/internal/voice-dispatch",
   generationDispatchPath.slice(1),
   ...["inbound", "admission", "consent", "status", "end", "stream"].map(
@@ -57,6 +58,28 @@ await writeFile(
   join(out, "config.json"),
   JSON.stringify({
     version: 3,
-    routes: [{ src: "/health", dest: "/api/health" }, { handle: "filesystem" }],
+    routes: [
+      {
+        src: "^/(?:|index\\.html|(?:login|dashboard|projects|interviews|artifacts|review|trace)(?:/.*)?)$",
+        continue: true,
+        headers: {
+          "content-security-policy":
+            "default-src 'self'; script-src 'self'; style-src 'self' 'unsafe-inline'; img-src 'self' data:; base-uri 'none'; frame-ancestors 'none'; object-src 'none'; form-action 'self'",
+          "referrer-policy": "no-referrer",
+          "x-content-type-options": "nosniff",
+        },
+      },
+      { src: "/health", dest: "/api/health" },
+      {
+        src: "^(/api/(?:auth|dashboard|projects|interviews|claims|artifacts)(?:/.*)?)$",
+        dest: "/api/studio?__studio_route=$1",
+      },
+      { handle: "filesystem" },
+      {
+        src: "^/(?:login|dashboard|projects|interviews|artifacts|review|trace)(?:/.*)?$",
+        dest: "/index.html",
+        methods: ["GET", "HEAD"],
+      },
+    ],
   }),
 );
