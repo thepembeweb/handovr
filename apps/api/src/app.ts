@@ -12,10 +12,12 @@ import { openVoicePool } from "./voice/postgres.js";
 import { addVoiceRoutes } from "./voice/routes.js";
 import { addRelaySocket } from "./voice/socket.js";
 import { VoiceStore } from "./voice/store.js";
+import type { CompletedTurnDiscovery } from "./discovery/voice-adapter.js";
 
 export async function buildApp(
   environmentInput?: Partial<Environment>,
   voiceModel?: VoiceModel,
+  localDiscovery?: CompletedTurnDiscovery,
 ): Promise<FastifyInstance> {
   const environment = environmentInput
     ? environmentSchema.parse(environmentInput)
@@ -105,6 +107,7 @@ export async function buildApp(
       options,
       store,
       voiceModel ?? openAiVoiceModel(options),
+      environment.NODE_ENV === "production" ? undefined : localDiscovery,
     );
     addDispatchRoute(app, pool, options.CRON_SECRET);
     app.addHook("onClose", async () => pool.end());

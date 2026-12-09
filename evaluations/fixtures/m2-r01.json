@@ -1,0 +1,296 @@
+{
+  "version": "m2-r01-v1",
+  "scenarios": [
+    {
+      "id": "eval-r01-001",
+      "group": "remediation",
+      "objective": "Document how Finance handles payment approvals.",
+      "turns": [
+        {
+          "answer": "Finance stops payments when approval expires.",
+          "outcome": "continue",
+          "intents": ["explore_dimension"],
+          "modelInvocations": 1,
+          "target": "dimension:activities"
+        },
+        {
+          "answer": "Finance checks the invoice, but please finish this interview.",
+          "outcome": "close",
+          "reason": "caller_stop",
+          "modelInvocations": 0,
+          "completeness": "incomplete",
+          "coverage": 0
+        }
+      ],
+      "claims": [],
+      "gaps": [],
+      "contradictions": [],
+      "assessments": {}
+    },
+    {
+      "id": "eval-r01-002",
+      "group": "remediation",
+      "objective": "Document supplier approval responsibilities.",
+      "turns": [
+        {
+          "answer": "Yes, always.",
+          "outcome": "continue",
+          "intents": ["explore_dimension"],
+          "preceding": {
+            "text": "Does Finance approve emergency suppliers?",
+            "delivery": "confirmed_delivered"
+          }
+        },
+        {
+          "answer": "Yes, always.",
+          "outcome": "continue",
+          "intents": ["explore_dimension"],
+          "preceding": {
+            "text": "Does Procurement approve new vendors?",
+            "delivery": "confirmed_delivered"
+          }
+        },
+        {
+          "answer": "Yes, always.",
+          "outcome": "continue",
+          "intents": ["clarify"],
+          "preceding": {
+            "text": "Does the manager approve these exceptions?",
+            "interrupted": true
+          },
+          "target": "clarify:turn:synthetic-3"
+        }
+      ],
+      "claims": [
+        ["business_rule", "Finance always approves emergency suppliers.", 1],
+        ["business_rule", "Procurement always approves new vendors.", 2]
+      ],
+      "gaps": [],
+      "contradictions": [],
+      "assessments": {}
+    },
+    {
+      "id": "eval-r01-003",
+      "group": "remediation",
+      "objective": "Document a generic intake process.",
+      "turns": [
+        {
+          "answer": "It depends on the day.",
+          "outcome": "continue",
+          "intents": ["clarify"],
+          "target": "clarify:turn:synthetic-1",
+          "attempt": 1
+        },
+        {
+          "answer": "The circumstances matter.",
+          "outcome": "continue",
+          "intents": ["clarify"],
+          "target": "clarify:turn:synthetic-1",
+          "attempt": 2
+        },
+        {
+          "answer": "It could go either way.",
+          "outcome": "continue",
+          "intents": ["explore_dimension"],
+          "target": "dimension:activities",
+          "attempt": 1
+        },
+        {
+          "answer": "Some steps vary by form.",
+          "outcome": "continue",
+          "intents": ["clarify"],
+          "target": "clarify:turn:synthetic-4",
+          "attempt": 1
+        }
+      ],
+      "claims": [],
+      "gaps": [],
+      "contradictions": [],
+      "assessments": {}
+    },
+    {
+      "id": "eval-r01-004",
+      "group": "remediation",
+      "objective": "Document who checks authorization expiry.",
+      "turns": [
+        {
+          "answer": "An expiry check is required.",
+          "outcome": "continue",
+          "intents": ["resolve_gap"],
+          "target": "gap:synthetic-1",
+          "attempt": 1
+        },
+        {
+          "answer": "Responsibility depends on the branch.",
+          "outcome": "continue",
+          "intents": ["resolve_gap"],
+          "target": "gap:synthetic-1",
+          "attempt": 2,
+          "wordingIncludes": ["what determines which role handles it"]
+        },
+        {
+          "answer": "I’m not sure.",
+          "outcome": "continue",
+          "intents": ["explore_dimension"],
+          "target": "dimension:activities",
+          "attempt": 1
+        }
+      ],
+      "claims": [],
+      "gaps": [
+        ["ownership", "The owner of expiry verification is unknown.", "open"]
+      ],
+      "contradictions": [],
+      "assessments": {}
+    },
+    {
+      "id": "eval-r01-005",
+      "group": "remediation",
+      "objective": "Document the duration of emergency approval.",
+      "turns": [
+        {
+          "answer": "Emergency approval expires after 30 days.",
+          "outcome": "continue",
+          "intents": ["explore_dimension"],
+          "target": "dimension:activities"
+        },
+        {
+          "answer": "Emergency approval expires after 60 days.",
+          "outcome": "continue",
+          "intents": ["investigate_contradiction"],
+          "target": "contradiction:synthetic-3",
+          "wordingIncludes": ["Emergency approval", "30 days", "60 days"]
+        }
+      ],
+      "claims": [
+        ["constraint", "Emergency approval expires after 30 days.", 1],
+        ["constraint", "Emergency approval expires after 60 days.", 2]
+      ],
+      "gaps": [],
+      "contradictions": [
+        [
+          "Emergency approval expires after 30 days.",
+          "Emergency approval expires after 60 days."
+        ]
+      ],
+      "assessments": {}
+    },
+    {
+      "id": "eval-r01-006",
+      "group": "remediation",
+      "objective": "Document an approval condition.",
+      "turns": [
+        {
+          "answer": "Emergency approval expires after 30 days.",
+          "outcome": "failure",
+          "reason": "commit_unconfirmed",
+          "modelInvocations": 1
+        }
+      ],
+      "claims": [],
+      "gaps": [],
+      "contradictions": [],
+      "assessments": {},
+      "fault": "commit_unconfirmed"
+    },
+    {
+      "id": "eval-r01-007",
+      "group": "remediation",
+      "objective": "Document an emergency authorization process with remaining verification questions.",
+      "turns": [
+        {
+          "answer": "Emergency approval expires after 30 days.",
+          "outcome": "continue",
+          "intents": ["resolve_gap"],
+          "target": "gap:synthetic-2",
+          "attempt": 1,
+          "coverage": 85
+        },
+        {
+          "answer": "Emergency approval expires after 60 days.",
+          "outcome": "continue",
+          "intents": ["investigate_contradiction"],
+          "target": "contradiction:synthetic-4",
+          "attempt": 1
+        },
+        {
+          "answer": "The teams follow different guidance.",
+          "outcome": "continue",
+          "intents": ["investigate_contradiction"],
+          "target": "contradiction:synthetic-4",
+          "attempt": 2
+        },
+        {
+          "answer": "People rely on their local process.",
+          "outcome": "continue",
+          "intents": ["investigate_contradiction"],
+          "target": "contradiction:synthetic-4",
+          "attempt": 3
+        },
+        {
+          "answer": "Both printed instructions are still in use.",
+          "outcome": "continue",
+          "intents": ["resolve_gap"],
+          "target": "gap:synthetic-2",
+          "attempt": 2
+        },
+        {
+          "answer": "Responsibility depends on the branch.",
+          "outcome": "continue",
+          "intents": ["resolve_gap"],
+          "target": "gap:synthetic-2",
+          "attempt": 3
+        },
+        {
+          "answer": "Responsibility sometimes varies by shift.",
+          "outcome": "continue",
+          "intents": ["explore_dimension"],
+          "target": "dimension:activities",
+          "attempt": 1
+        },
+        {
+          "answer": "The policy does not identify a verification owner.",
+          "outcome": "continue",
+          "intents": ["explore_dimension"],
+          "target": "dimension:activities",
+          "attempt": 2
+        },
+        {
+          "answer": "The steps vary by location.",
+          "outcome": "close",
+          "reason": "questions_exhausted",
+          "coverage": 85,
+          "completeness": "incomplete",
+          "unresolvedCriticalGaps": 1,
+          "unresolvedContradictions": 1
+        }
+      ],
+      "claims": [
+        ["constraint", "Emergency approval expires after 30 days.", 1],
+        ["constraint", "Emergency approval expires after 60 days.", 2]
+      ],
+      "gaps": [
+        ["ownership", "The owner of expiry verification is unknown.", "open"]
+      ],
+      "contradictions": [
+        [
+          "Emergency approval expires after 30 days.",
+          "Emergency approval expires after 60 days."
+        ]
+      ],
+      "assessments": {
+        "purpose": "addressed",
+        "trigger": "addressed",
+        "inputs": "addressed",
+        "outputs": "addressed",
+        "actors": "addressed",
+        "decisions": "addressed",
+        "rules": "addressed",
+        "exceptions": "addressed",
+        "dependencies": "addressed",
+        "controls": "addressed",
+        "ownership": "addressed"
+      }
+    }
+  ]
+}

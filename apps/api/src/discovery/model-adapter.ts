@@ -1,0 +1,171 @@
+import { analyzeTurnResultSchema } from "@handovr/contracts";
+import {
+  discoveryContextLimits,
+  discoveryInstructions,
+  type DiscoveryAnalysisModel,
+} from "@handovr/discovery/runtime";
+import { z } from "zod";
+import { zodToJsonSchema } from "zod-to-json-schema";
+
+export const supportedDiscoveryModel = "gpt-4.1-mini-2025-04-14";
+
+const wireSchema = zodToJsonSchema(analyzeTurnResultSchema, {
+  target: "openAi",
+  $refStrategy: "none",
+});
+delete wireSchema.$schema;
+
+const usageSchema = z.object({
+  input_tokens: z.number().int().nonnegative(),
+  output_tokens: z
+    .number()
+    .int()
+    .min(1)
+    .max(discoveryContextLimits.outputTokens),
+  input_tokens_details: z
+    .object({
+      cached_tokens: z.number().int().nonnegative(),
+    })
+    .optional(),
+});
+const responseSchema = z.object({
+  status: z.literal("completed"),
+  output: z.tuple([
+    z.object({
+      type: z.literal("message"),
+      role: z.literal("assistant"),
+      content: z.tuple([
+        z.object({
+          type: z.literal("output_text"),
+          text: z
+            .string()
+            .min(1)
+            .max(discoveryContextLimits.outputTokens * 12),
+        }),
+      ]),
+    }),
+  ]),
+  usage: usageSchema.optional(),
+});
+const recordSchema = z.record(z.unknown());
+
+// OpenAI strict output requires optional fields to be nullable and present on
+// the wire. Restore their canonical omitted form without stripping extra keys.
+function canonicalProposal(value: unknown): unknown {
+  const parsed = recordSchema.safeParse(value);
+  if (!parsed.success) return value;
+  const record = parsed.data;
+  if (record.callerIntent === null) delete record.callerIntent;
+  for (const [name, field] of [
+    ["newClaims", "uncertainty"],
+    ["coverageUpdates", "reason"],
+  ] as const) {
+    const list = record[name];
+    if (!Array.isArray(list)) continue;
+    record[name] = list.map((item: unknown) => {
+      const props = recordSchema.safeParse(item);
+      if (!props.success || props.data[field] !== null) return item;
+      delete props.data[field];
+      return props.data;
+    });
+  }
+  return record;
+}
+
+export function openAiDiscoveryModel(
+  settings: { apiKey: string; model?: string; timeoutMs: number },
+  transport: typeof fetch = fetch,
+): DiscoveryAnalysisModel {
+  const modelId = settings.model ?? supportedDiscoveryModel;
+  return {
+    modelId,
+    async analyzeTurn(context, cancellation) {
+      const timeout = AbortSignal.timeout(settings.timeoutMs);
+      const signal = AbortSignal.any([cancellation, timeout]);
+      const aborted = () => ({
+        ok: false as const,
+        category: cancellation.aborted
+          ? ("cancelled" as const)
+          : ("timeout" as const),
+      });
+      if (signal.aborted) return aborted();
+      try {
+        const response = await transport(
+          "https://api.openai.com/v1/responses",
+          {
+            method: "POST",
+            headers: {
+              authorization: "Bearer " + settings.apiKey,
+              "content-type": "application/json",
+            },
+            redirect: "error",
+            signal,
+            body: JSON.stringify({
+              model: modelId,
+              instructions: discoveryInstructions,
+              input: [{ role: "user", content: JSON.stringify(context.data) }],
+              text: {
+                format: {
+                  type: "json_schema",
+                  name: "analyze_turn",
+                  strict: true,
+                  schema: wireSchema,
+                },
+              },
+              max_output_tokens: discoveryContextLimits.outputTokens,
+              store: false,
+              tools: [],
+            }),
+          },
+        );
+        if (signal.aborted) return aborted();
+        if (!response.ok) {
+          await response.body?.cancel().catch(() => undefined);
+          return {
+            ok: false,
+            category:
+              response.status === 429 ? "rate_limit" : "provider_unavailable",
+          };
+        }
+        const payload: unknown = await response.json().catch(() => undefined);
+        if (signal.aborted) return aborted();
+        const parsed = responseSchema.safeParse(payload);
+        if (!parsed.success) return { ok: false, category: "invalid_output" };
+        const counts = parsed.data.usage;
+        const cached = Math.min(
+          counts?.input_tokens ?? 0,
+          counts?.input_tokens_details?.cached_tokens ?? 0,
+        );
+        const usage = counts && {
+          inputTokens: counts.input_tokens,
+          outputTokens: counts.output_tokens,
+          ...(modelId === supportedDiscoveryModel
+            ? {
+                estimatedMicroUsd:
+                  (counts.input_tokens - cached) * 0.4 +
+                  cached * 0.1 +
+                  counts.output_tokens * 1.6,
+              }
+            : {}),
+        };
+        const content = parsed.data.output[0].content[0].text;
+        let proposal: unknown;
+        try {
+          proposal = JSON.parse(content);
+        } catch {
+          return { ok: false, category: "invalid_output", usage };
+        }
+        const validated = analyzeTurnResultSchema.safeParse(
+          canonicalProposal(proposal),
+        );
+        return validated.success
+          ? { ok: true, value: validated.data, usage }
+          : { ok: false, category: "invalid_output", usage };
+      } catch {
+        return signal.aborted
+          ? aborted()
+          : { ok: false, category: "provider_unavailable" };
+      }
+    },
+  };
+}

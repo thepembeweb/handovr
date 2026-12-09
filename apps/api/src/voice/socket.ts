@@ -9,6 +9,18 @@ import {
   type AcceptedEvidence,
 } from "./evidence.js";
 import type { VoiceModel } from "./model.js";
+import type { CompletedTurnDiscovery } from "../discovery/voice-adapter.js";
+import {
+  assessCallerIntent,
+  callerClosingSpeech,
+  discoveryContextLimits,
+  minimumCallerControlMs,
+  unknownAnswer,
+  type DiscoveryOutcome,
+  type DiscoveryQuestion,
+  type QuestionAnswerLink,
+  type QuestionContext,
+} from "@handovr/discovery/runtime";
 import {
   normalizeRelayEvent,
   relayEventSchema,
@@ -38,6 +50,7 @@ const closeReason = {
   timeout: ["completed", "timeout"],
   silence: ["completed", "completed"],
   budget: ["completed", "completed"],
+  discovery: ["completed", "completed"],
   withdraw: ["cancelled", "cancelled"],
   error: ["failed", "provider_error"],
   shutdown: ["interrupted", "interruption"],
@@ -75,6 +88,11 @@ class RelayConnection {
   private lastOutput?: string;
   private utterances: string[] = [];
   private modelRequests = 0;
+  private discoveryFailures = 0;
+  private readonly discoveryQuestions: DiscoveryQuestion[] = [];
+  private recentExchanges: QuestionAnswerLink[] = [];
+  private lastQuestion: QuestionContext | undefined;
+  private callerStopping = false;
   private authenticating = setTimeout(() => {
     this.trace("voice_setup_timeout");
     this.finish("error");
@@ -91,6 +109,7 @@ class RelayConnection {
     private readonly model: VoiceModel,
     private readonly log: FastifyBaseLogger,
     private readonly upgradedAt: number,
+    private readonly discovery?: CompletedTurnDiscovery,
   ) {
     socket.on("message", (data, binary) => this.receive(data, binary));
     socket.on("error", () => this.finish("error"));
@@ -159,7 +178,7 @@ class RelayConnection {
       this.finish("withdraw");
       return;
     }
-    if (this.phase === "closing") return;
+    if (this.phase === "closing" || this.callerStopping) return;
     if (performance.now() >= this.liveDeadline) {
       this.finish("timeout");
       return;
@@ -196,11 +215,19 @@ class RelayConnection {
         this.provisional.set(sequence, { event, arrival });
       else if (this.binding)
         this.capture(this.binding, sequence, event, arrival);
+      const precedingQuestion = this.lastQuestion;
+      this.lastQuestion = undefined;
       const epoch = this.invalidate();
       this.enqueue(async () => {
         const receipt = this.receipts.get(sequence);
         if (this.phase === "active" && this.binding && receipt)
-          await this.handleEvidence(this.binding, receipt, arrival, epoch);
+          await this.handleEvidence(
+            this.binding,
+            receipt,
+            arrival,
+            epoch,
+            precedingQuestion,
+          );
       });
       return;
     }
@@ -212,6 +239,8 @@ class RelayConnection {
     if (event.type === "interrupt" && this.phase === "active" && this.binding) {
       const session = this.binding;
       const interrupted = this.lastOutput;
+      if (this.lastQuestion)
+        this.lastQuestion = { ...this.lastQuestion, interrupted: true };
       this.invalidate();
       this.enqueue(async () => {
         if (this.phase !== "active") return;
@@ -315,7 +344,20 @@ class RelayConnection {
           count: rejected,
         });
       this.resetSilence();
-      await this.speak(session, sequence, this.epoch, introduction);
+      await this.speak(
+        session,
+        sequence,
+        this.epoch,
+        introduction,
+        undefined,
+        this.discovery
+          ? {
+              intent: "explore_dimension",
+              key: "opening:process",
+              speech: introduction,
+            }
+          : undefined,
+      );
     } catch (error) {
       if (error instanceof UnconfirmedSetup) {
         // A staged attempt is only a cleanup target. The store checks its persisted trace.
@@ -385,6 +427,7 @@ class RelayConnection {
     receipt: AcceptedEvidence,
     arrival: number,
     epoch: number,
+    precedingQuestion?: QuestionContext,
   ) {
     this.resetSilence();
     const persisted = await this.repository.persistAcceptedEvidence(
@@ -399,16 +442,56 @@ class RelayConnection {
     this.trace("voice_sme_turn", { sequence });
     if (this.phase !== "active") return;
     this.utterances = [...this.utterances.slice(-3), text];
+    let callerControl = false;
+    if (this.discovery) {
+      const asked = precedingQuestion?.question;
+      const attemptIndex = asked ? this.discoveryQuestions.indexOf(asked) : -1;
+      if (
+        asked &&
+        attemptIndex >= 0 &&
+        precedingQuestion?.delivery === "pending" &&
+        !precedingQuestion.interrupted
+      )
+        this.discoveryQuestions[attemptIndex] = {
+          ...asked,
+          answer: unknownAnswer(text) ? "unknown" : "answered",
+        };
+      if (this.callerStopping || this.withdrawalSequence !== undefined) return;
+      const direction = assessCallerIntent(text, precedingQuestion);
+      callerControl = direction !== "continue";
+      if (direction === "stop") {
+        // This decision comes from an admitted final transcript. A later prompt
+        // may have superseded its generation but cannot revoke the stop.
+        const stoppingEpoch = this.invalidate();
+        this.callerStopping = true;
+        await this.closeOnCallerStop(
+          session,
+          receipt,
+          stoppingEpoch,
+          precedingQuestion,
+        );
+        return;
+      }
+    }
     if (!this.current(epoch)) return;
-    if (this.modelRequests >= this.options.VOICE_MAX_MODEL_REQUESTS) {
+    if (
+      !this.discovery &&
+      this.modelRequests >= this.options.VOICE_MAX_MODEL_REQUESTS
+    ) {
       this.finish("budget");
       return;
     }
-    void this.answer(session, sequence, arrival, epoch, this.utterances).catch(
-      () => {
-        if (this.current(epoch)) this.finish("error");
-      },
-    );
+    void this.answer(
+      session,
+      receipt,
+      arrival,
+      epoch,
+      this.utterances,
+      precedingQuestion,
+      callerControl,
+    ).catch(() => {
+      if (this.current(epoch)) this.finish("error");
+    });
   }
 
   private resetSilence() {
@@ -430,21 +513,66 @@ class RelayConnection {
 
   private async answer(
     session: Session,
-    sequence: number,
+    { sequence, eventId }: AcceptedEvidence,
     arrival: number,
     epoch: number,
     utterances: readonly string[],
+    precedingQuestion?: QuestionContext,
+    callerControl = false,
   ) {
-    if (!this.canStartModel(epoch)) return;
+    const eligible = () =>
+      this.current(epoch) && (callerControl || this.canStartModel(epoch));
+    if (!eligible()) return;
     if (!(await this.repository.isLive(session, this.activeBudget()))) {
       if (this.current(epoch)) this.finishAuthorityLoss(session);
       return;
     }
-    if (!this.canStartModel(epoch)) return;
+    if (!eligible()) return;
 
     const generation: Generation = { controller: new AbortController() };
     this.generation = generation;
     this.watchEligibility(session, generation);
+    const requestsRemaining =
+      this.options.VOICE_MAX_MODEL_REQUESTS - this.modelRequests;
+    const releaseGeneration = () => {
+      clearTimeout(generation.timer);
+      if (this.generation === generation) this.generation = undefined;
+      generation.controller.abort();
+    };
+    if (this.discovery) {
+      if (!callerControl && requestsRemaining > 0) this.modelRequests++;
+      const outcome: DiscoveryOutcome = await this.discovery(
+        { session, eventId },
+        {
+          signal: generation.controller.signal,
+          questions: [...this.discoveryQuestions],
+          requestsRemaining: callerControl ? 0 : requestsRemaining,
+          consecutiveFailures: this.discoveryFailures,
+          precedingQuestion,
+          recentExchanges: this.recentExchanges,
+          modelWindowAvailable: () => this.canStartModel(epoch),
+          controlWindowAvailable: () =>
+            this.current(epoch) &&
+            remainingMs({ at: this.liveDeadline }) >= minimumCallerControlMs,
+          onResolvedTurn: (turnId) => {
+            if (precedingQuestion && this.current(epoch))
+              this.recentExchanges = [
+                ...this.recentExchanges.slice(
+                  -(discoveryContextLimits.recentTurns - 1),
+                ),
+                { answerTurnId: turnId, preceding: precedingQuestion },
+              ];
+          },
+        },
+      )
+        .catch(() => ({
+          kind: "failure" as const,
+          reason: "commit_unconfirmed" as const,
+        }))
+        .finally(releaseGeneration);
+      await this.respondToDiscovery(session, sequence, epoch, outcome);
+      return;
+    }
     this.modelRequests++;
     const started = Date.now();
     this.trace("voice_model_start", {
@@ -455,11 +583,7 @@ class RelayConnection {
     const result = await this.model(
       utterances,
       generation.controller.signal,
-    ).finally(() => {
-      clearTimeout(generation.timer);
-      if (this.generation === generation) this.generation = undefined;
-      generation.controller.abort();
-    });
+    ).finally(releaseGeneration);
     const responseAt = Date.now();
     if (result.ok) {
       const { inputTokens, outputTokens, estimatedMicroUsd } = result;
@@ -481,6 +605,194 @@ class RelayConnection {
       result.ok ? result.speech : fallback,
       responseAt,
     );
+  }
+
+  private async respondToDiscovery(
+    session: Session,
+    sequence: number,
+    epoch: number,
+    outcome: DiscoveryOutcome,
+  ) {
+    if (!this.current(epoch)) return;
+    this.trace("voice_discovery_outcome", {
+      sequence,
+      outcome: outcome.kind,
+      ...("reason" in outcome ? { reason: outcome.reason } : {}),
+      ...("completion" in outcome && outcome.completion
+        ? {
+            disposition: outcome.completion.disposition,
+            ...(outcome.completion.coverageScore === undefined
+              ? {}
+              : { coverage: outcome.completion.coverageScore }),
+            unresolvedCriticalGaps:
+              outcome.completion.unresolvedCriticalGapIds.length,
+            unresolvedContradictions:
+              outcome.completion.unresolvedContradictionIds.length,
+          }
+        : {}),
+    });
+    let question: DiscoveryQuestion;
+    switch (outcome.kind) {
+      case "cancelled":
+      case "replay":
+        // A cancelled generation and an already-applied replay own no speech.
+        return;
+      case "close":
+        if (outcome.reason === "caller_stop") this.callerStopping = true;
+        await this.closeDiscovery(
+          session,
+          sequence,
+          epoch,
+          outcome.reason === "duration_expired" ? "timeout" : "discovery",
+          outcome.speech ??
+            (outcome.reason === "request_budget"
+              ? "Thank you for your time. We need to finish here."
+              : undefined),
+        );
+        return;
+      case "failure":
+        this.discoveryFailures++;
+        switch (outcome.reason) {
+          case "consent_withdrawn":
+            this.finish("withdraw");
+            return;
+          case "authority_lost":
+          case "consent_required":
+          case "lifecycle_closed":
+            this.finishAuthorityLoss(session);
+            return;
+          case "revision_conflict":
+          case "scope_conflict":
+          case "persistence_failure":
+          case "commit_unconfirmed":
+          case "configuration_error":
+          case "timeout":
+          case "rate_limit":
+          case "provider_unavailable":
+          case "invalid_output":
+          case "invalid_evidence":
+          case "invalid_claim_reference":
+          case "context_budget":
+            if (!outcome.question || outcome.close) {
+              await this.closeDiscovery(
+                session,
+                sequence,
+                epoch,
+                "discovery",
+                "I’m having trouble continuing the interview. We’ll finish here for now.",
+              );
+              return;
+            }
+            question = outcome.question;
+        }
+        break;
+      case "continue":
+      case "clarify_intent":
+      case "resume_discovery":
+        if (outcome.kind === "continue") this.discoveryFailures = 0;
+        question = outcome.question;
+        break;
+    }
+    if (
+      (outcome.kind === "clarify_intent" ||
+        outcome.kind === "resume_discovery") &&
+      remainingMs({ at: this.liveDeadline }) < minimumCallerControlMs
+    ) {
+      this.finish("timeout");
+      return;
+    }
+    const sent = await this.speak(
+      session,
+      sequence,
+      epoch,
+      question.speech,
+      Date.now(),
+      question,
+    );
+    if (!sent && this.current(epoch)) this.finishAuthorityLoss(session);
+  }
+
+  private async closeOnCallerStop(
+    session: Session,
+    { sequence, eventId }: AcceptedEvidence,
+    epoch: number,
+    precedingQuestion?: QuestionContext,
+  ) {
+    // Synchronize the already-admitted evidence with the discovery adapter
+    // when there is room for a bounded authority lookup. Closing does not
+    // depend on that adapter's timing or on an available model request.
+    if (this.discovery && remainingMs({ at: this.liveDeadline }) > 500) {
+      const controller = new AbortController();
+      const signal = AbortSignal.any([
+        controller.signal,
+        AbortSignal.timeout(250),
+      ]);
+      const generation = { controller };
+      this.generation = generation;
+      let outcome: DiscoveryOutcome | undefined;
+      try {
+        outcome = await Promise.race([
+          this.discovery(
+            { session, eventId },
+            {
+              signal,
+              questions: this.discoveryQuestions,
+              precedingQuestion,
+              requestsRemaining: 0,
+              consecutiveFailures: this.discoveryFailures,
+            },
+          ),
+          new Promise<undefined>((resolve) =>
+            signal.addEventListener("abort", () => resolve(undefined), {
+              once: true,
+            }),
+          ),
+        ]);
+      } catch {
+        // The transport may still close using the durably accepted transcript.
+      } finally {
+        if (this.generation === generation) this.generation = undefined;
+        controller.abort();
+      }
+      if (
+        (outcome?.kind === "close" && outcome.reason === "caller_stop") ||
+        (outcome?.kind === "failure" &&
+          [
+            "authority_lost",
+            "consent_withdrawn",
+            "consent_required",
+            "lifecycle_closed",
+          ].includes(outcome.reason))
+      ) {
+        await this.respondToDiscovery(session, sequence, epoch, outcome);
+        return;
+      }
+    }
+    if (!this.current(epoch)) return;
+    this.trace("voice_discovery_outcome", {
+      sequence,
+      outcome: "close",
+      reason: "caller_stop",
+    });
+    await this.closeDiscovery(
+      session,
+      sequence,
+      epoch,
+      "discovery",
+      callerClosingSpeech,
+    );
+  }
+
+  private async closeDiscovery(
+    session: Session,
+    sequence: number,
+    epoch: number,
+    reason: "timeout" | "discovery",
+    speech?: string,
+  ) {
+    if (speech && remainingMs({ at: this.liveDeadline }) >= minimumWriteMs)
+      await this.speak(session, sequence, epoch, speech);
+    if (this.current(epoch)) this.finish(reason);
   }
 
   private canStartModel(epoch: number) {
@@ -536,9 +848,17 @@ class RelayConnection {
     epoch: number,
     speech: string,
     responseAt?: number,
+    question?: DiscoveryQuestion,
   ) {
     const id = "assistant:" + session.sessionSid + "_" + sequence;
-    if (!this.current(epoch)) return;
+    if (!this.current(epoch)) return false;
+    if (question)
+      this.lastQuestion = {
+        question,
+        assistantEventId: id,
+        delivery: "generated",
+        interrupted: false,
+      };
     const persisted = await this.repository.persistTurn(
       session,
       id,
@@ -547,14 +867,24 @@ class RelayConnection {
       new Date().toISOString(),
       this.activeBudget(),
     );
-    if (!persisted || !this.current(epoch)) return;
-    await this.repository.output(
+    if (!persisted || !this.current(epoch)) return false;
+    return this.repository.output(
       session,
       id,
       () => {
         if (!this.current(epoch)) return false;
         this.send(session, "speak", sequence, id, speech);
         this.lastOutput = id;
+        if (question) {
+          this.lastQuestion = {
+            question,
+            assistantEventId: id,
+            delivery: "pending",
+            interrupted: false,
+          };
+          if (!question.key.startsWith("opening:"))
+            this.discoveryQuestions.push(question);
+        }
         this.trace("voice_first_text", {
           sequence,
           ...(responseAt === undefined
@@ -791,6 +1121,7 @@ export function addRelaySocket(
   options: VoiceSettings,
   repository: VoiceRepository,
   model: VoiceModel,
+  discovery?: CompletedTurnDiscovery,
 ) {
   const wss = new WebSocketServer({
     noServer: true,
@@ -823,6 +1154,7 @@ export function addRelaySocket(
         model,
         app.log,
         upgradedAt,
+        discovery,
       );
       connections.add(call);
       socket.once("close", () => {

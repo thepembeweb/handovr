@@ -73,6 +73,14 @@ export const analyzeTurnResultSchema = z
       .max(100),
     coverageUpdates: z.array(proposedCoverageUpdateSchema).max(12),
     proposedNextAction: proposedNextActionSchema,
+    callerIntent: z
+      .object({
+        intent: z.enum(["stop", "clarify"]),
+        turnId: turnRefSchema,
+        excerpt: text(300),
+      })
+      .strict()
+      .optional(),
     spokenResponse: text(4000),
   })
   .strict()

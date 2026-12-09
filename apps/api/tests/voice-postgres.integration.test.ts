@@ -7,6 +7,17 @@ import type { FastifyInstance } from "fastify";
 import { afterAll, beforeAll, describe, expect, it, vi } from "vitest";
 import { WebSocket } from "ws";
 import { buildApp } from "../src/app.js";
+import { interviewSchema, type AnalyzeTurnResult } from "@handovr/contracts";
+import {
+  createDiscoveryExecutor,
+  type AnalysisContext,
+  type DiscoveryAnalysisModel,
+} from "@handovr/discovery/runtime";
+import { SimulatedDiscoveryRepository } from "@handovr/discovery/simulation";
+import {
+  createVoiceDiscoveryHandler,
+  type CompletedTurnDiscovery,
+} from "../src/discovery/voice-adapter.js";
 import {
   claimDemoJob,
   completeDemoJob,
@@ -495,6 +506,8 @@ run("M1 real PostgreSQL and local WebSocket integration", () => {
     model: VoiceModel,
     cap = 30,
     modelTimeout = config.OPENAI_TIMEOUT_MS,
+    discovery?: CompletedTurnDiscovery,
+    maxModelRequests?: number,
   ) {
     const app = await buildApp(
       {
@@ -506,9 +519,13 @@ run("M1 real PostgreSQL and local WebSocket integration", () => {
           DEPLOYMENT_SESSION_MAX_SECONDS: cap,
           VOICE_ELIGIBILITY_CHECK_MS: 100,
           OPENAI_TIMEOUT_MS: modelTimeout,
+          ...(maxModelRequests === undefined
+            ? {}
+            : { VOICE_MAX_MODEL_REQUESTS: maxModelRequests }),
         },
       },
       model,
+      discovery,
     );
     const address = await app.listen({ port: 0, host: "127.0.0.1" });
     const ws = address.replace("http://", "ws://") + streamPath;
@@ -649,6 +666,681 @@ run("M1 real PostgreSQL and local WebSocket integration", () => {
       expect((await state(call))?.state.consentStatus).toBe("withdrawn");
     } finally {
       release?.();
+      await app.close();
+    }
+  });
+
+  function localDiscoveryFor(analyze: DiscoveryAnalysisModel["analyzeTurn"]) {
+    const simulated = new SimulatedDiscoveryRepository();
+    const execute = createDiscoveryExecutor({
+      repository: simulated,
+      model: { modelId: "scripted-relay", analyzeTurn: analyze },
+      modelTimeoutMs: 1500,
+    });
+    const discovery = vi.fn(
+      createVoiceDiscoveryHandler(execute, async (session, eventId, signal) => {
+        const scope = {
+          projectId: session.projectId,
+          interviewId: session.interviewId,
+        };
+        const stored = (
+          await pool.query<{
+            turn_id: string;
+            sequence: number;
+            body: string;
+            recorded_at: Date;
+            state: Record<string, unknown>;
+            participant_id: string;
+            invitation_id: string;
+            expires_at: Date;
+            failed_attempts: number;
+            invitation_locked: boolean;
+            revision: number;
+          }>(
+            `
+        SELECT t.turn_id, t.sequence, t.body, t.recorded_at, i.state, i.participant_id,
+          i.invitation_id, i.expires_at, i.failed_attempts, i.invitation_locked, i.revision
+        FROM handovr_m1.turns t JOIN handovr_m1.interviews i
+          ON i.project_id = t.project_id AND i.id = t.interview_id AND i.session_sid = t.session_sid
+        WHERE t.project_id = $1 AND t.interview_id = $2 AND t.session_sid = $3
+          AND t.event_id = $4 AND t.role = 'user' AND i.call_sid = $5 AND i.revision = $6
+      `,
+            [
+              scope.projectId,
+              scope.interviewId,
+              session.sessionSid,
+              eventId,
+              session.callSid,
+              session.revision,
+            ],
+          )
+        ).rows[0];
+        if (signal.aborted || !stored) return;
+        const interview = interviewSchema.parse({
+          ...stored.state,
+          revision: stored.revision,
+          invitation: {
+            id: stored.invitation_id,
+            interviewId: scope.interviewId,
+            participantId: stored.participant_id,
+            expiresAt: stored.expires_at.toISOString(),
+            failedAttempts: stored.failed_attempts,
+            isLocked: stored.invitation_locked,
+          },
+        });
+        if (!simulated.inspect(scope))
+          simulated.addInterview(
+            {
+              project: {
+                id: scope.projectId,
+                name: "Synthetic voice discovery",
+                objective: {
+                  statement: "Document request approvals.",
+                  successCriteria: [],
+                },
+                status: "active",
+                discoveryProfileId: "business-process-v1",
+                creatorId: "user:fixture",
+                participants: [],
+                revision: 0,
+                createdAt: interview.createdAt,
+                updatedAt: interview.updatedAt,
+              },
+              interview,
+              discovery: {
+                ...scope,
+                profileId: "business-process-v1",
+                profileVersion: "1",
+                assessments: [],
+                coverageScore: 0,
+                revision: 0,
+                updatedAt: interview.updatedAt,
+              },
+              turns: [],
+              claims: [],
+              gaps: [],
+              contradictions: [],
+            },
+            session.liveUntil,
+          );
+        const admitted = simulated.admitTurn({
+          ...scope,
+          sessionId: session.sessionSid,
+          expectedInterviewRevision: session.revision,
+          idempotencyKey: eventId,
+          turn: {
+            ...scope,
+            id: stored.turn_id,
+            sequence: stored.sequence,
+            role: "user",
+            text: stored.body,
+            timestamp: stored.recorded_at.toISOString(),
+            finalTranscript: true,
+            interrupted: false,
+          },
+        });
+        return admitted.ok ? admitted.value.turnId : undefined;
+      }),
+    );
+    return { discovery, simulated };
+  }
+
+  it("runs discovery only after PostgreSQL admits the completed Relay turn and suppresses interrupted or withdrawn analysis", async () => {
+    const { call, admission, invite } = await inviteAndAdmit();
+    await repository.consent(call, admission.step, true);
+    const interrupted = deferred<void>();
+    const withdrawn = deferred<void>();
+    const proposal = (context: AnalysisContext): AnalyzeTurnResult => ({
+      newClaims: [
+        {
+          proposalRef: "proposal:voice",
+          type: "process_step",
+          sourceTurnIds: [context.data.currentTurn.id],
+          confidence: 0.9,
+          statement: context.data.currentTurn.text,
+        },
+      ],
+      confirmedClaimIds: [],
+      newGaps: [],
+      resolvedGaps: [],
+      potentialContradictions: [],
+      coverageUpdates: [],
+      proposedNextAction: "continue",
+      spokenResponse: "Who approves the request?",
+    });
+    const analyze = vi.fn<DiscoveryAnalysisModel["analyzeTurn"]>(
+      async (context) => {
+        if (context.data.currentTurn.text.startsWith("Interrupted"))
+          await interrupted.promise;
+        if (context.data.currentTurn.text.startsWith("Withdrawn"))
+          await withdrawn.promise;
+        return { ok: true, value: proposal(context) };
+      },
+    );
+    const { discovery, simulated } = localDiscoveryFor(analyze);
+    const m1Model = vi.fn<VoiceModel>();
+    const { app, ws } = await application(
+      m1Model,
+      30,
+      config.OPENAI_TIMEOUT_MS,
+      discovery,
+    );
+    try {
+      const socket = await verifiedSetup(ws, call, admission.step);
+      speak(socket, "Partial transcript", false);
+      await socketBarrier(socket);
+      expect(discovery).not.toHaveBeenCalled();
+      speak(socket, "Interrupted answer.");
+      await vi.waitFor(() => expect(analyze).toHaveBeenCalledTimes(1));
+      socket.send(
+        JSON.stringify({
+          type: "interrupt",
+          durationUntilInterruptMs: 123,
+          utteranceUntilInterrupt: "I’m Handovr",
+        }),
+      );
+      await vi.waitFor(() =>
+        expect(analyze.mock.calls[0]?.[1].aborted).toBe(true),
+      );
+      interrupted.resolve();
+      const next = nextFrame(socket);
+      speak(socket, "Finance verifies the request.");
+      expect(await next).toMatchObject({
+        type: "text",
+        token: "What happens next in the process?",
+      });
+      const scope = {
+        projectId: invite.projectId,
+        interviewId: invite.interviewId,
+      };
+      const captured = simulated.inspect(scope)?.claims;
+      expect(captured).toMatchObject([
+        { statement: "Finance verifies the request.", reviewStatus: "draft" },
+      ]);
+      const durable = await pool.query<{ turn_id: string; body: string }>(
+        "SELECT turn_id, body FROM handovr_m1.turns WHERE interview_id = $1 AND role = 'user' ORDER BY sequence",
+        [invite.interviewId],
+      );
+      expect(durable.rows.map((row) => row.body)).toEqual([
+        "Interrupted answer.",
+        "Finance verifies the request.",
+      ]);
+      expect(captured?.[0]?.sourceTurnIds).toEqual([durable.rows[1]?.turn_id]);
+
+      speak(socket, "Withdrawn answer.");
+      await vi.waitFor(() => expect(analyze).toHaveBeenCalledTimes(3));
+      expect(
+        analyze.mock.calls[2]?.[0].data.currentTurn.precedingQuestion,
+      ).toMatchObject({
+        role: "assistant",
+        source: "context_only",
+        intent: "explore_dimension",
+        targetKey: "dimension:activities",
+        text: "What happens next in the process?",
+        delivery: "pending",
+        interrupted: false,
+      });
+      const final = nextFrame(socket);
+      socket.send(JSON.stringify({ type: "dtmf", digit: "9" }));
+      expect(await final).toMatchObject({ type: "end" });
+      expect(analyze.mock.calls[2]?.[1].aborted).toBe(true);
+      withdrawn.resolve();
+      expect((await state(call))?.state).toMatchObject({
+        status: "cancelled",
+        consentStatus: "withdrawn",
+      });
+      expect(simulated.inspect(scope)?.claims).toEqual(captured);
+      expect(m1Model).not.toHaveBeenCalled();
+    } finally {
+      interrupted.resolve();
+      withdrawn.resolve();
+      await app.close();
+    }
+  });
+
+  it("honors an admitted caller stop after the adaptive model budget is spent", async () => {
+    const { call, admission, invite } = await inviteAndAdmit();
+    await repository.consent(call, admission.step, true);
+    const analyze = vi
+      .fn<DiscoveryAnalysisModel["analyzeTurn"]>()
+      .mockResolvedValue({
+        ok: false,
+        category: "rate_limit",
+      });
+    const { discovery } = localDiscoveryFor(analyze);
+    const { app, ws } = await application(
+      vi.fn<VoiceModel>(),
+      30,
+      1000,
+      discovery,
+      1,
+    );
+    try {
+      const socket = await verifiedSetup(ws, call, admission.step);
+      const recovery = nextFrame(socket);
+      speak(socket, "Finance verifies the request.");
+      expect(await recovery).toMatchObject({
+        type: "text",
+        token: "Could you repeat the main point of your last answer?",
+      });
+      const frames: unknown[] = [];
+      socket.on("message", (data) => frames.push(JSON.parse(String(data))));
+      const closed = once(socket, "close");
+      speak(
+        socket,
+        "Finance approves emergencies, but I'd like to end the interview now.",
+      );
+      await closed;
+      expect(frames).toEqual([
+        expect.objectContaining({
+          type: "text",
+          token: "Understood. Thank you for your time.",
+        }),
+        expect.objectContaining({ type: "end" }),
+      ]);
+      expect(analyze).toHaveBeenCalledTimes(1);
+      expect(discovery).toHaveBeenCalledTimes(2);
+      expect(discovery.mock.calls[1]?.[1].requestsRemaining).toBe(0);
+      expect((await state(call))?.state).toMatchObject({
+        status: "completed",
+        consentStatus: "granted",
+      });
+      const { rows } = await pool.query<{
+        body: string;
+        delivery: string | null;
+      }>(
+        "SELECT body, delivery FROM handovr_m1.turns WHERE interview_id = $1 ORDER BY sequence",
+        [invite.interviewId],
+      );
+      expect(rows.slice(-2)).toMatchObject([
+        {
+          body: "Finance approves emergencies, but I'd like to end the interview now.",
+          delivery: null,
+        },
+        { body: "Understood. Thank you for your time.", delivery: "pending" },
+      ]);
+    } finally {
+      await app.close();
+    }
+  });
+
+  it("closes on a clear caller stop even when there is no full model window", async () => {
+    const { call, admission, invite } = await inviteAndAdmit();
+    await repository.consent(call, admission.step, true);
+    const analyze = vi.fn<DiscoveryAnalysisModel["analyzeTurn"]>();
+    const { discovery } = localDiscoveryFor(analyze);
+    const { app, ws } = await application(
+      vi.fn<VoiceModel>(),
+      3,
+      4000,
+      discovery,
+    );
+    try {
+      const socket = await verifiedSetup(ws, call, admission.step);
+      const frames: unknown[] = [];
+      socket.on("message", (data) => frames.push(JSON.parse(String(data))));
+      const closed = once(socket, "close");
+      speak(socket, "I think that's enough for today.");
+      await closed;
+      expect(frames).toEqual([
+        expect.objectContaining({
+          type: "text",
+          token: "Understood. Thank you for your time.",
+        }),
+        expect.objectContaining({ type: "end" }),
+      ]);
+      expect(analyze).not.toHaveBeenCalled();
+      const { rows } = await pool.query<{ body: string }>(
+        "SELECT body FROM handovr_m1.turns WHERE interview_id = $1 AND role = 'user'",
+        [invite.interviewId],
+      );
+      expect(rows).toEqual([{ body: "I think that's enough for today." }]);
+      expect((await state(call))?.state.terminationReason).toBe("completed");
+    } finally {
+      await app.close();
+    }
+  });
+
+  it.each([
+    "scope_conflict",
+    "revision_conflict",
+    "commit_unconfirmed",
+    "configuration_error",
+  ] as const)(
+    "ends a current %s without leaving the socket waiting or claiming a save",
+    async (reason) => {
+      const { call, admission } = await inviteAndAdmit();
+      await repository.consent(call, admission.step, true);
+      const discovery = vi
+        .fn<CompletedTurnDiscovery>()
+        .mockResolvedValue({ kind: "failure", reason });
+      const { app, ws } = await application(
+        vi.fn<VoiceModel>(),
+        30,
+        1000,
+        discovery,
+      );
+      try {
+        const socket = await verifiedSetup(ws, call, admission.step);
+        const frames: unknown[] = [];
+        socket.on("message", (data) => frames.push(JSON.parse(String(data))));
+        const closed = once(socket, "close");
+        speak(socket, "Finance verifies the request.");
+        await closed;
+        expect(frames).toEqual([
+          expect.objectContaining({
+            type: "text",
+            token:
+              "I’m having trouble continuing the interview. We’ll finish here for now.",
+          }),
+          expect.objectContaining({ type: "end" }),
+        ]);
+        expect(discovery).toHaveBeenCalledTimes(1);
+      } finally {
+        await app.close();
+      }
+    },
+  );
+
+  it("suppresses stale failure output when a newer caller stop cancels discovery", async () => {
+    const { call, admission } = await inviteAndAdmit();
+    await repository.consent(call, admission.step, true);
+    const started = deferred<AbortSignal>();
+    const release = deferred<void>();
+    const discovery = vi
+      .fn<CompletedTurnDiscovery>()
+      .mockImplementation(async (_input, { signal, requestsRemaining }) => {
+        if (requestsRemaining === 0)
+          return {
+            kind: "close",
+            reason: "caller_stop",
+            speech: "Understood. Thank you for your time.",
+          };
+        started.resolve(signal);
+        await release.promise;
+        return { kind: "failure", reason: "commit_unconfirmed" };
+      });
+    const { app, ws } = await application(
+      vi.fn<VoiceModel>(),
+      30,
+      1000,
+      discovery,
+    );
+    try {
+      const socket = await verifiedSetup(ws, call, admission.step);
+      const frames: unknown[] = [];
+      socket.on("message", (data) => frames.push(JSON.parse(String(data))));
+      const closed = once(socket, "close");
+      speak(socket, "An owner needs to check approvals.");
+      const signal = await started.promise;
+      const cancelled = once(signal, "abort");
+      speak(socket, "Thanks, I’m done.");
+      await cancelled;
+      release.resolve();
+      await closed;
+      expect(frames).toEqual([
+        expect.objectContaining({
+          type: "text",
+          token: "Understood. Thank you for your time.",
+        }),
+        expect.objectContaining({ type: "end" }),
+      ]);
+      expect(discovery).toHaveBeenCalledTimes(2);
+      expect(discovery.mock.calls[1]?.[1].requestsRemaining).toBe(0);
+    } finally {
+      release.resolve();
+      await app.close();
+    }
+  });
+
+  it("keeps evidence-only shutdown drain separate from graph analysis", async () => {
+    const { call, admission, invite } = await inviteAndAdmit();
+    await repository.consent(call, admission.step, true);
+    const discovery = vi.fn<CompletedTurnDiscovery>();
+    const { app, ws } = await application(
+      vi.fn<VoiceModel>(),
+      30,
+      config.OPENAI_TIMEOUT_MS,
+      discovery,
+    );
+    const pause = pauseEvidence();
+    const log = vi.spyOn(app.log, "info");
+    try {
+      const socket = await verifiedSetup(ws, call, admission.step);
+      speak(socket, "Evidence admitted before the connection closes.");
+      await pause.entered;
+      speak(socket, "Eligible evidence queued for shutdown.");
+      await socketBarrier(socket);
+      const closed = once(socket, "close");
+      socket.terminate();
+      await closed;
+      await vi.waitFor(() =>
+        expect(log).toHaveBeenCalledWith(
+          expect.objectContaining({ event: "voice_input_closed" }),
+        ),
+      );
+      pause.release();
+      await vi.waitFor(async () =>
+        expect((await state(call))?.state.status).toBe("interrupted"),
+      );
+      const turns = await pool.query<{ body: string }>(
+        "SELECT body FROM handovr_m1.turns WHERE interview_id = $1 AND role = 'user' ORDER BY sequence",
+        [invite.interviewId],
+      );
+      expect(turns.rows.map((row) => row.body)).toEqual([
+        "Evidence admitted before the connection closes.",
+        "Eligible evidence queued for shutdown.",
+      ]);
+      expect(discovery).not.toHaveBeenCalled();
+    } finally {
+      pause.release();
+      await app.close();
+      pause.spy.mockRestore();
+    }
+  });
+
+  it("closes the local Relay interview on a caller stop without making a discovery model request", async () => {
+    const { call, admission, invite } = await inviteAndAdmit();
+    await repository.consent(call, admission.step, true);
+    const analyze = vi.fn<DiscoveryAnalysisModel["analyzeTurn"]>();
+    const { discovery, simulated } = localDiscoveryFor(analyze);
+    const { app, ws } = await application(
+      vi.fn<VoiceModel>(),
+      30,
+      config.OPENAI_TIMEOUT_MS,
+      discovery,
+    );
+    try {
+      const socket = await verifiedSetup(ws, call, admission.step);
+      const messages: unknown[] = [];
+      socket.on("message", (data) => {
+        messages.push(JSON.parse(String(data)) as unknown);
+      });
+      speak(socket, "Please stop the interview.");
+      await vi.waitFor(() =>
+        expect(messages).toContainEqual(
+          expect.objectContaining({ type: "end" }),
+        ),
+      );
+      expect(messages).toContainEqual(
+        expect.objectContaining({
+          type: "text",
+          token: "Understood. Thank you for your time.",
+        }),
+      );
+      expect((await state(call))?.state.status).toBe("completed");
+      expect(analyze).not.toHaveBeenCalled();
+      expect(simulated.inspect(invite)?.turns).toMatchObject([
+        { text: "Please stop the interview.", finalTranscript: true },
+      ]);
+    } finally {
+      await app.close();
+    }
+  });
+
+  it("R02 asks termination clarification below the model window and resumes on a clear no", async () => {
+    const { call, admission, invite } = await inviteAndAdmit();
+    await repository.consent(call, admission.step, true);
+    const analyze = vi.fn<DiscoveryAnalysisModel["analyzeTurn"]>();
+    const { discovery } = localDiscoveryFor(analyze);
+    const { app, ws } = await application(
+      vi.fn<VoiceModel>(),
+      5,
+      6000,
+      discovery,
+    );
+    try {
+      const socket = await verifiedSetup(ws, call, admission.step);
+      const clarification = nextFrame(socket);
+      speak(socket, "Should we finish here?");
+      expect(await clarification).toMatchObject({
+        type: "text",
+        token: "Would you like to end the interview here?",
+      });
+      const resumed = nextFrame(socket);
+      speak(socket, "No.");
+      expect(await resumed).toMatchObject({
+        type: "text",
+        token: "Could you continue describing the process?",
+      });
+      expect((await state(call))?.state).toMatchObject({
+        status: "active",
+        consentStatus: "granted",
+      });
+      expect(analyze).not.toHaveBeenCalled();
+      const rows = await pool.query<{ body: string; delivery: string | null }>(
+        "SELECT body, delivery FROM handovr_m1.turns WHERE interview_id = $1 ORDER BY sequence",
+        [invite.interviewId],
+      );
+      expect(rows.rows.slice(-4)).toEqual([
+        { body: "Should we finish here?", delivery: null },
+        {
+          body: "Would you like to end the interview here?",
+          delivery: "pending",
+        },
+        { body: "No.", delivery: null },
+        {
+          body: "Could you continue describing the process?",
+          delivery: "pending",
+        },
+      ]);
+    } finally {
+      await app.close();
+    }
+  });
+
+  it("R02 asks termination clarification with the model budget spent after a failure", async () => {
+    const { call, admission } = await inviteAndAdmit();
+    await repository.consent(call, admission.step, true);
+    const analyze = vi
+      .fn<DiscoveryAnalysisModel["analyzeTurn"]>()
+      .mockResolvedValue({ ok: false, category: "rate_limit" });
+    const { discovery } = localDiscoveryFor(analyze);
+    const { app, ws } = await application(
+      vi.fn<VoiceModel>(),
+      30,
+      1000,
+      discovery,
+      1,
+    );
+    try {
+      const socket = await verifiedSetup(ws, call, admission.step);
+      const recovery = nextFrame(socket);
+      speak(socket, "The Finance team checks the request.");
+      expect(await recovery).toMatchObject({
+        token: "Could you repeat the main point of your last answer?",
+      });
+      const clarification = nextFrame(socket);
+      speak(socket, "Should we finish here?");
+      expect(await clarification).toMatchObject({
+        token: "Would you like to end the interview here?",
+      });
+      const frames: unknown[] = [];
+      socket.on("message", (data) => frames.push(JSON.parse(String(data))));
+      const closed = once(socket, "close");
+      speak(socket, "Yes, please.");
+      await closed;
+      expect(frames).toEqual([
+        expect.objectContaining({
+          type: "text",
+          token: "Understood. Thank you for your time.",
+        }),
+        expect.objectContaining({ type: "end" }),
+      ]);
+      expect((await state(call))?.state).toMatchObject({
+        status: "completed",
+        consentStatus: "granted",
+      });
+      expect(analyze).toHaveBeenCalledTimes(1);
+    } finally {
+      await app.close();
+    }
+  });
+
+  it("R02 suppresses a stale termination clarification after withdrawal", async () => {
+    const { call, admission } = await inviteAndAdmit();
+    await repository.consent(call, admission.step, true);
+    const analyze = vi.fn<DiscoveryAnalysisModel["analyzeTurn"]>();
+    const { discovery } = localDiscoveryFor(analyze);
+    const ready = deferred<void>();
+    const release = deferred<void>();
+    const delayed: CompletedTurnDiscovery = async (input, control) => {
+      const outcome = await discovery(input, control);
+      expect(outcome.kind).toBe("clarify_intent");
+      ready.resolve();
+      await release.promise;
+      return outcome;
+    };
+    const { app, ws } = await application(
+      vi.fn<VoiceModel>(),
+      30,
+      1000,
+      delayed,
+    );
+    try {
+      const socket = await verifiedSetup(ws, call, admission.step);
+      speak(socket, "Should we finish here?");
+      await ready.promise;
+      const frames: unknown[] = [];
+      socket.on("message", (data) => frames.push(JSON.parse(String(data))));
+      const closed = once(socket, "close");
+      socket.send(JSON.stringify({ type: "dtmf", digit: "9" }));
+      await socketBarrier(socket);
+      release.resolve();
+      await closed;
+      expect(frames).toEqual([expect.objectContaining({ type: "end" })]);
+      expect(analyze).not.toHaveBeenCalled();
+      expect((await state(call))?.state).toMatchObject({
+        status: "cancelled",
+        consentStatus: "withdrawn",
+      });
+    } finally {
+      release.resolve();
+      await app.close();
+    }
+  });
+
+  it("keeps the session deadline controlling in the local discovery path", async () => {
+    const { call, admission } = await inviteAndAdmit();
+    await repository.consent(call, admission.step, true);
+    const discovery = vi.fn<CompletedTurnDiscovery>();
+    const { app, ws } = await application(
+      vi.fn<VoiceModel>(),
+      1,
+      1200,
+      discovery,
+    );
+    try {
+      const socket = await verifiedSetup(ws, call, admission.step);
+      const ending = nextFrame(socket);
+      speak(socket, "The turn arrived without enough time for an analysis.");
+      expect(await ending).toMatchObject({
+        type: "end",
+        handoffData: '{"reasonCode":"timeout"}',
+      });
+      expect(discovery).not.toHaveBeenCalled();
+      expect((await state(call))?.state.terminationReason).toBe("timeout");
+    } finally {
       await app.close();
     }
   });
