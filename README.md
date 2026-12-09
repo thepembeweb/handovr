@@ -7,12 +7,12 @@ Handovr is a standalone, voice-first knowledge discovery application that interv
 
 ## Status
 
-M0 establishes the contract and engineering foundation. The API and web shell run locally, but provider integrations, persistence, artifact generation and the complete studio are intentionally deferred.
+The M5 Studio candidate brings authenticated project setup, interview invitations, evidence-linked artifacts, knowledge review, regeneration and execution trace into the browser. The validation journey uses disposable PostgreSQL, signed local voice events and scripted models. See the [Studio source candidate](docs/acceptance/M5-handovr-studio.md).
 
 ## Architecture
 
-- `apps/api`: minimal Fastify application
-- `apps/web`: React, Vite and Tailwind foundation shell
+- `apps/api`: Fastify Studio and signed voice routes, PostgreSQL repositories and protected artifact dispatch
+- `apps/web`: React, Vite and Tailwind Studio
 - `packages/contracts`: Zod schemas and inferred TypeScript domain types
 - `packages/discovery`: deterministic profile, coverage, lifecycle and evidence policies
 - `packages/persistence`: repository boundaries and PostgreSQL design documentation
@@ -28,7 +28,7 @@ must be followed by scoped reference validation.
 
 Turn proposals require `prepareValidatedTurnChanges` with trusted scoped
 context; parsed operation DTOs are not validated commands. Repositories must
-read the issued command and recheck its preconditions inside the future atomic
+read the issued command and recheck its preconditions inside the atomic
 transaction. New artifact candidates require `validateArtifactAdmission`;
 `inspectHistoricalArtifact` reports stale or unavailable dependencies without
 replacing recorded revisions. Neither policy establishes semantic truth.
@@ -45,7 +45,7 @@ corepack enable
 pnpm install --frozen-lockfile
 ```
 
-Copy `.env.example` to `.env` only for local overrides. Provider variables are optional in M0.
+Copy `.env.example` to `.env` for local overrides. The default API starts without provider credentials.
 Explicit API factory overrides use the same schema and defaults as environment
 loading, but do not merge with the process environment.
 
@@ -56,7 +56,9 @@ pnpm dev
 ```
 
 - API: `http://localhost:3001`
-- Web: `http://localhost:3000`
+- Studio: `http://127.0.0.1:3000` after local provisioning
+
+Use the [local Studio runbook](docs/runbooks/m5-local-studio.md) to start PostgreSQL and provision a Knowledge Manager. Use the [browser testing runbook](docs/runbooks/m5-browser-testing.md) for the complete scripted voice-to-artifacts journey.
 
 ## Validation
 
@@ -81,8 +83,8 @@ pnpm build
 
 ## Environment
 
-See [.env.example](.env.example). Database and provider credentials are optional for M0 startup. Never commit real credentials or interview data.
+See [.env.example](.env.example). Studio uses PostgreSQL and an explicit browser origin. Voice and generation have separately validated configuration. Never commit real credentials or interview data.
 
 ## Current limitations
 
-No live Twilio calls, OpenAI model invocation, LangGraph execution, Neon provisioning, authentication, jobs, artifact generation or knowledge graph rendering are implemented in M0.
+Integrated live telephone and model-quality acceptance remain open. See the [Studio handoff](docs/acceptance/M5-handovr-studio.md#handoff).
