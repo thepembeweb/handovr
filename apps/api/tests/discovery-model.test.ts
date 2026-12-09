@@ -1,6 +1,17 @@
-import { describe, expect, it, vi } from "vitest";
+import { spawnSync } from "node:child_process";
+import { fileURLToPath } from "node:url";
+import { afterEach, describe, expect, it, vi } from "vitest";
+import {
+  diagnosticDeadlineMs,
+  runDiscoveryDiagnostic,
+  selectDiscoveryDiagnosticMode,
+} from "../src/discovery/diagnostic.js";
 import { businessProcessDiscoveryProfile } from "@handovr/discovery";
-import type { AnalysisContext } from "@handovr/discovery/runtime";
+import {
+  createDiscoveryModelDeadline,
+  discoveryAbort,
+  type AnalysisContext,
+} from "@handovr/discovery/runtime";
 import {
   openAiDiscoveryModel,
   supportedDiscoveryModel,
@@ -93,10 +104,7 @@ describe("structured OpenAI discovery adapter", () => {
     const transport = vi
       .fn<typeof fetch>()
       .mockResolvedValue(response(proposal));
-    const adapter = openAiDiscoveryModel(
-      { apiKey: "fixture", timeoutMs: 500 },
-      transport,
-    );
+    const adapter = openAiDiscoveryModel({ apiKey: "fixture" }, transport);
     const result = await adapter.analyzeTurn(
       context,
       new AbortController().signal,
@@ -140,7 +148,7 @@ describe("structured OpenAI discovery adapter", () => {
       excerpt: "I think we should bring this interview to a conclusion.",
     };
     const adapter = openAiDiscoveryModel(
-      { apiKey: "fixture", timeoutMs: 500 },
+      { apiKey: "fixture" },
       vi
         .fn<typeof fetch>()
         .mockResolvedValue(response({ ...proposal, callerIntent })),
@@ -198,10 +206,10 @@ describe("structured OpenAI discovery adapter", () => {
   ] as const)("rejects %s without a retry", async (_label, makeResponse) => {
     const transport = vi.fn<typeof fetch>().mockResolvedValue(makeResponse());
     expect(
-      await openAiDiscoveryModel(
-        { apiKey: "fixture", timeoutMs: 500 },
-        transport,
-      ).analyzeTurn(context, new AbortController().signal),
+      await openAiDiscoveryModel({ apiKey: "fixture" }, transport).analyzeTurn(
+        context,
+        new AbortController().signal,
+      ),
     ).toMatchObject({ ok: false, category: "invalid_output" });
     expect(transport).toHaveBeenCalledTimes(1);
   });
@@ -214,11 +222,78 @@ describe("structured OpenAI discovery adapter", () => {
       .fn<typeof fetch>()
       .mockResolvedValue(new Response("fixture", { status }));
     expect(
-      await openAiDiscoveryModel(
-        { apiKey: "fixture", timeoutMs: 500 },
-        transport,
-      ).analyzeTurn(context, new AbortController().signal),
+      await openAiDiscoveryModel({ apiKey: "fixture" }, transport).analyzeTurn(
+        context,
+        new AbortController().signal,
+      ),
     ).toEqual({ ok: false, category: expected });
+  });
+
+  it("bounds a decompressed envelope and cancels its unread stream", async () => {
+    const cancel = vi.fn();
+    const observe = vi.fn();
+    const transport = vi.fn<typeof fetch>().mockResolvedValue(
+      new Response(
+        new ReadableStream({
+          start(controller) {
+            controller.enqueue(new Uint8Array(128 * 1024 + 1));
+          },
+          cancel,
+        }),
+      ),
+    );
+    const adapter = openAiDiscoveryModel({ apiKey: "fixture" }, transport);
+    await expect(
+      adapter.analyzeTurn(context, new AbortController().signal, observe),
+    ).resolves.toEqual({ ok: false, category: "invalid_output" });
+    expect(cancel).toHaveBeenCalledTimes(1);
+    expect(observe.mock.calls.map(([event]) => event.event)).toEqual([
+      "adapter_entered",
+      "http_submitted",
+      "http_headers",
+      "http_body_started",
+      "model_diagnostic",
+    ]);
+  });
+
+  it("uses the supplied production cutoff after serialization, with entry but zero transport submissions", async () => {
+    const clock = vi.spyOn(performance, "now").mockReturnValue(0);
+    const observed = vi.fn();
+    const transport = vi.fn<typeof fetch>();
+    const adapter = openAiDiscoveryModel({ apiKey: "fixture" }, transport);
+    const deadline = createDiscoveryModelDeadline(
+      new AbortController().signal,
+      100,
+      discoveryAbort.model_deadline,
+      0,
+    );
+    try {
+      const slow = {
+        ...context,
+        data: {
+          ...context.data,
+          toJSON() {
+            clock.mockReturnValue(100);
+            return context.data;
+          },
+        },
+      };
+      const result = await adapter.analyzeTurn(
+        slow,
+        deadline.signal,
+        observed,
+        deadline.isActive,
+      );
+      expect(result).toEqual({ ok: false, category: "timeout" });
+      expect(deadline.signal.aborted).toBe(true);
+      expect(observed.mock.calls.map(([event]) => event.event)).toEqual([
+        "adapter_entered",
+      ]);
+      expect(transport).not.toHaveBeenCalled();
+    } finally {
+      deadline.close();
+      clock.mockRestore();
+    }
   });
 
   it("does not invoke transport when cancelled", async () => {
@@ -226,11 +301,337 @@ describe("structured OpenAI discovery adapter", () => {
     const aborted = new AbortController();
     aborted.abort();
     expect(
-      await openAiDiscoveryModel(
-        { apiKey: "fixture", timeoutMs: 500 },
-        transport,
-      ).analyzeTurn(context, aborted.signal),
+      await openAiDiscoveryModel({ apiKey: "fixture" }, transport).analyzeTurn(
+        context,
+        aborted.signal,
+      ),
     ).toEqual({ ok: false, category: "cancelled" });
     expect(transport).not.toHaveBeenCalled();
   });
+});
+
+describe("standalone discovery diagnostic", () => {
+  afterEach(() => {
+    vi.useRealTimers();
+    vi.restoreAllMocks();
+  });
+  const preflight = [
+    "--confirm-owner-approval",
+    "--confirm-usage-reconciled",
+    "--remaining-usd",
+    "0.02",
+    "--verified-estimate-usd",
+    "0.00752",
+  ];
+  it.each([undefined, "fake-key-that-must-stay-private"])(
+    "defaults to an offline diagnostic with synthetic key %s",
+    (fixtureKey) => {
+      const sandboxFetch =
+        'globalThis.fetch = () => { throw new Error("Unexpected network request"); };';
+      const result = spawnSync(
+        process.execPath,
+        [
+          "--import",
+          "tsx",
+          "--import",
+          "data:text/javascript," + encodeURIComponent(sandboxFetch),
+          "scripts/discovery-envelope.mjs",
+        ],
+        {
+          cwd: fileURLToPath(new URL("../", import.meta.url)),
+          env: {
+            PATH: process.env.PATH,
+            SystemRoot: process.env.SystemRoot,
+            TEMP: process.env.TEMP,
+            TMP: process.env.TMP,
+            OPENAI_API_KEY: fixtureKey,
+          },
+          encoding: "utf8",
+          timeout: 12_000,
+        },
+      );
+      expect(result.status).toBe(0);
+      expect(JSON.parse(result.stdout)).toMatchObject({
+        mode: "offline_dry_run",
+        adapterEntries: 0,
+        retryCount: 0,
+        transportEntered: false,
+        requestBytes: 7849,
+        schemaBytes: 4025,
+        promptBytes: 2492,
+        outputTokenLimit: 2200,
+        deadlineMs: 20_000,
+      });
+      expect(result.stdout).not.toContain("fake-key-that-must-stay-private");
+    },
+  );
+
+  it("requires explicit execution selection and every preflight confirmation", () => {
+    expect(selectDiscoveryDiagnosticMode(["--dry-run"])).toBe(
+      "offline_dry_run",
+    );
+    expect(() => selectDiscoveryDiagnosticMode(["--execute-live"])).toThrow();
+    expect(() => selectDiscoveryDiagnosticMode(preflight)).toThrow();
+    expect(() =>
+      selectDiscoveryDiagnosticMode([
+        "--dry-run",
+        "--execute-live",
+        ...preflight,
+      ]),
+    ).toThrow();
+    expect(
+      selectDiscoveryDiagnosticMode(["--execute-live", ...preflight]),
+    ).toBe("authorized_live_provider");
+  });
+
+  it.each(["0.0001", "NaN", "9", "0x1", "-0.03"])(
+    "rejects an invalid remaining-allowance configuration %s",
+    (allowance) => {
+      expect(() =>
+        selectDiscoveryDiagnosticMode([
+          "--execute-live",
+          ...preflight.slice(0, 3),
+          allowance,
+          ...preflight.slice(4),
+        ]),
+      ).toThrow();
+    },
+  );
+
+  const run = (
+    transport: typeof fetch,
+    changes: Partial<Parameters<typeof runDiscoveryDiagnostic>[0]> = {},
+  ) =>
+    runDiscoveryDiagnostic({
+      apiKey: "fixture-secret",
+      prepare: () => context,
+      signal: new AbortController().signal,
+      transport,
+      ...changes,
+    });
+
+  it("rejects a missing key in the explicitly selected runner", async () => {
+    const transport = vi.fn<typeof fetch>();
+    await expect(run(transport, { apiKey: "" })).rejects.toThrow(
+      /operator-provided/,
+    );
+    expect(transport).not.toHaveBeenCalled();
+  });
+
+  it("stops already-expired preparation before adapter entry even before the timer fires", async () => {
+    const clock = vi.spyOn(performance, "now").mockReturnValue(0);
+    const transport = vi.fn<typeof fetch>();
+    const result = await run(transport, {
+      prepare: () => {
+        clock.mockReturnValue(diagnosticDeadlineMs);
+        return context;
+      },
+    });
+    expect(result).toMatchObject({
+      outcome: "timeout",
+      adapterEntries: 0,
+      elapsedMs: diagnosticDeadlineMs,
+    });
+    expect(transport).not.toHaveBeenCalled();
+  });
+
+  it("bounds non-cooperative async preparation before adapter entry", async () => {
+    vi.useFakeTimers({ toFake: ["performance", "setTimeout", "clearTimeout"] });
+    const transport = vi.fn<typeof fetch>();
+    const promise = run(transport, {
+      prepare: () => new Promise<AnalysisContext>(() => {}),
+    });
+    await vi.advanceTimersByTimeAsync(diagnosticDeadlineMs);
+    await expect(promise).resolves.toMatchObject({
+      outcome: "timeout",
+      adapterEntries: 0,
+    });
+    expect(transport).not.toHaveBeenCalled();
+  });
+
+  it("completes exactly one fast scripted response and emits only redacted observations", async () => {
+    const transport = vi
+      .fn<typeof fetch>()
+      .mockResolvedValue(response(proposal));
+    const result = await run(transport);
+    expect(result).toMatchObject({
+      mode: "scripted_transport",
+      outcome: "ok",
+      responseValidity: "valid",
+      adapterEntries: 1,
+      retryCount: 0,
+      transportEntered: true,
+      httpStatus: 200,
+      responseConfirmed: true,
+      responseCompleted: true,
+      lastStage: "proposal_schema_checked",
+      usage: {
+        state: "known",
+        inputTokens: 100,
+        outputTokens: 50,
+        estimatedMicroUsd: 114,
+      },
+    });
+    expect(result.observations.map(({ event }) => event)).toEqual([
+      "adapter_entered",
+      "http_submitted",
+      "http_headers",
+      "http_body_started",
+      "http_body_completed",
+      "response_parsed",
+      "proposal_schema_checked",
+    ]);
+    expect(JSON.stringify(result)).not.toMatch(
+      /fixture-secret|Finance verifies|Who approves|authorization/u,
+    );
+    expect(transport).toHaveBeenCalledTimes(1);
+  });
+
+  it.each([
+    "cooperative headers",
+    "non-cooperative headers",
+    "cooperative body",
+    "non-cooperative body",
+  ])("returns exactly one bounded timeout for %s", async (kind) => {
+    vi.useFakeTimers({ toFake: ["performance", "setTimeout", "clearTimeout"] });
+    const body = kind.endsWith("body");
+    const nonCooperative = kind.startsWith("non-cooperative");
+    let providerSignal: AbortSignal | null | undefined;
+    const partial = new Response(
+      new ReadableStream({
+        start(controller) {
+          controller.enqueue(new TextEncoder().encode("{"));
+        },
+      }),
+    );
+    if (body && nonCooperative) {
+      const stream = partial.body!;
+      const reader = stream.getReader();
+      vi.spyOn(stream, "getReader").mockReturnValue(reader);
+      vi.spyOn(reader, "read")
+        .mockResolvedValueOnce({ done: false, value: Uint8Array.of(123) })
+        .mockImplementation(
+          () => new Promise<Awaited<ReturnType<typeof reader.read>>>(() => {}),
+        );
+    }
+    const transport = vi.fn<typeof fetch>((_url, options) => {
+      providerSignal = options?.signal;
+      if (body) return Promise.resolve(partial);
+      return new Promise((_resolve, reject) => {
+        if (!nonCooperative)
+          providerSignal?.addEventListener(
+            "abort",
+            () => reject(providerSignal?.reason),
+            { once: true },
+          );
+      });
+    });
+    const promise = run(transport);
+    await vi.advanceTimersByTimeAsync(diagnosticDeadlineMs);
+    const result = await promise;
+    expect(result).toMatchObject({
+      outcome: "timeout",
+      elapsedMs: diagnosticDeadlineMs,
+      adapterEntries: 1,
+      retryCount: 0,
+      responseConfirmed: body,
+      responseCompleted: false,
+      lastStage: body ? "http_body_started" : "http_submitted",
+      diagnostic: body ? "body_deadline" : "model_deadline",
+      usage: { state: "unknown" },
+    });
+    expect(providerSignal?.aborted).toBe(true);
+    expect(transport).toHaveBeenCalledTimes(1);
+  });
+
+  it("returns cancellation without touching preparation or adapter when already cancelled", async () => {
+    const prepare = vi.fn(() => context);
+    const transport = vi.fn<typeof fetch>();
+    const result = await run(transport, {
+      prepare,
+      signal: AbortSignal.abort("private-cancel-reason"),
+    });
+    expect(result).toMatchObject({
+      outcome: "cancelled",
+      diagnostic: "external_cancellation",
+      adapterEntries: 0,
+    });
+    expect(prepare).not.toHaveBeenCalled();
+    expect(transport).not.toHaveBeenCalled();
+    expect(JSON.stringify(result)).not.toContain("private-cancel-reason");
+  });
+
+  it.each(["timeout", "cancelled"])(
+    "keeps a %s result and trace immutable after late completion",
+    async (kind) => {
+      vi.useFakeTimers({
+        toFake: ["performance", "clearTimeout", "setTimeout"],
+      });
+      const cancellation = new AbortController();
+      let complete!: (value: Response) => void;
+      const transport = vi.fn<typeof fetch>(
+        () =>
+          new Promise((resolve) => {
+            complete = resolve;
+          }),
+      );
+      const operation = run(transport, { signal: cancellation.signal });
+      await vi.advanceTimersByTimeAsync(
+        kind === "timeout" ? diagnosticDeadlineMs : 5,
+      );
+      if (kind === "cancelled") cancellation.abort();
+      const received = await operation;
+      expect(received).toMatchObject({
+        outcome: kind,
+        lastStage: "http_submitted",
+        responseConfirmed: false,
+        responseValidity: "unknown",
+        adapterEntries: 1,
+        usage: { state: "unknown" },
+      });
+      const beforeLate = JSON.stringify(received);
+      complete(response(proposal));
+      await vi.advanceTimersByTimeAsync(1);
+      expect(JSON.stringify(received)).toBe(beforeLate);
+      expect(transport).toHaveBeenCalledTimes(1);
+    },
+  );
+
+  it.each([
+    [
+      () => new Response("private-provider-body", { status: 429 }),
+      "rate_limit",
+      "unknown",
+    ],
+    [
+      () => new Response("private-provider-body", { status: 403 }),
+      "provider_rejection",
+      "unknown",
+    ],
+    [
+      () => new Response(new Uint8Array(128 * 1024 + 1)),
+      "invalid_envelope",
+      "unknown",
+    ],
+    [
+      () => new Response("private-provider-body"),
+      "invalid_envelope",
+      "unknown",
+    ],
+    [() => response({ fake: true }), "invalid_proposal", "known"],
+  ] as const)(
+    "preserves %s outcome and never retries",
+    async (make, diagnostic, usage) => {
+      const transport = vi.fn<typeof fetch>().mockResolvedValue(make());
+      const result = await run(transport);
+      expect(result).toMatchObject({
+        diagnostic,
+        adapterEntries: 1,
+        retryCount: 0,
+        usage: { state: usage },
+      });
+      expect(transport).toHaveBeenCalledTimes(1);
+      expect(JSON.stringify(result)).not.toContain("private-provider-body");
+    },
+  );
 });

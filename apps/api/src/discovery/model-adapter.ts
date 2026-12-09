@@ -1,6 +1,8 @@
 import { analyzeTurnResultSchema } from "@handovr/contracts";
 import {
+  discoveryAbort,
   discoveryContextLimits,
+  type DiscoveryModelObservation,
   discoveryInstructions,
   type DiscoveryAnalysisModel,
 } from "@handovr/discovery/runtime";
@@ -72,66 +74,153 @@ function canonicalProposal(value: unknown): unknown {
   return record;
 }
 
+export function discoveryRequestBody(
+  context: Parameters<DiscoveryAnalysisModel["analyzeTurn"]>[0],
+  modelId = supportedDiscoveryModel,
+) {
+  return JSON.stringify({
+    model: modelId,
+    instructions: discoveryInstructions,
+    input: [{ role: "user", content: JSON.stringify(context.data) }],
+    text: {
+      format: {
+        type: "json_schema",
+        name: "analyze_turn",
+        strict: true,
+        schema: wireSchema,
+      },
+    },
+    max_output_tokens: discoveryContextLimits.outputTokens,
+    store: false,
+    tools: [],
+  });
+}
+
+// Bound the decompressed transport envelope before synchronous JSON decoding.
+const maxResponseBytes = 128 * 1024;
+
+async function readResponse(
+  response: Response,
+  signal: AbortSignal,
+  onFirstChunk: () => void,
+) {
+  const reader = response.body?.getReader();
+  if (!reader) return "";
+  const decoder = new TextDecoder();
+  let bytes = 0;
+  let body = "";
+  let complete = false;
+  const cancel = () => void reader.cancel().catch(() => undefined);
+  signal.addEventListener("abort", cancel, { once: true });
+  try {
+    for (;;) {
+      signal.throwIfAborted();
+      const chunk = await reader.read();
+      signal.throwIfAborted();
+      if (chunk.done) {
+        complete = true;
+        return body + decoder.decode();
+      }
+      if (bytes === 0 && chunk.value.byteLength > 0) onFirstChunk();
+      bytes += chunk.value.byteLength;
+      if (bytes > maxResponseBytes) return;
+      body += decoder.decode(chunk.value, { stream: true });
+    }
+  } finally {
+    signal.removeEventListener("abort", cancel);
+    if (!complete) cancel();
+    reader.releaseLock();
+  }
+}
+
 export function openAiDiscoveryModel(
-  settings: { apiKey: string; model?: string; timeoutMs: number },
+  settings: { apiKey: string; model?: string },
   transport: typeof fetch = fetch,
 ): DiscoveryAnalysisModel {
   const modelId = settings.model ?? supportedDiscoveryModel;
   return {
     modelId,
-    async analyzeTurn(context, cancellation) {
-      const timeout = AbortSignal.timeout(settings.timeoutMs);
-      const signal = AbortSignal.any([cancellation, timeout]);
+    async analyzeTurn(context, signal, observe, isExecutionActive) {
+      const started = performance.now();
+      const report = (
+        event: DiscoveryModelObservation["event"],
+        details?: Pick<DiscoveryModelObservation, "diagnostic" | "httpStatus">,
+      ) => {
+        try {
+          observe?.({
+            event,
+            elapsedMs: performance.now() - started,
+            ...details,
+          });
+        } catch {
+          // Diagnostics cannot change the model outcome.
+        }
+      };
+      const isActive = () => (isExecutionActive?.() ?? true) && !signal.aborted;
       const aborted = () => ({
         ok: false as const,
-        category: cancellation.aborted
-          ? ("cancelled" as const)
-          : ("timeout" as const),
+        category:
+          signal.reason === discoveryAbort.model_deadline ||
+          signal.reason === discoveryAbort.runtime_deadline
+            ? ("timeout" as const)
+            : ("cancelled" as const),
       });
-      if (signal.aborted) return aborted();
+      report("adapter_entered");
+      if (!isActive()) return aborted();
+      const invalidEnvelope = () => {
+        report("model_diagnostic", { diagnostic: "invalid_envelope" });
+        return { ok: false as const, category: "invalid_output" as const };
+      };
       try {
-        const response = await transport(
-          "https://api.openai.com/v1/responses",
-          {
-            method: "POST",
-            headers: {
-              authorization: "Bearer " + settings.apiKey,
-              "content-type": "application/json",
-            },
-            redirect: "error",
-            signal,
-            body: JSON.stringify({
-              model: modelId,
-              instructions: discoveryInstructions,
-              input: [{ role: "user", content: JSON.stringify(context.data) }],
-              text: {
-                format: {
-                  type: "json_schema",
-                  name: "analyze_turn",
-                  strict: true,
-                  schema: wireSchema,
-                },
-              },
-              max_output_tokens: discoveryContextLimits.outputTokens,
-              store: false,
-              tools: [],
-            }),
+        const request: RequestInit = {
+          method: "POST",
+          headers: {
+            authorization: "Bearer " + settings.apiKey,
+            "content-type": "application/json",
           },
+          redirect: "error",
+          signal,
+          body: discoveryRequestBody(context, modelId),
+        };
+        if (!isActive()) return aborted();
+        const pending = transport(
+          "https://api.openai.com/v1/responses",
+          request,
         );
-        if (signal.aborted) return aborted();
+        report("http_submitted");
+        const response = await pending;
+        if (!isActive()) {
+          void response.body?.cancel().catch(() => undefined);
+          return aborted();
+        }
+        report("http_headers", { httpStatus: response.status });
         if (!response.ok) {
-          await response.body?.cancel().catch(() => undefined);
+          void response.body?.cancel().catch(() => undefined);
+          const limited = response.status === 429;
+          report("model_diagnostic", {
+            diagnostic: limited ? "rate_limit" : "provider_rejection",
+          });
           return {
             ok: false,
-            category:
-              response.status === 429 ? "rate_limit" : "provider_unavailable",
+            category: limited ? "rate_limit" : "provider_unavailable",
           };
         }
-        const payload: unknown = await response.json().catch(() => undefined);
-        if (signal.aborted) return aborted();
-        const parsed = responseSchema.safeParse(payload);
-        if (!parsed.success) return { ok: false, category: "invalid_output" };
-        const counts = parsed.data.usage;
+        const raw = await readResponse(response, signal, () =>
+          report("http_body_started"),
+        );
+        if (!isActive()) return aborted();
+        if (raw === undefined) return invalidEnvelope();
+        report("http_body_completed");
+        let payload: unknown;
+        try {
+          payload = JSON.parse(raw);
+        } catch {
+          return invalidEnvelope();
+        }
+        report("response_parsed");
+        const counts = usageSchema.safeParse(
+          recordSchema.safeParse(payload).data?.usage,
+        ).data;
         const cached = Math.min(
           counts?.input_tokens ?? 0,
           counts?.input_tokens_details?.cached_tokens ?? 0,
@@ -148,23 +237,35 @@ export function openAiDiscoveryModel(
               }
             : {}),
         };
+        const parsed = responseSchema.safeParse(payload);
+        if (!parsed.success)
+          return { ...invalidEnvelope(), ...(usage && { usage }) };
+        const invalidProposal = () => {
+          report("model_diagnostic", { diagnostic: "invalid_proposal" });
+          return {
+            ok: false as const,
+            category: "invalid_output" as const,
+            usage,
+          };
+        };
         const content = parsed.data.output[0].content[0].text;
         let proposal: unknown;
         try {
           proposal = JSON.parse(content);
         } catch {
-          return { ok: false, category: "invalid_output", usage };
+          return invalidProposal();
         }
         const validated = analyzeTurnResultSchema.safeParse(
           canonicalProposal(proposal),
         );
+        report("proposal_schema_checked");
         return validated.success
           ? { ok: true, value: validated.data, usage }
-          : { ok: false, category: "invalid_output", usage };
+          : invalidProposal();
       } catch {
-        return signal.aborted
-          ? aborted()
-          : { ok: false, category: "provider_unavailable" };
+        if (!isActive()) return aborted();
+        report("model_diagnostic", { diagnostic: "transport_failure" });
+        return { ok: false, category: "provider_unavailable" };
       }
     },
   };

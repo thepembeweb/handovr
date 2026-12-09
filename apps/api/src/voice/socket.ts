@@ -17,6 +17,7 @@ import type {
 import {
   assessCallerIntent,
   callerClosingSpeech,
+  discoveryAbort,
   discoveryContextLimits,
   minimumCallerControlMs,
   unknownAnswer,
@@ -139,11 +140,11 @@ class RelayConnection {
     this.log.info({ event, traceId: this.binding?.traceId, ...metadata });
   }
 
-  private invalidate() {
+  private invalidate(reason: symbol) {
     this.epoch++;
     if (this.generation) {
       clearTimeout(this.generation.timer);
-      this.generation.controller.abort();
+      this.generation.controller.abort(reason);
     }
     this.generation = undefined;
     return this.epoch;
@@ -215,13 +216,14 @@ class RelayConnection {
 
     if (event.type === "prompt") {
       if (!event.last) return;
+      this.trace("voice_final_prompt", { sequence });
       if (this.phase === "establishing")
         this.provisional.set(sequence, { event, arrival });
       else if (this.binding)
         this.capture(this.binding, sequence, event, arrival);
       const precedingQuestion = this.lastQuestion;
       this.lastQuestion = undefined;
-      const epoch = this.invalidate();
+      const epoch = this.invalidate(discoveryAbort.caller_interruption);
       this.enqueue(async () => {
         const receipt = this.receipts.get(sequence);
         if (this.phase === "active" && this.binding && receipt)
@@ -245,7 +247,7 @@ class RelayConnection {
       const interrupted = this.lastOutput;
       if (this.lastQuestion)
         this.lastQuestion = { ...this.lastQuestion, interrupted: true };
-      this.invalidate();
+      this.invalidate(discoveryAbort.caller_interruption);
       this.enqueue(async () => {
         if (this.phase !== "active") return;
         normalizeRelayEvent(
@@ -434,6 +436,7 @@ class RelayConnection {
     precedingQuestion?: QuestionContext,
   ) {
     this.resetSilence();
+    const started = performance.now();
     const persisted = await this.repository.persistAcceptedEvidence(
       session,
       [receipt],
@@ -446,7 +449,10 @@ class RelayConnection {
     this.receipts.delete(receipt.sequence);
     if (!persisted.includes(receipt.eventId)) return;
     const { sequence, text } = receipt;
-    this.trace("voice_sme_turn", { sequence });
+    this.trace("voice_sme_turn", {
+      sequence,
+      evidenceWriteMs: performance.now() - started,
+    });
     if (this.phase !== "active") return;
     this.utterances = [...this.utterances.slice(-3), text];
     let callerControl = false;
@@ -474,7 +480,9 @@ class RelayConnection {
       if (direction === "stop") {
         // This decision comes from an admitted final transcript. A later prompt
         // may have superseded its generation but cannot revoke the stop.
-        const stoppingEpoch = this.invalidate();
+        const stoppingEpoch = this.invalidate(
+          discoveryAbort.caller_interruption,
+        );
         this.callerStopping = true;
         await this.closeOnCallerStop(
           session,
@@ -563,6 +571,12 @@ class RelayConnection {
         {
           signal: generation.controller.signal,
           questions: [...this.discoveryQuestions],
+          onDiagnosticsWritten: (elapsedMs, confirmed) =>
+            this.trace("voice_discovery_diagnostics_write", {
+              sequence,
+              elapsedMs,
+              outcome: confirmed ? "confirmed" : "unconfirmed",
+            }),
           requestsRemaining: callerControl ? 0 : requestsRemaining,
           onModelRequested: durable
             ? () => {
@@ -946,6 +960,7 @@ class RelayConnection {
         delivery: "generated",
         interrupted: false,
       };
+    const persistedAt = performance.now();
     const persisted = await this.repository.persistTurn(
       session,
       id,
@@ -957,6 +972,11 @@ class RelayConnection {
       decisionKey,
     );
     if (!persisted || !this.current(epoch)) return false;
+    this.trace("voice_assistant_persisted", {
+      sequence,
+      elapsedMs: performance.now() - persistedAt,
+    });
+    const submissionStarted = performance.now();
     return this.repository.output(
       session,
       id,
@@ -976,6 +996,7 @@ class RelayConnection {
         }
         this.trace("voice_first_text", {
           sequence,
+          assistantWriteToSubmissionMs: performance.now() - submissionStarted,
           ...(responseAt === undefined
             ? {}
             : { responseToOutboundMs: Date.now() - responseAt }),
@@ -1025,7 +1046,12 @@ class RelayConnection {
       );
     }
     this.discardProvisional(reason);
-    this.invalidate();
+    const abortReason: Partial<Record<keyof typeof closeReason, symbol>> = {
+      withdraw: discoveryAbort.consent_withdrawal,
+      timeout: discoveryAbort.runtime_deadline,
+      shutdown: discoveryAbort.runtime_shutdown,
+    };
+    this.invalidate(abortReason[reason] ?? discoveryAbort.session_termination);
     this.setupAbort.abort();
     clearTimeout(this.silence);
     clearTimeout(this.duration);

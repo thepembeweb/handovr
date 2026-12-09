@@ -6,7 +6,9 @@ import { describe, expect, it, vi } from "vitest";
 import { validateClaimEvidence } from "../src/evidence.js";
 import {
   createDiscoveryExecutor,
+  discoveryAbort,
   discoveryContextLimits,
+  type DiscoveryObservation,
   questionHistoryEntries,
   type AnalysisContext,
   type DiscoveryAnalysisModel,
@@ -79,6 +81,159 @@ function coverage(
 }
 
 describe("bounded discovery graph", () => {
+  it("prevents entry when the monotonic budget expires during invocation bookkeeping", async () => {
+    const sim = simulation();
+    const analyzeTurn = vi
+      .fn<DiscoveryAnalysisModel["analyzeTurn"]>()
+      .mockResolvedValue({ ok: true, value: blankProposal() });
+    const clock = vi.spyOn(performance, "now");
+    const execute = createDiscoveryExecutor({
+      repository: sim.repo,
+      now: sim.now,
+      modelTimeoutMs: 200,
+      model: { modelId: "fixture", analyzeTurn },
+    });
+    try {
+      const result = await execute(sim.admit("Finance reviews the request."), {
+        ...control(),
+        onModelRequested: () => {
+          clock.mockReturnValue(performance.now() + 201);
+        },
+      });
+      expect(result).toMatchObject({ kind: "failure", reason: "timeout" });
+      expect(analyzeTurn).not.toHaveBeenCalled();
+    } finally {
+      clock.mockRestore();
+    }
+  });
+
+  it("counts time spent observing durable admission before adapter entry", async () => {
+    const sim = simulation();
+    const clock = vi.spyOn(performance, "now").mockReturnValue(0);
+    const analyzeTurn = vi.fn<DiscoveryAnalysisModel["analyzeTurn"]>();
+    const observed: DiscoveryObservation[] = [];
+    try {
+      const execute = createDiscoveryExecutor({
+        repository: sim.repo,
+        now: sim.now,
+        modelTimeoutMs: 100,
+        model: { modelId: "fixture", analyzeTurn },
+        observe: (event) => {
+          observed.push(event);
+          if (event.event === "invocation_admission")
+            clock.mockReturnValue(100);
+        },
+      });
+      await execute(sim.admit("Finance reviews the request."), {
+        ...control(),
+        beforeModel: async () => true,
+      });
+      expect(analyzeTurn).not.toHaveBeenCalled();
+      expect(observed).toContainEqual(
+        expect.objectContaining({
+          event: "model_aborted",
+          diagnostic: "model_deadline",
+          invocationCount: 0,
+        }),
+      );
+    } finally {
+      clock.mockRestore();
+    }
+  });
+
+  it.each(["model_deadline", "runtime_deadline"] as const)(
+    "takes the earlier %s after context cloning and avoids bookkeeping and adapter entry",
+    async (reason) => {
+      const sim = simulation();
+      const input = sim.admit("Finance reviews the request.");
+      if (reason === "runtime_deadline")
+        sim.advance(sim.liveUntil - sim.now() - 100);
+      let monotonic = 0;
+      const clock = vi
+        .spyOn(performance, "now")
+        .mockImplementation(() => monotonic);
+      const realClone = structuredClone;
+      const clone = vi
+        .spyOn(globalThis, "structuredClone")
+        .mockImplementation((value, options) => {
+          const copied = realClone(value, options);
+          if (
+            value &&
+            typeof value === "object" &&
+            "data" in value &&
+            "omitted" in value
+          )
+            monotonic = 150;
+          return copied;
+        });
+      const analyzeTurn = vi.fn<DiscoveryAnalysisModel["analyzeTurn"]>();
+      const beforeEntry = vi.fn();
+      const observed: DiscoveryObservation[] = [];
+      try {
+        const execute = createDiscoveryExecutor({
+          repository: sim.repo,
+          now: sim.now,
+          modelTimeoutMs: reason === "model_deadline" ? 100 : 200,
+          model: { modelId: "fixture", analyzeTurn },
+          observe: (event) => observed.push(event),
+        });
+        await execute(input, { ...control(), onModelRequested: beforeEntry });
+        expect(observed).toContainEqual(
+          expect.objectContaining({
+            event: "model_aborted",
+            diagnostic: reason,
+            invocationCount: 0,
+          }),
+        );
+        expect(beforeEntry).not.toHaveBeenCalled();
+        expect(analyzeTurn).not.toHaveBeenCalled();
+        expect(sim.snapshot().claims).toEqual([]);
+      } finally {
+        clone.mockRestore();
+        clock.mockRestore();
+      }
+    },
+  );
+
+  it.each(["before clone", "during bookkeeping"])(
+    "cancels %s without recording adapter entry",
+    async (location) => {
+      const sim = simulation();
+      const cancellation = new AbortController();
+      const analyzeTurn = vi.fn<DiscoveryAnalysisModel["analyzeTurn"]>();
+      const observed: DiscoveryObservation[] = [];
+      const execute = createDiscoveryExecutor({
+        repository: sim.repo,
+        now: sim.now,
+        model: { modelId: "fixture", analyzeTurn },
+        observe: (event) => observed.push(event),
+      });
+      const interrupt = () =>
+        cancellation.abort(discoveryAbort.caller_interruption);
+      const result = await execute(sim.admit("Finance reviews the request."), {
+        signal: cancellation.signal,
+        beforeModel: async () => {
+          if (location === "before clone") interrupt();
+          return true;
+        },
+        onModelRequested: interrupt,
+      });
+      expect(result.kind).toBe("cancelled");
+      expect(analyzeTurn).not.toHaveBeenCalled();
+      expect(observed.some(({ event }) => event === "model_requested")).toBe(
+        false,
+      );
+      if (location === "during bookkeeping")
+        expect(observed).toContainEqual(
+          expect.objectContaining({
+            event: "model_aborted",
+            diagnostic: "caller_interruption",
+            invocationCount: 0,
+          }),
+        );
+    },
+  );
+
   it("loads authority, calls the model once, commits drafts, then selects a single question and replays without speech", async () => {
     const sim = simulation();
     const { execute, analyzeTurn, events } = testExecutor(sim, (context) => ({

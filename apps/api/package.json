@@ -12,6 +12,7 @@
     "lint": "eslint src tests",
     "voice:operator": "node --env-file-if-exists=../../.env --import tsx src/voice/operators.ts",
     "voice:vercel": "node scripts/build-vercel.mjs",
+    "discovery:envelope": "node --import tsx scripts/discovery-envelope.mjs",
     "artifacts:evaluate": "node --import tsx tests/artifact-evaluation-cli.ts",
     "studio:provision": "node --env-file-if-exists=../../.env --import tsx src/studio/provision.ts",
     "test:e2e": "playwright test"

@@ -1,4 +1,5 @@
 import { randomUUID } from "node:crypto";
+import { createDiscoveryModelDeadline } from "./model-deadline.js";
 import { Annotation, END, START, StateGraph } from "@langchain/langgraph";
 import {
   analyzeTurnResultSchema,
@@ -31,6 +32,10 @@ import {
 } from "./question-policy.js";
 import {
   discoveryTurnRequestSchema,
+  discoveryAbort,
+  type DiscoveryDiagnostic,
+  type DiscoveryModelObservation,
+  type DiscoveryModelStage,
   minimumCallerControlMs,
   type DiscoveryAnalysisModel,
   type DiscoveryControl,
@@ -60,6 +65,10 @@ type Execution = {
 type Observation = {
   event: string;
   elapsedMs?: number;
+  diagnostic?: DiscoveryDiagnostic;
+  lastModelStage?: DiscoveryModelStage;
+  httpStatus?: number;
+  usageKnown?: boolean;
   failure?: DiscoveryFailure | undefined;
   outcome?: string;
   reason?: string | undefined;
@@ -243,33 +252,80 @@ async function invokeModel(
   analysis: AnalysisContext,
   signal: AbortSignal,
   timeoutMs: number,
-  onInvoke: () => void,
+  deadlineReason:
+    | typeof discoveryAbort.model_deadline
+    | typeof discoveryAbort.runtime_deadline,
+  started: number,
+  beforeEntry: (() => void) | undefined,
+  onEntry: () => void,
+  observe: (event: Observation) => void,
 ): ReturnType<DiscoveryAnalysisModel["analyzeTurn"]> {
-  const timeout = AbortSignal.timeout(timeoutMs);
-  const combined = AbortSignal.any([signal, timeout]);
-  const cancelled = () => ({
-    ok: false as const,
-    category: signal.aborted ? ("cancelled" as const) : ("timeout" as const),
-  });
-  if (combined.aborted) return cancelled();
-  let abort: (() => void) | undefined;
-  try {
-    const expiration = new Promise<ReturnType<typeof cancelled>>((resolve) => {
-      abort = () => resolve(cancelled());
-      combined.addEventListener("abort", abort, { once: true });
+  const deadline = createDiscoveryModelDeadline(
+    signal,
+    timeoutMs,
+    deadlineReason,
+    started,
+  );
+  const combined = deadline.signal;
+  let lastStage: DiscoveryModelStage | undefined;
+  let observing = true;
+  let entered = false;
+  const entryObservations: DiscoveryModelObservation[] = [];
+  const report = (event: DiscoveryModelObservation) => {
+    if (!observing || combined.aborted) return;
+    if (event.event !== "model_diagnostic") lastStage = event.event;
+    if (entered) observe(event);
+    else entryObservations.push(event);
+  };
+  const cancelled = (usage?: DiscoveryUsage) => {
+    const reason = (
+      Object.keys(discoveryAbort) as Array<keyof typeof discoveryAbort>
+    ).find((key) => discoveryAbort[key] === combined.reason);
+    const diagnostic =
+      reason === "model_deadline" &&
+      (lastStage === "http_headers" || lastStage === "http_body_started")
+        ? "body_deadline"
+        : (reason ?? "external_cancellation");
+    observe({
+      event: "model_aborted",
+      diagnostic,
+      invocationCount: entered ? 1 : 0,
+      ...(lastStage && { lastModelStage: lastStage }),
+      elapsedMs: performance.now() - started,
     });
-    onInvoke();
-    const result = await Promise.race([
-      model.analyzeTurn(structuredClone(analysis), combined),
-      expiration,
-    ]);
-    return combined.aborted ? cancelled() : result;
+    return {
+      ok: false as const,
+      category: deadline.timedOut()
+        ? ("timeout" as const)
+        : ("cancelled" as const),
+      usage,
+    };
+  };
+  try {
+    if (!deadline.isActive()) return cancelled();
+    const request = structuredClone(analysis);
+    if (!deadline.isActive()) return cancelled();
+    beforeEntry?.();
+    if (!deadline.isActive()) return cancelled();
+    let pending: ReturnType<DiscoveryAnalysisModel["analyzeTurn"]>;
+    try {
+      pending = model.analyzeTurn(request, combined, report, deadline.isActive);
+    } finally {
+      // Record actual entry even if an injected adapter throws synchronously.
+      // Buffer its immediate observations so no observer runs at the entry fence.
+      entered = true;
+      onEntry();
+      entryObservations.forEach(observe);
+    }
+    const result = await Promise.race([pending, deadline.interrupted]);
+    return !deadline.isActive() || !result ? cancelled(result?.usage) : result;
   } catch {
-    return combined.aborted
-      ? cancelled()
-      : { ok: false, category: "provider_unavailable" };
+    return deadline.isActive()
+      ? { ok: false, category: "provider_unavailable" }
+      : cancelled();
   } finally {
-    if (abort) combined.removeEventListener("abort", abort);
+    observing = false;
+    deadline.close();
   }
 }
 
@@ -459,29 +515,44 @@ export function createDiscoveryExecutor(
       const outcome = stopped(state);
       if (outcome) return { outcome };
       const { execution, analysis, liveUntil } = state;
-      if (
-        execution.control.beforeModel &&
-        !(await execution.control.beforeModel())
-      )
-        return failureOutcome("persistence_failure");
+      const admissionStarted = performance.now();
+      const admitted = execution.control.beforeModel
+        ? await execution.control.beforeModel()
+        : undefined;
+      const start = performance.now();
+      const remaining = Math.max(0, liveUntil - now());
+      if (admitted !== undefined) {
+        observe(execution, {
+          event: "invocation_admission",
+          elapsedMs: start - admissionStarted,
+          outcome: admitted ? "completed" : "failed",
+        });
+        if (!admitted) return failureOutcome("persistence_failure");
+      }
       const afterReservation = stopped(state);
       if (afterReservation) return { outcome: afterReservation };
-      const start = performance.now();
       const result = await invokeModel(
         model,
         analysis,
         execution.control.signal,
-        Math.max(1, Math.min(modelTimeoutMs, Math.ceil(liveUntil - now()))),
+        Math.min(modelTimeoutMs, remaining),
+        remaining <= modelTimeoutMs
+          ? discoveryAbort.runtime_deadline
+          : discoveryAbort.model_deadline,
+        start,
+        execution.control.onModelRequested,
         () => {
           execution.modelInvocations++;
-          execution.control.onModelRequested?.();
           observe(execution, { event: "model_requested", invocationCount: 1 });
         },
+        (event) => observe(execution, event),
       );
       observe(execution, {
         event: "model_responded",
         elapsedMs: performance.now() - start,
         outcome: result.ok ? "ok" : result.category,
+        invocationCount: execution.modelInvocations,
+        usageKnown: result.usage !== undefined,
         ...(result.usage
           ? {
               inputTokens: result.usage.inputTokens,
@@ -785,7 +856,7 @@ export function createDiscoveryExecutor(
     const execution: Execution = {
       request: request.data,
       control,
-      traceId: randomUUID(),
+      traceId: control.traceId ?? randomUUID(),
       modelInvocations: 0,
     };
     if (
