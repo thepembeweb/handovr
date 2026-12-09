@@ -34,3 +34,7 @@ On 2026-12-09 the owner reported USD 0.001 for the Handovr-only OpenAI key as of
 ## Discovery timeout follow-up
 
 Review the scoped run 3 decision and the deterministic timing results. If the owner approves one paid measurement and confirms current Handovr-only usage, use the explicit, single-request no-call diagnostic before deciding the next voice window. Its 20 s result is a diagnostic sample only. The 6.5 s production timeout and caller-side latency targets remain controlling. Count acknowledgements and meaningful adaptive replies separately. Continue to require independent overlapping active sessions, durable silence closure and verified restoration of both original callbacks. [Latency diagnostics](m6-discovery-latency-diagnostics.md)
+
+## M6-B-LA01 result
+
+The standalone diagnostic returned a valid proposal after 15.028 s, with most of the elapsed time before response headers. The measurement exceeded the production 6.5 s reference. Review the timing and resolve the pending charge before requesting another paid operation. The proposed repeat requires its own approval. [LA01 evidence](../acceptance/M6-B-LA01-openai-discovery-diagnostic.md)
