@@ -17,6 +17,25 @@ flowchart LR
 4. Build with `pnpm build` and `pnpm --filter @handovr/api voice:vercel`. Record deployment identity, SHA, region, protection and actual Function maximum. Verify signed HTTP and WSS, cookie and deep-link behavior, cold starts and graceful shutdown. Set effective interview duration using the verified maximum and the accepted connection and shutdown reserves.
 5. Measure database checkout, queries and transactions, lock and pool waits, and backend region latency. Compare Neon capacity with Vercel concurrency and the per-instance pool size.
 
+## Staging-only Twilio ingress
+
+The dedicated voice hostname is `handovr-m6-voice-preview.vercel.app`. It targets voice-only Preview `dpl_7PcXsQx7rkJh4UJwJ1GdaLBUNhBW` from `m6-integrated-qa-submission` at `5c4838d085242e956a65d7e59f2c8a34c3fc5148`. Studio stays on its protected `handovr-m6-staging-preview.vercel.app` alias and deployment `dpl_HXWxptkUdzxU1pCETzZpNcAoUSy5`.
+
+| Public method | Exact path             | Purpose                                              |
+| ------------- | ---------------------- | ---------------------------------------------------- |
+| POST          | `/api/voice/inbound`   | Initial signed webhook and invitation prompt.        |
+| POST          | `/api/voice/admission` | Signed invitation submission with its callback step. |
+| POST          | `/api/voice/consent`   | Signed consent decision with its callback step.      |
+| POST          | `/api/voice/status`    | Signed call status.                                  |
+| POST          | `/api/voice/end`       | Signed Relay end callback.                           |
+| WebSocket GET | `/api/voice/stream`    | Signed upgrade and persisted session binding.        |
+
+Produce the pinned Vercel build with the standard package command. Assemble a separate Build Output v3 directory using only `functions/api/voice/{inbound,admission,consent,status,end,stream}.func` from that output. In `config.json`, allow POST on the five exact HTTP paths and GET on the exact stream path, then return HTTP 404 for the remaining routes. Copy no Studio or static output and no worker functions. Use the dedicated HTTPS hostname as the voice deployment's `PUBLIC_BASE_URL` and set `STUDIO_ENABLED=false` only for that deployment. Reuse the M6 branch-scoped runtime configuration and the exact bundled signature, invitation, consent and execution rules. The voice function limits are 15 seconds for HTTP and 300 seconds for the stream. The controlled-run package requires `VOICE_MAX_MODEL_REQUESTS=5` and `DEPLOYMENT_SESSION_MAX_SECONDS=160` at startup, and leaves the compiled application logic intact.
+
+Deploy to Preview with deployment protection active. Assign only the dedicated voice hostname to the voice package. Use authorized Vercel test access to verify signed HTTP and WebSocket handling, reject unsigned and invalid signatures and unbound setup, and verify the default deny for Studio, assets, both dispatch endpoints and unintended methods. Only after these checks, add a Deployment Protection Exception for the dedicated voice hostname. Repeat the tests without the Vercel test access header and verify Vercel sign-in still protects Studio and the generated voice URL. [Vercel Deployment Protection Exceptions](https://vercel.com/docs/deployment-protection/methods-to-bypass-deployment-protection/deployment-protection-exceptions) · [Isolation test results](../acceptance/M6-integrated-qa-and-submission.md#staging-only-twilio-ingress)
+
+Roll back before reassigning or reusing the voice hostname. In the M6 Vercel project's Deployment Protection settings, remove the exception for `handovr-m6-voice-preview.vercel.app` and confirm that a signed request without Vercel credentials is redirected to sign-in. Verify the Studio alias still points to its protected deployment and its health returns HTTP 200 via authenticated access. The voice alias can then be removed or pointed to a separately verified protected deployment. Obtain approval for a future Twilio cutover and its rollback before opening the window. Restore the original M1 callbacks and verify both destinations immediately when the run completes or aborts. [Vercel exception removal](https://vercel.com/docs/deployment-protection/methods-to-bypass-deployment-protection/deployment-protection-exceptions#removing-a-deployment-protection-exception)
+
 ## Dispatch
 
 ```mermaid
