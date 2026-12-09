@@ -1,6 +1,6 @@
 # M6 real-model discovery evaluation
 
-The model metadata check confirmed availability of `gpt-4.1-mini-2025-04-14` with the existing operator configuration. The actual costs request returned HTTP 403. No real-model evaluation has run.
+The model metadata check confirmed availability of `gpt-4.1-mini-2025-04-14` with the existing operator configuration. The operator key cannot read organization costs. The owner reported USD 0.001 for the Handovr-only key from 2026-12-08 at 00:00 UTC, checked 2026-12-09 at 14:40 UTC, leaving USD 0.249 of the acceptance allowance at that timestamp. No real-model evaluation has run.
 
 Use the production discovery adapter with bounded synthetic turns and the deterministic application path. Cover the complete process, vague answer, hidden exception, missing approval, contradictory durations, unsupported business rule, consent and scope, and explicit termination. Include supplier onboarding, expense approval and incident management. Preserve the existing gold cases and prompt identifier. [Evaluation specification](../../specs/05-discovery-evaluation.md) · [Historical harness](../runbooks/m2-discovery-evaluations.md)
 
