@@ -3553,6 +3553,99 @@ run("M3 disposable PostgreSQL persistence", () => {
     },
   );
 
+  it("settles an admitted invocation that expires before adapter entry without reusing it", async () => {
+    const active = await session();
+    const input = await admit(active);
+    const transport = vi.fn<typeof fetch>();
+    const adapter = openAiDiscoveryModel({ apiKey: "fixture" }, transport);
+    const analyzeTurn = vi.spyOn(adapter, "analyzeTurn");
+    const execute = createDurableVoiceDiscovery(
+      pool,
+      {
+        ...config,
+        OPENAI_TIMEOUT_MS: 500,
+      },
+      adapter,
+    );
+    const request = { session: active, eventId: input.idempotencyKey };
+    const control = {
+      signal: signal(),
+      questions: [],
+      consecutiveFailures: 0,
+      requestsRemaining: 1,
+    };
+    const actualNow = performance.now.bind(performance);
+    const mock = vi.spyOn(performance, "now");
+    const onModelRequested = vi.fn(() =>
+      mock.mockImplementation(() => actualNow() + 501),
+    );
+    try {
+      expect(
+        await execute(request, { ...control, onModelRequested }),
+      ).toMatchObject({
+        kind: "failure",
+        reason: "timeout",
+      });
+    } finally {
+      mock.mockRestore();
+    }
+    expect(onModelRequested).toHaveBeenCalledTimes(1);
+    const { rows } = await pool.query(
+      `SELECT o.invocation_started_at, o.decision, u.invocation_entered_at, u.outcome,
+        u.input_tokens, u.output_tokens, u.estimated_micro_usd
+      FROM handovr_m1.discovery_operations o
+      JOIN handovr_m1.discovery_usage u USING (project_id, interview_id, operation_key)
+      WHERE o.project_id=$1 AND o.interview_id=$2 AND o.operation_key=$3`,
+      [...bind(active), input.idempotencyKey],
+    );
+    expect(rows).toMatchObject([
+      {
+        invocation_started_at: expect.any(Date),
+        decision: { kind: "failure", reason: "timeout" },
+        invocation_entered_at: null,
+        outcome: "timeout",
+        input_tokens: null,
+        output_tokens: null,
+        estimated_micro_usd: null,
+      },
+    ]);
+    const trace = await readDiscoveryTrace(second, active);
+    expect(
+      trace.find(({ stage }) => stage === "invocation_admission")?.metadata,
+    ).toMatchObject({ outcome: "completed" });
+    expect(
+      trace.find(({ stage }) => stage === "model_aborted")?.metadata,
+    ).toMatchObject({ diagnostic: "model_deadline", invocationCount: 0 });
+    expect(
+      trace.find(({ stage }) => stage === "model_responded")?.metadata,
+    ).toMatchObject({
+      outcome: "timeout",
+      invocationCount: 0,
+      usageKnown: false,
+    });
+    expect(
+      trace.some(({ stage }) =>
+        ["model_requested", "adapter_entered", "http_submitted"].includes(
+          stage,
+        ),
+      ),
+    ).toBe(false);
+    expect(
+      await discovery.findCommittedTurnId(
+        active,
+        input.idempotencyKey,
+        signal(),
+      ),
+    ).toBe(input.turnId);
+    expect(await dbClaims(active)).toHaveLength(0);
+    expect(await execute(request, control)).toMatchObject({
+      kind: "operation_recovery",
+      state: "finished",
+    });
+    expect(analyzeTurn).not.toHaveBeenCalled();
+    expect(transport).not.toHaveBeenCalled();
+  });
+
   it("attributes slow evidence, reservation and context reads before model admission", async () => {
     const active = await session();
     const originalEvidence = voice.persistAcceptedEvidence.bind(voice);

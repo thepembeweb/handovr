@@ -229,14 +229,13 @@ export async function persistDiscoveryObservations(
     (event) =>
       event.event === "model_requested" && event.metadata.invocationCount === 1,
   );
-  const responded =
-    entered &&
-    trace.find(
-      (event) =>
-        event.event === "model_responded" &&
-        event.traceId === entered.traceId &&
-        event.index > entered.index,
-    );
+  const responded = trace.find(
+    (event) =>
+      event.event === "model_responded" &&
+      (entered
+        ? event.traceId === entered.traceId && event.index > entered.index
+        : event.metadata.invocationCount === 0),
+  );
   const response = responded && events[responded.index];
   const result = modelResultSchema.safeParse(response?.outcome);
   const writes = await Promise.allSettled([
@@ -256,14 +255,15 @@ export async function persistDiscoveryObservations(
       },
       databaseBudget(AbortSignal.timeout(300)),
     ),
-    ...(entered
+    ...(entered || responded
       ? [
           transaction(
             pool,
             async (client) => {
               await client.query(
                 `UPDATE handovr_m1.discovery_usage u SET
-          invocation_entered_at = coalesce(u.invocation_entered_at, clock_timestamp()),
+          invocation_entered_at = CASE WHEN $11::boolean
+            THEN coalesce(u.invocation_entered_at, clock_timestamp()) ELSE u.invocation_entered_at END,
           finished_at = CASE WHEN $7::text IS NOT NULL THEN clock_timestamp() ELSE u.finished_at END,
           outcome = $7, input_tokens = $8, output_tokens = $9, estimated_micro_usd = $10
           FROM handovr_m1.discovery_operations o
@@ -277,6 +277,7 @@ export async function persistDiscoveryObservations(
                   optional(count).parse(response?.outputTokens) ?? null,
                   optional(measurement).parse(response?.estimatedMicroUsd) ??
                     null,
+                  entered !== undefined,
                 ],
               );
             },

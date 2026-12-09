@@ -122,6 +122,14 @@ const fixture = {
   VOICE_RUNTIME_MAX_SECONDS: "300",
 };
 const root = new URL("../../../.vercel/output/functions/api/", import.meta.url);
+const streamBundle = await readFile(
+  new URL("voice/stream.func/index.mjs", root),
+  "utf8",
+);
+assert.doesNotMatch(
+  streamBundle,
+  /confirm-owner-approval|authorized_live_provider/,
+);
 const outputRoot = new URL("../../", root);
 const manifest = JSON.parse(
   await readFile(new URL("config.json", outputRoot), "utf8"),

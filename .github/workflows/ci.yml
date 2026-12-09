@@ -49,7 +49,7 @@ jobs:
         env:
           M1_TEST_DATABASE_URL: postgresql://postgres@127.0.0.1:${{ job.services.postgres.ports[5432] }}/handovr_m1
       - run: pnpm --silent discovery:evaluate
-      - run: pnpm --filter @handovr/api discovery:envelope --dry-run
+      - run: pnpm --filter @handovr/api discovery:envelope
       - run: pnpm --silent artifacts:evaluate
       - run: pnpm build
       - run: pnpm --filter @handovr/api voice:vercel

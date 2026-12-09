@@ -84,6 +84,7 @@ export interface DiscoveryControl {
   beforeModel?: () => Promise<boolean>;
   traceId?: string;
   onDiagnosticsWritten?: (elapsedMs: number, confirmed: boolean) => void;
+  // Charge the local request allowance conservatively before model entry.
   onModelRequested?: (() => void) | undefined;
   questionHistory?: readonly string[];
   questionAttempts?: readonly DiscoveryQuestion[];
@@ -127,6 +128,8 @@ export interface DiscoveryAnalysisModel {
     context: AnalysisContext,
     signal: AbortSignal,
     observe?: (event: DiscoveryModelObservation) => void,
+    // Check the owner's cutoff and signal expiry without a new timer.
+    isExecutionActive?: () => boolean,
   ): Promise<
     | { ok: true; value: AnalyzeTurnResult; usage?: DiscoveryUsage | undefined }
     | {

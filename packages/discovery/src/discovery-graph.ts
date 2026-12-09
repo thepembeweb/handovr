@@ -1,4 +1,5 @@
 import { randomUUID } from "node:crypto";
+import { createDiscoveryModelDeadline } from "./model-deadline.js";
 import { Annotation, END, START, StateGraph } from "@langchain/langgraph";
 import {
   analyzeTurnResultSchema,
@@ -254,19 +255,27 @@ async function invokeModel(
   deadlineReason:
     | typeof discoveryAbort.model_deadline
     | typeof discoveryAbort.runtime_deadline,
-  onInvoke: () => void,
+  started: number,
+  beforeEntry: (() => void) | undefined,
+  onEntry: () => void,
   observe: (event: Observation) => void,
 ): ReturnType<DiscoveryAnalysisModel["analyzeTurn"]> {
-  const deadline = new AbortController();
-  const started = performance.now();
-  const timer = setTimeout(() => deadline.abort(deadlineReason), timeoutMs);
-  const combined = AbortSignal.any([signal, deadline.signal]);
+  const deadline = createDiscoveryModelDeadline(
+    signal,
+    timeoutMs,
+    deadlineReason,
+    started,
+  );
+  const combined = deadline.signal;
   let lastStage: DiscoveryModelStage | undefined;
   let observing = true;
+  let entered = false;
+  const entryObservations: DiscoveryModelObservation[] = [];
   const report = (event: DiscoveryModelObservation) => {
     if (!observing || combined.aborted) return;
     if (event.event !== "model_diagnostic") lastStage = event.event;
-    observe(event);
+    if (entered) observe(event);
+    else entryObservations.push(event);
   };
   const cancelled = (usage?: DiscoveryUsage) => {
     const reason = (
@@ -280,42 +289,43 @@ async function invokeModel(
     observe({
       event: "model_aborted",
       diagnostic,
+      invocationCount: entered ? 1 : 0,
       ...(lastStage && { lastModelStage: lastStage }),
       elapsedMs: performance.now() - started,
     });
     return {
       ok: false as const,
-      category:
-        combined.reason === deadlineReason
-          ? ("timeout" as const)
-          : ("cancelled" as const),
+      category: deadline.timedOut()
+        ? ("timeout" as const)
+        : ("cancelled" as const),
       usage,
     };
   };
-  let abort: (() => void) | undefined;
   try {
-    if (combined.aborted) return cancelled();
-    const expiration = new Promise<undefined>((resolve) => {
-      abort = () => resolve(undefined);
-      combined.addEventListener("abort", abort, { once: true });
-    });
+    if (!deadline.isActive()) return cancelled();
     const request = structuredClone(analysis);
-    onInvoke();
-    const result = await Promise.race([
-      model.analyzeTurn(request, combined, report),
-      expiration,
-    ]);
-    if (!combined.aborted && performance.now() - started >= timeoutMs)
-      deadline.abort(deadlineReason);
-    return combined.aborted || !result ? cancelled(result?.usage) : result;
+    if (!deadline.isActive()) return cancelled();
+    beforeEntry?.();
+    if (!deadline.isActive()) return cancelled();
+    let pending: ReturnType<DiscoveryAnalysisModel["analyzeTurn"]>;
+    try {
+      pending = model.analyzeTurn(request, combined, report, deadline.isActive);
+    } finally {
+      // Record actual entry even if an injected adapter throws synchronously.
+      // Buffer its immediate observations so no observer runs at the entry fence.
+      entered = true;
+      onEntry();
+      entryObservations.forEach(observe);
+    }
+    const result = await Promise.race([pending, deadline.interrupted]);
+    return !deadline.isActive() || !result ? cancelled(result?.usage) : result;
   } catch {
-    return combined.aborted
-      ? cancelled()
-      : { ok: false, category: "provider_unavailable" };
+    return deadline.isActive()
+      ? { ok: false, category: "provider_unavailable" }
+      : cancelled();
   } finally {
     observing = false;
-    clearTimeout(timer);
-    if (abort) combined.removeEventListener("abort", abort);
+    deadline.close();
   }
 }
 
@@ -505,20 +515,22 @@ export function createDiscoveryExecutor(
       const outcome = stopped(state);
       if (outcome) return { outcome };
       const { execution, analysis, liveUntil } = state;
-      if (execution.control.beforeModel) {
-        const started = performance.now();
-        const admitted = await execution.control.beforeModel();
+      const admissionStarted = performance.now();
+      const admitted = execution.control.beforeModel
+        ? await execution.control.beforeModel()
+        : undefined;
+      const start = performance.now();
+      const remaining = Math.max(0, liveUntil - now());
+      if (admitted !== undefined) {
         observe(execution, {
           event: "invocation_admission",
-          elapsedMs: performance.now() - started,
+          elapsedMs: start - admissionStarted,
           outcome: admitted ? "completed" : "failed",
         });
         if (!admitted) return failureOutcome("persistence_failure");
       }
       const afterReservation = stopped(state);
       if (afterReservation) return { outcome: afterReservation };
-      const start = performance.now();
-      const remaining = Math.max(1, Math.ceil(liveUntil - now()));
       const result = await invokeModel(
         model,
         analysis,
@@ -527,9 +539,10 @@ export function createDiscoveryExecutor(
         remaining <= modelTimeoutMs
           ? discoveryAbort.runtime_deadline
           : discoveryAbort.model_deadline,
+        start,
+        execution.control.onModelRequested,
         () => {
           execution.modelInvocations++;
-          execution.control.onModelRequested?.();
           observe(execution, { event: "model_requested", invocationCount: 1 });
         },
         (event) => observe(execution, event),
@@ -538,6 +551,7 @@ export function createDiscoveryExecutor(
         event: "model_responded",
         elapsedMs: performance.now() - start,
         outcome: result.ok ? "ok" : result.category,
+        invocationCount: execution.modelInvocations,
         usageKnown: result.usage !== undefined,
         ...(result.usage
           ? {

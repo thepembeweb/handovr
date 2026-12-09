@@ -1,5 +1,6 @@
 import { analyzeTurnResultSchema } from "@handovr/contracts";
 import {
+  discoveryAbort,
   discoveryContextLimits,
   type DiscoveryModelObservation,
   discoveryInstructions,
@@ -133,13 +134,13 @@ async function readResponse(
 }
 
 export function openAiDiscoveryModel(
-  settings: { apiKey: string; model?: string; timeoutMs?: number },
+  settings: { apiKey: string; model?: string },
   transport: typeof fetch = fetch,
 ): DiscoveryAnalysisModel {
   const modelId = settings.model ?? supportedDiscoveryModel;
   return {
     modelId,
-    async analyzeTurn(context, cancellation, observe) {
+    async analyzeTurn(context, signal, observe, isExecutionActive) {
       const started = performance.now();
       const report = (
         event: DiscoveryModelObservation["event"],
@@ -155,32 +156,23 @@ export function openAiDiscoveryModel(
           // Diagnostics cannot change the model outcome.
         }
       };
-      // Durable voice already has the executor deadline. The optional timeout
-      // is for direct, standalone adapter use.
-      const timeout =
-        settings.timeoutMs === undefined
-          ? undefined
-          : AbortSignal.timeout(settings.timeoutMs);
-      const signal = timeout
-        ? AbortSignal.any([cancellation, timeout])
-        : cancellation;
+      const isActive = () => (isExecutionActive?.() ?? true) && !signal.aborted;
       const aborted = () => ({
         ok: false as const,
         category:
-          timeout && signal.reason === timeout.reason
+          signal.reason === discoveryAbort.model_deadline ||
+          signal.reason === discoveryAbort.runtime_deadline
             ? ("timeout" as const)
             : ("cancelled" as const),
       });
       report("adapter_entered");
-      if (signal.aborted) return aborted();
+      if (!isActive()) return aborted();
       const invalidEnvelope = () => {
         report("model_diagnostic", { diagnostic: "invalid_envelope" });
         return { ok: false as const, category: "invalid_output" as const };
       };
       try {
-        const body = discoveryRequestBody(context, modelId);
-        signal.throwIfAborted();
-        const pending = transport("https://api.openai.com/v1/responses", {
+        const request: RequestInit = {
           method: "POST",
           headers: {
             authorization: "Bearer " + settings.apiKey,
@@ -188,11 +180,16 @@ export function openAiDiscoveryModel(
           },
           redirect: "error",
           signal,
-          body,
-        });
+          body: discoveryRequestBody(context, modelId),
+        };
+        if (!isActive()) return aborted();
+        const pending = transport(
+          "https://api.openai.com/v1/responses",
+          request,
+        );
         report("http_submitted");
         const response = await pending;
-        if (signal.aborted) {
+        if (!isActive()) {
           void response.body?.cancel().catch(() => undefined);
           return aborted();
         }
@@ -211,7 +208,7 @@ export function openAiDiscoveryModel(
         const raw = await readResponse(response, signal, () =>
           report("http_body_started"),
         );
-        if (signal.aborted) return aborted();
+        if (!isActive()) return aborted();
         if (raw === undefined) return invalidEnvelope();
         report("http_body_completed");
         let payload: unknown;
@@ -266,7 +263,7 @@ export function openAiDiscoveryModel(
           ? { ok: true, value: validated.data, usage }
           : invalidProposal();
       } catch {
-        if (signal.aborted) return aborted();
+        if (!isActive()) return aborted();
         report("model_diagnostic", { diagnostic: "transport_failure" });
         return { ok: false, category: "provider_unavailable" };
       }
