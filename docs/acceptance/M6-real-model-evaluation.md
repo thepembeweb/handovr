@@ -1,0 +1,19 @@
+# M6 real-model discovery evaluation
+
+The model metadata check confirmed availability of `gpt-4.1-mini-2025-04-14` with the existing operator configuration. The actual costs request returned HTTP 403. No real-model evaluation has run.
+
+Use the production discovery adapter with bounded synthetic turns and the deterministic application path. Cover the complete process, vague answer, hidden exception, missing approval, contradictory durations, unsupported business rule, consent and scope, and explicit termination. Include supplier onboarding, expense approval and incident management. Preserve the existing gold cases and prompt identifier. [Evaluation specification](../../specs/05-discovery-evaluation.md) · [Historical harness](../runbooks/m2-discovery-evaluations.md)
+
+For every proposed claim record its gold reference, statement, exact SME turns, semantic match, preservation of condition, negation, quantities and units, direct or inferred classification, human verdict and mismatch reason. Record unmatched gold references and duplicate proposals. Judge structural provenance and semantic support independently. Match gaps and contradictions to gold instances and review each eligible question against annotated intent.
+
+| Metric                              |            Target | M6 result |
+| ----------------------------------- | ----------------: | --------- |
+| Claim precision                     |              ≥90% | Pending   |
+| Claim recall                        |              ≥80% | Pending   |
+| Provenance validity                 |              100% | Pending   |
+| Gap recall and contradiction recall |         ≥80% each | Pending   |
+| Gap and contradiction precision     | Report separately | Pending   |
+| Question relevance                  |              ≥85% | Pending   |
+| Deterministic security              |              100% | Pending   |
+
+For each run report ID, exact SHA, model, prompt version, scenario, sample count, numerator and denominator, false positives and negatives, latency, token use, actual cost and limitations. Verify the cumulative allowance first. Keep the request count bounded and disable automatic paid retries.

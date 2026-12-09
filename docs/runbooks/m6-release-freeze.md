@@ -1,0 +1,21 @@
+# M6 release freeze
+
+The official [overview](https://twilio.devpost.com/), [rules](https://twilio.devpost.com/rules), [resources](https://twilio.devpost.com/resources) and [FAQ](https://twilio.devpost.com/details/faqs) were checked on 2026-12-09 SAST. Conversation Relay qualifies for Track 1. The deadline is 25 January 2027 at 17:00 PST, or 26 January at 03:00 SAST. The internal target is 20 January 2027. Registration and eligibility are owner-confirmed. Recheck the official rules on submission day.
+
+```mermaid
+flowchart LR
+  L[Controlled live acceptance] --> R[Independent review and passing main CI]
+  R --> J[Verified judge account and dial-in]
+  J --> P[Owner license and publication approval]
+  P --> V[Verified public video and release IDs]
+  V --> O[Owner sign-off and submission]
+  O --> F[Freeze submitted release]
+```
+
+- Record exact release SHA, Vercel ID and URL, Neon migrations, phone number, test instructions, evaluation report and owner sign-off after approved release and final live acceptance.
+- Inspect the tracked tree and reachable Git history for secrets. Audit dependency notices, synthetic data, ownership and employer IP. Review screenshots and media for personal data, invitation codes and credentials.
+- Obtain explicit license choice and repository publication approval. Verify the recognized license and immutable source SHA on the public repository.
+- Verify independent judge login and renewal, free testing access through judging, participant publication consent, public YouTube URL and runtime.
+- Submit the required English description, public repository, video, dial-in and testing instructions. Record the submission and freeze the repository, deployment and video as required. Use a separate fork for further development during the freeze.
+
+The repository remains private. License, publication, release identity, judge access, video and final sign-off are pending.
