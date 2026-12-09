@@ -10,7 +10,11 @@ flowchart LR
 
 Strict contracts bound strings, arrays and identifiers. Admission validates fine-grained claim references against the qualified snapshot and original turn provenance. App-owned metadata records source revisions, sealed sequence and job. Draft knowledge remains draft. Historical accounts confer no factual support.
 
-Proposed direct statements that rely on uncertain or contested claims become inferred. Workflow order without an ordering cue and distinctive terms from both steps in a cited claim is qualified. This check can downgrade a supported paraphrase and cannot adjudicate ordering direction. Threshold checks require a cited quantity and unit together. A single explicitly negative source cannot become a positive directive. General entailment, exceptions, units and semantic reversals still need evaluation and human review.
+Directional matching recognizes separate activity clauses in a small set of explicit before, after, followed-by, first/then and once constructions. An explicit condition must match its cited clause. An opposite direction rejects the proposal, conflicting eligible directions remain qualified, and unestablished workflow order becomes an undirected unknown connection. Unsupported graph `precedes` relationships are omitted. Rejected and superseded claims cannot establish direction.
+
+Unknown documents use bounded statements or questions for dimensions with genuine gaps. Unknown workflow nodes and branches use controlled placeholders, and unknown edges carry no condition. Factual rules and graph entities or relations require eligible evidence.
+
+Rules retain complete source wording or a validated exact partition into descriptive conditions, obligation and exception. Single quantities must match their unit in the same clause. Explicitly named expiry cases can be extracted independently. A compound rule with inseparable quantities retains the original comparison and scope in text. This approach preserves polarity, modality, approval composition and restrictions in source wording. General paraphrases, broader entailment and some valid order constructions still need human review.
 
 ```mermaid
 flowchart LR

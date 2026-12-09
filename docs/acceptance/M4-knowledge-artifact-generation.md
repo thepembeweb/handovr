@@ -2,6 +2,8 @@
 
 The accepted M3 baseline is `fd02fa8bcab77750876bf5843c84d3f2b373efb9`, with implementation head `1e00aa5321bcfe3507378109e88879b81661d699`. The baseline local run passed 446 tests including 124 PostgreSQL integrations, scripted discovery and both packaged smoke modes. [Accepted PR #6](https://github.com/thepembeweb/handovr/pull/6) · [Post-merge CI](https://github.com/thepembeweb/handovr/actions/runs/48265003698)
 
+The independent review remediation is recorded separately. [M4-R01 artifact faithfulness and publication integrity](M4-R01-artifact-faithfulness-publication-integrity.md)
+
 ## Local candidate results
 
 The full suite passed 479 tests, including 135 integrations against disposable PostgreSQL 17. All 446 baseline tests were preserved and 33 tests were added. There were zero skips. Migration 006 passed fresh setup, upgrades from 001, 002 and 005, concurrent application and replay, rollback, preservation and scoped deletion checks. Frozen installation, formatting, lint, type checking, build and both packaged smokes passed, including actual protected dispatch against local PostgreSQL.

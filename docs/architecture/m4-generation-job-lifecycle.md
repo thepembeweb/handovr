@@ -37,4 +37,17 @@ flowchart TD
   R -->|Unknown| U[Retain uncertainty]
 ```
 
-The completion key binds the original lease and sorted canonical JSON digest. A lost acknowledgement triggers a scoped read and at most one same-content replay under the original lease. Review and withdrawal revoke obsolete authority. Redacted usage can survive lost authority. Withdrawal blocks artifact access and processing under the existing policy. Accepted M3 fixture subsets still use the existing repository admission path.
+The preparation module issues an opaque batch tied to the job and lease. Publication verifies the issued command and reconstructs its content from the current qualified source inside the PostgreSQL transaction. Comparing the reconstructed digest enforces IDs, draft statuses, versions, transcript text and order, gap qualifications, source readiness and exact claim evidence.
+
+```mermaid
+flowchart LR
+  W[Worker and platform cutoff] --> P[Selection, claim and source load]
+  P --> M[Provider cutoff before completion reserve]
+  M --> C[Preparation and fenced completion]
+  C --> R[Remaining-time reconciliation or replay]
+  C --> T[Optional short telemetry window]
+```
+
+Each database operation uses the earlier absolute cutoff or its own local transaction cap. The provider monitor shares the cancellation signal and stops when synthesis returns. Admission is recorded before adapter entry, and the trace distinguishes the observed invocation count from an uncertain reservation. Supplementary telemetry runs after settlement with a 250 ms cap. The final response has a five-second margin against the packaged function limit.
+
+The completion key binds the original lease and sorted canonical JSON digest. A lost acknowledgement triggers a scoped read and at most one same-content replay under the original lease. Review and withdrawal revoke obsolete authority. Redacted usage can survive lost authority. Withdrawal blocks artifact access and processing under the existing policy. Accepted M3 fixture subsets use an explicitly test-only entry point that cannot publish a production artifact-worker attempt.

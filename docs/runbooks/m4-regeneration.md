@@ -14,4 +14,4 @@ flowchart LR
 
 Pass the exact discovery revision, review revision, sealed sequence and previous job from `listRegenerationRequirements` to `authorizeRegeneration`. The trusted server supplies the authenticated actor. The operation locks the interview and rechecks consent, source readiness and any active job. The same current authorization returns the same job ID. Later reviews supersede obsolete requirements and require a new authorization.
 
-The latest successful version is available through artifact history. Failure preserves earlier versions and records redacted execution state. Withdrawal revokes eligibility.
+Regeneration issues new preparation authority from the current job and qualified snapshot. The completion transaction reconstructs the batch before publishing the next versions. The latest successful version is available through artifact history. Failure preserves earlier versions and records redacted execution state. Withdrawal revokes eligibility.

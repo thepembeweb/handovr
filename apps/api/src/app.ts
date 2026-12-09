@@ -172,6 +172,7 @@ export async function buildApp(
         {
           inputBytes: options.ARTIFACT_MAX_INPUT_BYTES,
           deadlineMs: options.ARTIFACT_MAX_RUNTIME_MS,
+          providerMs: options.ARTIFACT_MODEL_TIMEOUT_MS,
         },
       );
     }

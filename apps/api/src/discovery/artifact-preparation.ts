@@ -14,6 +14,12 @@ import {
   sourceReadiness,
 } from "./artifact-context.js";
 import type { GenerationInput } from "./generation-jobs.js";
+import { qualifyOrdering } from "./artifact-ordering.js";
+import { supportsMaterialRule } from "./artifact-rule-evidence.js";
+import {
+  noEligibleKnowledge,
+  permitsUnknownContent,
+} from "./artifact-unknown.js";
 
 export const artifactKinds = [
   "knowledge_document",
@@ -87,40 +93,6 @@ export function artifactElements(content: ArtifactProposal): Element[] {
 
 const normalized = (value: string) =>
   value.normalize("NFKC").toLowerCase().trim().replace(/\s+/g, " ");
-const numeric = (value: string) =>
-  normalized(value).replace(/(?<=\d),(?=\d{3}\b)/g, "");
-const quantityTokens = (text: string) =>
-  (numeric(text).match(/-?\d+(?:\.\d+)?|[\p{L}]+|[%$€£]/gu) ?? []).map(
-    (token) => token.replace(/s$/, ""),
-  );
-
-function supportsThreshold(statement: string, value: number, unit: string) {
-  const words = " " + quantityTokens(statement).join(" ") + " ";
-  const units = quantityTokens(unit).join(" ");
-  return (
-    Boolean(units) &&
-    (words.includes(" " + value + " " + units + " ") ||
-      words.includes(" " + units + " " + value + " "))
-  );
-}
-
-const workflowWords = (label: string) =>
-  new Set(normalized(label).match(/[\p{L}\p{N}]{3,}/gu) ?? []);
-const orderingCue =
-  /\b(?:before|after|then|followed by|once|next|prior to|first|subsequently)\b/i;
-
-function supportsOrdering(text: string, from: string, to: string) {
-  if (!orderingCue.test(text)) return false;
-  const words = workflowWords(text);
-  const left = workflowWords(from);
-  const right = workflowWords(to);
-  return (
-    [...left].some((word) => !right.has(word) && words.has(word)) &&
-    [...right].some((word) => !left.has(word) && words.has(word))
-  );
-}
-const negative =
-  /\b(?:never|must not|cannot|may not|do not|does not|did not|no longer|prohibited)\b/i;
 
 function checkDomain(
   proposal: ArtifactProposal,
@@ -133,30 +105,9 @@ function checkDomain(
       throw new InvalidArtifact("invalid_rule");
     for (const rule of proposal.rules) {
       if (
-        [rule.conditions, rule.thresholds, rule.exceptions].some(
-          (list) => list.length > 12,
-        )
-      )
-        throw new InvalidArtifact("invalid_rule");
-      const statements = rule.sourceClaimIds.map(
-        (id) => claims.get(id)!.statement,
-      );
-      if (rule.support === "unknown" && rule.thresholds.length)
-        throw new InvalidArtifact("invalid_rule");
-      for (const { value, unit } of rule.thresholds) {
-        if (
-          !statements.some((statement) =>
-            supportsThreshold(statement, value, unit),
-          )
-        )
-          throw new InvalidArtifact("invalid_rule");
-      }
-      // A single explicitly negative source must not become a positive directive.
-      if (
-        statements.length === 1 &&
-        negative.test(statements[0]!) &&
-        !negative.test(
-          [rule.obligation, ...rule.conditions, ...rule.exceptions].join(" "),
+        !supportsMaterialRule(
+          rule,
+          rule.sourceClaimIds.map((id) => claims.get(id)!.statement),
         )
       )
         throw new InvalidArtifact("invalid_rule");
@@ -172,20 +123,30 @@ function checkDomain(
         to.kind === "start" ||
         (from.kind === "decision" &&
           edge.support !== "unknown" &&
-          !edge.condition?.trim()) ||
-        (edge.support === "direct" &&
-          (from.kind === "unknown" || to.kind === "unknown"))
+          !edge.condition)
       )
         throw new InvalidArtifact("invalid_graph");
-      if (
-        edge.support === "direct" &&
-        from.kind !== "start" &&
-        to.kind !== "end" &&
-        !edge.sourceClaimIds.some((id) =>
-          supportsOrdering(claims.get(id)!.statement, from.label, to.label),
-        )
-      )
-        edge.support = "inferred";
+      if (edge.support === "unknown") continue;
+      const outcome =
+        from.kind === "start" ||
+        to.kind === "end" ||
+        from.kind === "unknown" ||
+        to.kind === "unknown"
+          ? "unestablished"
+          : qualifyOrdering(
+              claims.values(),
+              edge.sourceClaimIds,
+              from.label,
+              to.label,
+              edge.condition,
+            );
+      if (outcome === "opposite") throw new InvalidArtifact("invalid_graph");
+      if (outcome === "disputed") edge.support = "inferred";
+      if (outcome === "unestablished") {
+        edge.support = "unknown";
+        edge.sourceClaimIds = [];
+        delete edge.condition;
+      }
     }
     if (
       proposal.unknownBranches.some(
@@ -193,6 +154,21 @@ function checkDomain(
       )
     )
       throw new InvalidArtifact("invalid_graph");
+  }
+  if (proposal.type === "knowledge_graph") {
+    const nodes = new Map(proposal.nodes.map((node) => [node.id, node]));
+    proposal.edges = proposal.edges.filter((edge) => {
+      if (edge.relation !== "precedes") return true;
+      const outcome = qualifyOrdering(
+        claims.values(),
+        edge.sourceClaimIds,
+        nodes.get(edge.from)!.label,
+        nodes.get(edge.to)!.label,
+      );
+      if (outcome === "opposite") throw new InvalidArtifact("invalid_graph");
+      if (outcome === "disputed") edge.support = "inferred";
+      return outcome !== "unestablished";
+    });
   }
 }
 
@@ -240,7 +216,7 @@ export function emptyArtifactSynthesis(): ArtifactSynthesis {
       type: "knowledge_document",
       sections: [
         {
-          content: "The interview established no eligible factual claims.",
+          content: noEligibleKnowledge,
           support: "unknown",
           sourceClaimIds: [],
         },
@@ -274,6 +250,15 @@ export function prepareArtifactBatch(
         .filter(({ resolutionStatus }) => resolutionStatus === "open")
         .flatMap(({ claimIds }) => claimIds),
     );
+    const unresolved = new Set(
+      source.gaps
+        .filter(
+          ({ generationDisposition }) =>
+            generationDisposition === "actionable" ||
+            generationDisposition === "reassess_resolution",
+        )
+        .map(({ dimensionId }) => dimensionId),
+    );
     for (const proposal of Object.values(synthesis)) {
       if (!artifactProposalSchema.safeParse(proposal).success)
         throw new InvalidArtifact(
@@ -296,6 +281,12 @@ export function prepareArtifactBatch(
         )
           item.support = "inferred";
       }
+      if (!permitsUnknownContent(proposal, unresolved, claims.size > 0))
+        throw new InvalidArtifact(
+          proposal.type === "knowledge_document"
+            ? "invalid_output"
+            : "invalid_graph",
+        );
       checkDomain(proposal, claims);
     }
     const transcript = [...source.turns].sort(
@@ -496,9 +487,13 @@ export function renderWorkflowMermaid(
           ? condition
             ? " -->|" + label(condition) + "| "
             : " --> "
-          : " -. " +
-            label([support, condition].filter(Boolean).join(": ")) +
-            " .-> ") +
+          : support === "unknown"
+            ? " -.- "
+            : " -. " +
+              label(
+                ["inferred or disputed", condition].filter(Boolean).join(": "),
+              ) +
+              " .-> ") +
         ids.get(to),
     ),
     ...artifact.unknownBranches.flatMap(({ nodeId, description }, index) => [

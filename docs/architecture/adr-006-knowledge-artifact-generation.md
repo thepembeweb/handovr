@@ -15,4 +15,6 @@ flowchart LR
   F --> G[PostgreSQL fenced completion]
 ```
 
+M4-R01 adds directional qualification, extractive rule support, opaque preparation with transactional reconstruction, and an absolute execution cutoff. The existing PostgreSQL tables and completion digest remain authoritative. [M4-R01 remediation](../acceptance/M4-R01-artifact-faithfulness-publication-integrity.md)
+
 A valid reference identifies the cited claim and canonical SME turns. Semantic quality, caller experience and live latency require separate evidence. [M4 acceptance](../acceptance/M4-knowledge-artifact-generation.md)

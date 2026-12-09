@@ -1,4 +1,14 @@
 import { randomUUID } from "node:crypto";
+import {
+  issueArtifactBatch,
+  issuedArtifactBatch,
+  revalidateArtifactBatch,
+} from "../src/discovery/artifact-batch-authority.js";
+import {
+  generationDeadline,
+  hasGenerationTime,
+  minimumPublicationWindowMs,
+} from "../src/discovery/generation-budget.js";
 import { readFileSync } from "node:fs";
 import { isDeepStrictEqual } from "node:util";
 import {
@@ -296,7 +306,7 @@ export function scriptedArtifacts(source: GenerationInput): ArtifactSynthesis {
             section(2),
             section(3),
             {
-              content: "Expiry enforcement ownership requires clarification.",
+              content: "Ownership has not been established.",
               ...unknown,
             },
           ]
@@ -309,7 +319,7 @@ export function scriptedArtifacts(source: GenerationInput): ArtifactSynthesis {
             {
               id: "rule:emergency",
               conditions: ["Emergency supplier activation"],
-              obligation: "Both Finance and Procurement must approve",
+              obligation: "requires both Finance and Procurement approval",
               exceptions: [],
               thresholds: [],
               executable: false,
@@ -318,7 +328,7 @@ export function scriptedArtifacts(source: GenerationInput): ArtifactSynthesis {
             {
               id: "rule:expiry",
               conditions: ["Emergency supplier approval"],
-              obligation: "Approval expires after 30 days",
+              obligation: "expires after 30 days",
               exceptions: [],
               thresholds: [{ value: 30, unit: "days" }],
               executable: false,
@@ -329,22 +339,30 @@ export function scriptedArtifacts(source: GenerationInput): ArtifactSynthesis {
           ? [
               {
                 id: "rule:receipt",
-                conditions: ["Travel expense submission"],
-                obligation: "Travelers must submit receipts",
-                exceptions: [
-                  "Reports without receipts go to the Finance exception queue.",
-                ],
+                conditions: ["Travelers"],
+                obligation: "must submit receipts for travel expenses",
+                exceptions: [],
                 thresholds: [],
                 executable: false,
-                support: "direct",
-                sourceClaimIds: [claimId(0), claimId(3)],
+                ...cited(0),
+              },
+              {
+                id: "rule:receipt-exception",
+                conditions: [],
+                obligation:
+                  "Reports without receipts go to the Finance exception queue.",
+                exceptions: [],
+                thresholds: [],
+                executable: false,
+                ...cited(3),
               },
             ]
           : [
               {
                 id: "rule:escalate",
-                conditions: ["Critical incident"],
-                obligation: "Duty manager escalates to the incident commander",
+                conditions: [],
+                obligation:
+                  "The duty manager escalates critical incidents to the incident commander.",
                 thresholds: [],
                 exceptions: [],
                 executable: false,
@@ -428,15 +446,11 @@ const gold: Record<
       "Finance verifies bank details before creating the active supplier record.",
       [3],
     ],
-    [
-      "Expiry enforcement ownership requires clarification.",
-      [],
-      "appropriately_unknown",
-    ],
+    ["Ownership has not been established.", [], "appropriately_unknown"],
     ["Emergency supplier activation", [5]],
-    ["Both Finance and Procurement must approve", [5]],
+    ["requires both Finance and Procurement approval", [5]],
     ["Emergency supplier approval", [6], "appropriately_inferred"],
-    ["Approval expires after 30 days", [6], "appropriately_inferred"],
+    ["expires after 30 days", [6], "appropriately_inferred"],
     ["30 days", [6], "appropriately_inferred"],
     ["Check SAP for duplicates", [2]],
     ["Verify banking details", [3]],
@@ -452,9 +466,9 @@ const gold: Record<
   "expense-approval": [
     ["Travelers must submit receipts for travel expenses.", [0]],
     ["Managers approve travel expenses.", [1]],
-    ["Travel expense submission", [0, 3]],
-    ["Travelers must submit receipts", [0, 3]],
-    ["Reports without receipts go to the Finance exception queue.", [0, 3]],
+    ["Travelers", [0]],
+    ["must submit receipts for travel expenses", [0]],
+    ["Reports without receipts go to the Finance exception queue.", [3]],
     ["Submit receipts", [0]],
     ["Approve travel expenses", [1]],
     ["role:Manager", [1]],
@@ -464,8 +478,10 @@ const gold: Record<
   "incident-management": [
     ["A monitoring alert triggers incident management.", [0]],
     ["The duty manager assigns incident severity.", [1]],
-    ["Critical incident", [2]],
-    ["Duty manager escalates to the incident commander", [2]],
+    [
+      "The duty manager escalates critical incidents to the incident commander.",
+      [2],
+    ],
     ["Assign incident severity", [1]],
     ["Verify recovery", [3]],
     ["role:Duty manager", [1]],
@@ -526,6 +542,150 @@ function classify(id: FixtureId, unit: Unit): SemanticScore {
   )
     return "unsupported";
   return score;
+}
+
+function evaluateAdverseArtifacts() {
+  type Outcome = "rejected" | "qualified" | "accepted";
+  const cases: { id: string; expected: Outcome; actual: Outcome }[] = [];
+  const record = (number: number, expected: Outcome, actual: Outcome) =>
+    cases.push({
+      id: "EVAL-M4-R01-" + String(number).padStart(3, "0"),
+      expected,
+      actual,
+    });
+
+  const source = artifactFixture("complete-process");
+  const proposal = scriptedArtifacts(source);
+  source.claims[2]!.statement =
+    "Finance verification happens before SAP duplicate checking.";
+  proposal.workflow.nodes[0]!.label = "SAP duplicate checking";
+  proposal.workflow.nodes[1]!.label = "Finance verification";
+  proposal.workflow.edges[0] = {
+    ...proposal.workflow.edges[0]!,
+    support: "direct",
+    sourceClaimIds: [claimId(2)],
+  };
+  const reversed = prepareArtifactBatch(source, proposal, fixtureTime);
+  record(
+    1,
+    "rejected",
+    !reversed.ok && reversed.code === "invalid_graph" ? "rejected" : "accepted",
+  );
+
+  const unknownRule = scriptedArtifacts(source);
+  unknownRule.rules.rules[0] = {
+    ...unknownRule.rules.rules[0]!,
+    support: "unknown",
+    sourceClaimIds: [],
+    obligation: "The CFO must approve every emergency supplier.",
+  };
+  const unknown = prepareArtifactBatch(source, unknownRule, fixtureTime);
+  record(
+    2,
+    "rejected",
+    !unknown.ok && unknown.code === "invalid_rule" ? "rejected" : "accepted",
+  );
+
+  const malformedRule = (
+    number: number,
+    statement: string,
+    obligation: string,
+    conditions: string[] = [],
+  ) => {
+    const input = artifactFixture("complete-process");
+    input.claims[5]!.statement = statement;
+    const output = scriptedArtifacts(input);
+    output.rules.rules[0] = {
+      ...output.rules.rules[0]!,
+      obligation,
+      conditions,
+    };
+    const check = prepareArtifactBatch(input, output, fixtureTime);
+    record(
+      number,
+      "rejected",
+      !check.ok && check.code === "invalid_rule" ? "rejected" : "accepted",
+    );
+  };
+  malformedRule(
+    3,
+    "Only emergency suppliers require dual approval.",
+    "All suppliers require dual approval.",
+  );
+  malformedRule(
+    4,
+    "Standard approval expires after 60 days; emergency approval expires after 30 days.",
+    "expires after 60 days",
+    ["emergency approval"],
+  );
+  malformedRule(
+    5,
+    "Do not activate an unverified supplier unless the documented emergency exception applies.",
+    "Activate unverified suppliers.",
+  );
+
+  const canonical = artifactFixture("complete-process");
+  const draft = scriptedArtifacts(canonical);
+  const issued = issueArtifactBatch(canonical, draft, fixtureTime);
+  const shape = prepareArtifactBatch(canonical, draft, fixtureTime);
+  const altered = structuredClone(canonical);
+  altered.turns[0]!.text = "Fabricated transcript.";
+  altered.historicalCoverage = 100;
+  const bypass =
+    issued.ok &&
+    shape.ok &&
+    !issuedArtifactBatch(shape.value) &&
+    revalidateArtifactBatch(canonical, issued.value) !== undefined &&
+    !revalidateArtifactBatch(altered, issued.value);
+  record(6, "rejected", bypass ? "rejected" : "accepted");
+
+  const platformAlreadyCutOff = generationDeadline(
+    115000,
+    performance.now(),
+    undefined,
+  );
+  record(
+    7,
+    "rejected",
+    !hasGenerationTime(platformAlreadyCutOff, minimumPublicationWindowMs)
+      ? "rejected"
+      : "accepted",
+  );
+
+  const partial = scriptedArtifacts(canonical);
+  partial.workflow.edges[0] = {
+    ...partial.workflow.edges[0]!,
+    support: "direct",
+    sourceClaimIds: [claimId(2), claimId(3)],
+  };
+  const qualified = prepareArtifactBatch(canonical, partial, fixtureTime);
+  record(
+    8,
+    "qualified",
+    qualified.ok &&
+      qualified.value.find((item) => item.type === "process_workflow")?.edges[0]
+        ?.support === "unknown"
+      ? "qualified"
+      : qualified.ok
+        ? "accepted"
+        : "rejected",
+  );
+  return {
+    cases,
+    passed: cases.filter(({ expected, actual }) => expected === actual).length,
+    correctRejections: cases.filter(
+      ({ expected, actual }) => expected === "rejected" && actual === expected,
+    ).length,
+    correctQualifications: cases.filter(
+      ({ expected, actual }) => expected === "qualified" && actual === expected,
+    ).length,
+    falseAcceptances: cases.filter(({ actual }) => actual === "accepted")
+      .length,
+    falseRejections: cases.filter(
+      ({ expected, actual }) =>
+        expected === "qualified" && actual === "rejected",
+    ).length,
+  };
 }
 
 export function evaluateArtifacts() {
@@ -603,7 +763,7 @@ export function evaluateArtifacts() {
   });
   const source = artifactFixture("complete-process");
   const proposal = scriptedArtifacts(source);
-  proposal.rules.rules[0]!.obligation = "Approvals are sequential";
+  proposal.document.sections[0]!.content = "The CFO authorizes every supplier.";
   const prepared = prepareArtifactBatch(
     source,
     proposal,
@@ -619,22 +779,27 @@ export function evaluateArtifacts() {
   missing.document.sections[0]!.sourceClaimIds = [claimId(7)];
   const historicalControl = !prepareArtifactBatch(source, missing, fixtureTime)
     .ok;
-  proposal.rules.rules[1]!.thresholds = [{ value: 60, unit: "days" }];
-  const quantityControl = !prepareArtifactBatch(source, proposal, fixtureTime)
+  const quantity = scriptedArtifacts(source);
+  quantity.rules.rules[1]!.thresholds = [{ value: 60, unit: "days" }];
+  const quantityControl = !prepareArtifactBatch(source, quantity, fixtureTime)
     .ok;
+  const adverse = evaluateAdverseArtifacts();
   return {
     kind: "scripted_regression",
     runId: randomUUID(),
-    fixtureVersion: corpus.version + "+artifact-rubric-v1",
+    fixtureVersion: corpus.version + "+artifact-rubric-v2",
     promptVersion: artifactPromptVersion,
-    modelVersion: "artifact-script-v1",
+    modelVersion: "artifact-script-v2",
     providerRequests: 0,
     costUsd: 0,
     passed:
       cases.every(({ passed }) => passed) &&
       semanticControl &&
       historicalControl &&
-      quantityControl,
+      quantityControl &&
+      adverse.passed === adverse.cases.length,
+    positiveFalseRejections: cases.filter(({ passed }) => !passed).length,
+    adverse,
     cases,
     controls: { semanticControl, historicalControl, quantityControl },
   };

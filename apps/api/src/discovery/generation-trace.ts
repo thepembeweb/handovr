@@ -6,7 +6,9 @@ export const generationTraceSchema = z
   .object({
     contextBytes: boundedInteger(artifactLimits.inputBytes).optional(),
     model: z.enum(["gpt-4.1-mini-2025-04-14", "scripted"]).optional(),
-    promptVersion: z.literal("knowledge-artifacts-v1").optional(),
+    promptVersion: z
+      .enum(["knowledge-artifacts-v1", "knowledge-artifacts-v2"])
+      .optional(),
     actualInvocations: boundedInteger(1).optional(),
     providerResponse: z.enum(["confirmed", "unconfirmed"]).optional(),
     inputTokens: boundedInteger(1_000_000).optional(),

@@ -8,6 +8,8 @@ export const secret = z.string().min(43).max(256);
 export const packagedVoiceRuntimeSeconds = 300;
 export const generationDispatchPath = "/api/internal/artifact-dispatch";
 export const generationFunctionDurationSeconds = 120;
+export const artifactResponseReserveMs = 5000;
+export const artifactCompletionReserveMs = 15000;
 const positiveSeconds = z.coerce.number().int().min(1).max(1800);
 
 const httpsOrigin = z
@@ -89,10 +91,23 @@ export const voiceSettingsSchema = z
       .number()
       .int()
       .min(20000)
-      .max(115000)
+      .max(generationFunctionDurationSeconds * 1000 - artifactResponseReserveMs)
       .optional(),
   })
   .superRefine((value, ctx) => {
+    if (
+      value.ARTIFACT_MAX_RUNTIME_MS !== undefined &&
+      value.ARTIFACT_MODEL_TIMEOUT_MS !== undefined &&
+      value.ARTIFACT_MODEL_TIMEOUT_MS + artifactCompletionReserveMs >
+        value.ARTIFACT_MAX_RUNTIME_MS
+    ) {
+      ctx.addIssue({
+        code: z.ZodIssueCode.custom,
+        path: ["ARTIFACT_MODEL_TIMEOUT_MS"],
+        message:
+          "Provider timeout and completion reserve must fit the artifact worker budget",
+      });
+    }
     if (
       value.ARTIFACT_GENERATION_ENABLED === "true" &&
       value.VOICE_DISCOVERY_MODE !== "durable"

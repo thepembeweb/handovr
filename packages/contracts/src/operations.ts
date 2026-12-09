@@ -28,6 +28,7 @@ export const operationFailureSchema = z.enum([
   "persistence_failure",
   "invalid_source",
   "commit_unconfirmed",
+  "budget_exhausted",
 ]);
 export const invitationAdmissionInputSchema = z
   .object({

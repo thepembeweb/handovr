@@ -258,10 +258,10 @@ describe("M4 artifact preparation", () => {
     expect(
       result.value.find((artifact) => artifact.type === "process_workflow")
         ?.edges[0]?.support,
-    ).toBe("inferred");
+    ).toBe("unknown");
   });
 
-  it("accepts an explicitly qualified workflow loop and uses derived literal Markdown and Mermaid", () => {
+  it("qualifies an unsupported loop and escapes labels in derived Markdown and Mermaid", () => {
     const proposal = scriptedArtifacts(source());
     proposal.document.sections[0]!.content =
       "Review [details](https://example.test) & *symbols*";
@@ -288,7 +288,7 @@ describe("M4 artifact preparation", () => {
     expect(mermaid).toContain(
       'n0["SAP #91;#34;quoted#34;#93; #37;#37; #35;#59; #60; literal"]',
     );
-    expect(mermaid).toContain("n1 -. inferred .-> n0");
+    expect(mermaid).toContain("n1 -.- n0");
     expect(mermaid).not.toContain("%%");
   });
 
