@@ -10,6 +10,7 @@ import {
 import type { OperationResult } from "./ports.js";
 import type {
   ClosureReason,
+  DiscoveryCompletionAssessment,
   DiscoveryRepositoryPort,
   DiscoveryTurnRequest,
 } from "./runtime-types.js";
@@ -32,6 +33,10 @@ type Simulation = {
   liveUntil: number;
   admitted: Map<string, string>;
   commits: Map<string, TurnChanges>;
+  closure?: {
+    reason: ClosureReason | "withdrawn";
+    completion?: DiscoveryCompletionAssessment | undefined;
+  };
 };
 
 const scopeKey = ({ projectId, interviewId }: Scope) =>
@@ -62,6 +67,10 @@ export class SimulatedDiscoveryRepository implements DiscoveryRepositoryPort {
   inspect(scope: Scope): Snapshot | undefined {
     const snapshot = this.#interviews.get(scopeKey(scope))?.snapshot;
     return snapshot && structuredClone(snapshot);
+  }
+
+  inspectClosure(scope: Scope): Simulation["closure"] {
+    return structuredClone(this.#interviews.get(scopeKey(scope))?.closure);
   }
 
   admitTurn({
@@ -203,6 +212,7 @@ export class SimulatedDiscoveryRepository implements DiscoveryRepositoryPort {
     scope: Scope,
     sessionId: string,
     reason: ClosureReason | "withdrawn",
+    completion?: DiscoveryCompletionAssessment,
   ): boolean {
     const record = this.#interviews.get(scopeKey(scope));
     const interview = record?.snapshot.interview;
@@ -215,6 +225,7 @@ export class SimulatedDiscoveryRepository implements DiscoveryRepositoryPort {
       return false;
     const status = reason === "withdrawn" ? "cancelled" : "completed";
     if (!validateTransition(interview.status, status).allowed) return false;
+    record.closure = structuredClone({ reason, completion });
     const at = new Date(this.now()).toISOString();
     record.snapshot = {
       ...record.snapshot,

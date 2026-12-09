@@ -7,7 +7,9 @@ import type {
   DiscoveryAnalysisModel,
 } from "../../src/runtime.js";
 
-export const scriptedModelVersion = "discovery-script-v1";
+import { businessProcessDiscoveryProfile } from "../../src/profile.js";
+
+export const scriptedModelVersion = "discovery-script-v2";
 
 export const blankProposal = (): AnalyzeTurnResult => ({
   newClaims: [],
@@ -85,7 +87,83 @@ function claimRef(context: AnalysisContext["data"], statement: string): string {
   return id;
 }
 
+const vague: Script = () => ({
+  ...blankProposal(),
+  proposedNextAction: "request_clarification",
+});
+const contextualConfirmation: Script = ({ currentTurn }) => {
+  const question = currentTurn.precedingQuestion;
+  const statement = {
+    "Does Finance approve emergency suppliers?":
+      "Finance always approves emergency suppliers.",
+    "Does Procurement approve new vendors?":
+      "Procurement always approves new vendors.",
+    "Does the manager approve these exceptions?":
+      "The manager always approves these exceptions.",
+  }[question?.text ?? ""];
+  if (!statement) throw new Error("Missing fixture question");
+  return {
+    ...blankProposal(),
+    newClaims: [
+      claim(currentTurn.id, "confirmation", "business_rule", statement),
+    ],
+  };
+};
+const expiry30 = "Emergency approval expires after 30 days.";
+const expiry60 = "Emergency approval expires after 60 days.";
+const ownerUnknown = "The owner of expiry verification is unknown.";
+const expiryClaim: Script = ({ currentTurn }) => ({
+  ...blankProposal(),
+  newClaims: [claim(currentTurn.id, "expiry", "constraint", expiry30)],
+});
+const expiryConflict: Script = (context) => ({
+  ...blankProposal(),
+  newClaims: [claim(context.currentTurn.id, "later", "constraint", expiry60)],
+  potentialContradictions: [
+    {
+      claimRefs: [claimRef(context, expiry30), "proposal:later"],
+      description:
+        "Emergency approval duration conflicts between 30 and 60 days.",
+    },
+  ],
+});
+const unresolvedOwnership: Script = () => ({
+  ...blankProposal(),
+  newGaps: [
+    gap(
+      "ownership",
+      ownerUnknown,
+      "Who checks whether the approval has expired?",
+      [],
+      "critical",
+    ),
+  ],
+});
 const scripts: Record<string, readonly Script[]> = {
+  "eval-r01-001": [blankProposal],
+  "eval-r01-002": [
+    contextualConfirmation,
+    contextualConfirmation,
+    contextualConfirmation,
+  ],
+  "eval-r01-003": [vague, vague, vague, vague],
+  "eval-r01-004": [unresolvedOwnership, blankProposal, blankProposal],
+  "eval-r01-005": [expiryClaim, expiryConflict],
+  "eval-r01-006": [expiryClaim],
+  "eval-r01-007": [
+    (context) => ({
+      ...expiryClaim(context),
+      newGaps: unresolvedOwnership(context).newGaps,
+      coverageUpdates: assessments(
+        context.currentTurn.id,
+        businessProcessDiscoveryProfile.dimensions
+          .map((dimension) => dimension.id)
+          .filter((id) => id !== "activities"),
+      ),
+    }),
+    expiryConflict,
+    ...Array.from({ length: 7 }, () => blankProposal),
+  ],
   "complete-process": [
     ({ currentTurn: { id } }) => ({
       ...blankProposal(),

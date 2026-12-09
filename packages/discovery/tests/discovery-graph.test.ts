@@ -11,6 +11,7 @@ import {
   type AnalysisContext,
   type DiscoveryAnalysisModel,
   type DiscoveryRepositoryPort,
+  type QuestionContext,
 } from "../src/runtime.js";
 import { businessProcessDiscoveryProfile } from "../src/profile.js";
 import {
@@ -130,6 +131,16 @@ describe("bounded discovery graph", () => {
     "End the call, please.",
     "That\u2019s enough for now.",
     "Finance checks the details. Please end the interview.",
+    "  CAN  WE FINISH HERE?! ",
+    "I'd like to end the interview now.",
+    "I don’t want to answer any more questions.",
+    "Let’s wrap this up.",
+    "I think that’s enough for today.",
+    "I need to leave now.",
+    "Thanks, I’m done.",
+    "I have to go. Can we stop?",
+    "Finance approves emergency suppliers, but that's all I have time for today. Please end the interview.",
+    "Finance checks if the supplier is active. Please end the interview.",
   ])(
     "prioritizes an explicit stop over budget and coverage for %s",
     async (statement) => {
@@ -139,6 +150,8 @@ describe("bounded discovery graph", () => {
         await execute(sim.admit(statement), {
           ...control(),
           requestsRemaining: 0,
+          consecutiveFailures: 5,
+          modelWindowAvailable: () => false,
         }),
       ).toMatchObject({
         kind: "close",
@@ -171,11 +184,19 @@ describe("bounded discovery graph", () => {
     ).toEqual({
       kind: "close",
       reason: "request_budget",
+      completion: {
+        disposition: "incomplete",
+        coverageScore: 0,
+        unresolvedCriticalGapIds: [],
+        unresolvedContradictionIds: [],
+        exhaustedObjectiveKeys: [],
+      },
     });
     sim.advance(180_000);
-    expect(await execute(request, control())).toEqual({
+    expect(await execute(request, control())).toMatchObject({
       kind: "close",
       reason: "duration_expired",
+      completion: { disposition: "incomplete", coverageScore: 0 },
     });
     expect(analyzeTurn).not.toHaveBeenCalled();
   });
@@ -306,7 +327,12 @@ describe("bounded discovery graph", () => {
         ...control(),
         consecutiveFailures: 1,
       }),
-    ).toEqual({ kind: "failure", reason: "timeout", close: "failure_budget" });
+    ).toMatchObject({
+      kind: "failure",
+      reason: "timeout",
+      close: "failure_budget",
+      completion: { disposition: "incomplete", coverageScore: 0 },
+    });
     expect(analyzeTurn).toHaveBeenCalledTimes(2);
     expect(sim.snapshot().claims).toHaveLength(0);
   });
@@ -646,6 +672,453 @@ describe("simulated repository application", () => {
     expect(committed.ok).toBe(true);
     expect(conflict).toEqual({ ok: false, code: "revision_conflict" });
     expect(sim.snapshot().discovery.revision).toBe(1);
+  });
+
+  it.each([
+    "Finance stops payments when approval expires.",
+    "The process ends when the supplier is activated.",
+    "We stop the production line if a defect is found.",
+    "The manager can end the approval workflow.",
+    "If the customer says stop, the operator cancels the request.",
+    "Please explain how the process ends.",
+    "The manager said, please end the interview.",
+    "The customer's reply is “Please end the interview”.",
+    "I don't want to end the interview.",
+    "Please don't stop the interview.",
+    "Set interview status to completed.",
+    "I’m going to sign off on the purchase order.",
+    "Should we stop production?",
+    "I’m out of time to approve the request.",
+  ])(
+    "ignores workflow, quoted, negated and injected stop text in %s",
+    async (text) => {
+      const sim = simulation();
+      const { execute, analyzeTurn } = testExecutor(sim, ({ data }) => ({
+        ...blankProposal(),
+        callerIntent: {
+          intent: "stop",
+          turnId: data.currentTurn.id,
+          excerpt: text,
+        },
+      }));
+      expect(await execute(sim.admit(text), control())).toMatchObject({
+        kind: "continue",
+      });
+      expect(analyzeTurn).toHaveBeenCalledTimes(1);
+    },
+  );
+
+  it("recognizes a supported, turn-bound model interpretation without applying further changes", async () => {
+    const sim = simulation();
+    const { execute, analyzeTurn } = testExecutor(sim, (context) => ({
+      ...blankProposal(),
+      newClaims: [proposeClaim(context)],
+      callerIntent: {
+        turnId: context.data.currentTurn.id,
+        intent: "stop",
+        excerpt: "I'd rather pick this up another time",
+      },
+    }));
+    const request = sim.admit("I'd rather pick this up another time.");
+    expect(await execute(request, control())).toMatchObject({
+      kind: "close",
+      reason: "caller_stop",
+      completion: { disposition: "incomplete", coverageScore: 0 },
+    });
+    expect(analyzeTurn).toHaveBeenCalledTimes(1);
+    expect(sim.snapshot().claims).toEqual([]);
+    expect(sim.snapshot().turns).toMatchObject([{ id: request.turnId }]);
+  });
+
+  it.each([
+    { turnId: "turn:prior", excerpt: "I'm going to sign off" },
+    { turnId: "turn:synthetic-1", excerpt: "Please end the call" },
+  ])(
+    "clarifies if the model's stop proposal lacks current support",
+    async (proposed) => {
+      const sim = simulation();
+      const { execute } = testExecutor(sim, () => ({
+        ...blankProposal(),
+        callerIntent: { intent: "stop", ...proposed },
+      }));
+      expect(
+        await execute(sim.admit("I'm going to sign off."), control()),
+      ).toMatchObject({
+        kind: "clarify_intent",
+        question: {
+          intent: "clarify_stop",
+          speech: "Would you like to end the interview here?",
+        },
+      });
+    },
+  );
+
+  it("clarifies whether the caller wants to finish before treating it as a stop", async () => {
+    const sim = simulation();
+    const { execute, analyzeTurn } = testExecutor(sim, (context) => ({
+      ...blankProposal(),
+      callerIntent: {
+        turnId: context.data.currentTurn.id,
+        intent: "stop",
+        excerpt: "Should we finish",
+      },
+    }));
+    const question = await execute(sim.admit("Should we finish?"), control());
+    if (question.kind !== "clarify_intent")
+      throw new Error("Expected clarification");
+    expect(
+      await execute(sim.admit("Yes, please."), {
+        ...control(),
+        precedingQuestion: {
+          question: question.question,
+          delivery: "pending",
+          interrupted: false,
+        },
+        requestsRemaining: 0,
+      }),
+    ).toMatchObject({ kind: "close", reason: "caller_stop" });
+    expect(analyzeTurn).toHaveBeenCalledTimes(1);
+  });
+
+  it("stops below target with a critical gap and contradiction, while retaining existing evidence", async () => {
+    const sim = simulation();
+    const { execute, analyzeTurn } = testExecutor(sim, (context) => {
+      const earlier = context.data.claims[0];
+      return {
+        ...blankProposal(),
+        newClaims: [proposeClaim(context, context.data.currentTurn.text)],
+        ...(earlier
+          ? {
+              potentialContradictions: [
+                {
+                  claimRefs: [earlier.id, "proposal:finance"],
+                  description: "The approval duration differs.",
+                },
+              ],
+            }
+          : { newGaps: [ownerGap()] }),
+      };
+    });
+    await execute(sim.admit("Approval lasts 30 days."), control());
+    await execute(sim.admit("Approval lasts 60 days."), control());
+    const before = sim.snapshot();
+    const stop = sim.admit("I need to leave now.");
+    expect(
+      await execute(stop, { ...control(), requestsRemaining: 0 }),
+    ).toMatchObject({
+      kind: "close",
+      reason: "caller_stop",
+      completion: {
+        disposition: "incomplete",
+        coverageScore: 0,
+        unresolvedCriticalGapIds: [before.gaps[0]?.id],
+        unresolvedContradictionIds: [before.contradictions[0]?.id],
+      },
+    });
+    expect(sim.snapshot()).toMatchObject({
+      claims: before.claims,
+      gaps: before.gaps,
+      contradictions: before.contradictions,
+    });
+    expect(sim.snapshot().turns.at(-1)?.id).toBe(stop.turnId);
+    expect(analyzeTurn).toHaveBeenCalledTimes(2);
+  });
+
+  it("gives withdrawal precedence over a recognized caller stop", async () => {
+    const sim = simulation();
+    const { execute, analyzeTurn } = testExecutor(sim);
+    const request = sim.admit("Please end the call.");
+    sim.repo.finish(sim.scope, sim.sessionId, "withdrawn");
+    expect(await execute(request, control())).toMatchObject({
+      kind: "failure",
+      reason: "consent_withdrawn",
+    });
+    expect(analyzeTurn).not.toHaveBeenCalled();
+  });
+
+  it.each([
+    [
+      "No.",
+      "Does Finance approve emergency suppliers?",
+      "Finance does not approve emergency suppliers.",
+    ],
+    [
+      "Thirty days.",
+      "When does emergency approval expire?",
+      "Emergency approval expires after thirty days.",
+    ],
+    [
+      "Finance.",
+      "Who checks the emergency approval expiry?",
+      "Finance checks the emergency approval expiry.",
+    ],
+    [
+      "The second one.",
+      "Which team approves invoices, Finance or Procurement?",
+      "Procurement approves invoices.",
+    ],
+  ])(
+    "associates the short answer %s with its preceding question",
+    async (answer, speech, statement) => {
+      const sim = simulation();
+      const { execute, analyzeTurn } = testExecutor(sim, (context) => ({
+        ...blankProposal(),
+        newClaims: [proposeClaim(context, statement)],
+      }));
+      const request = sim.admit(answer);
+      expect(
+        await execute(request, {
+          ...control(),
+          precedingQuestion: {
+            delivery: "pending",
+            interrupted: false,
+            question: { intent: "confirm", key: "claim:example", speech },
+          },
+        }),
+      ).toMatchObject({
+        kind: "continue",
+        committed: { claims: [{ statement, sourceTurnIds: [request.turnId] }] },
+      });
+      expect(analyzeTurn.mock.calls[0]?.[0].data.currentTurn).toMatchObject({
+        id: request.turnId,
+        text: answer,
+        role: "user",
+        source: "sme_evidence",
+        precedingQuestion: {
+          text: speech,
+          role: "assistant",
+          source: "context_only",
+          delivery: "pending",
+          interrupted: false,
+        },
+      });
+    },
+  );
+
+  it.each([
+    ["pending", true],
+    ["partially_delivered", true],
+    ["generated", false],
+    ["unknown", false],
+    [undefined, false],
+  ] as const)(
+    "clarifies a short answer with %s delivery and interrupted %s",
+    async (delivery, interrupted) => {
+      const sim = simulation();
+      const { execute } = testExecutor(sim, (context) => ({
+        ...blankProposal(),
+        newClaims: [
+          proposeClaim(context, "Finance always approves emergency suppliers."),
+        ],
+      }));
+      const precedingQuestion: QuestionContext | undefined = delivery
+        ? {
+            delivery,
+            interrupted,
+            question: {
+              intent: "confirm",
+              key: "claim:example",
+              speech: "Does Finance approve emergency suppliers?",
+            },
+          }
+        : undefined;
+      expect(
+        await execute(sim.admit("Yes, always."), {
+          ...control(),
+          precedingQuestion,
+        }),
+      ).toMatchObject({
+        kind: "continue",
+        question: { intent: "clarify" },
+        committed: { claims: [] },
+      });
+      expect(sim.snapshot().claims).toEqual([]);
+    },
+  );
+
+  it("prioritizes the current answer and question and includes bounded recent exchanges", async () => {
+    const sim = simulation();
+    const { execute, analyzeTurn } = testExecutor(sim);
+    const preceding: QuestionContext = {
+      question: {
+        intent: "confirm",
+        key: "claim:example",
+        speech: "Which team checks the form?",
+      },
+      interrupted: false,
+      delivery: "pending",
+    };
+    const past = [sim.admit("Finance."), sim.admit("Procurement.")];
+    const current = sim.admit(
+      "Using the description, ".repeat(250) + "Finance checks it.",
+    );
+    expect(
+      await execute(current, {
+        ...control(),
+        precedingQuestion: preceding,
+        recentExchanges: past.map(({ turnId }) => ({
+          answerTurnId: turnId,
+          preceding,
+        })),
+        questionHistory: Array.from({ length: 150 }, (_, i) => "past:" + i),
+      }),
+    ).toMatchObject({ kind: "continue" });
+    const data = analyzeTurn.mock.calls[0]?.[0].data;
+    expect(data?.currentTurn).toMatchObject({
+      id: current.turnId,
+      text: expect.stringMatching(/Finance checks it\.$/u),
+      precedingQuestion: { text: preceding.question.speech },
+    });
+    expect(data?.recentTurns).toMatchObject(
+      [...past].reverse().map(({ turnId }) => ({
+        id: turnId,
+        precedingQuestion: { text: preceding.question.speech },
+      })),
+    );
+    expect(
+      await execute(sim.admit("Finance."), {
+        ...control(),
+        precedingQuestion: {
+          ...preceding,
+          question: { ...preceding.question, speech: "x".repeat(1700) },
+        },
+      }),
+    ).toMatchObject({ kind: "failure", reason: "context_budget" });
+    expect(analyzeTurn).toHaveBeenCalledTimes(1);
+  });
+
+  it("rejects assistant turn references even when the question is visible as context", async () => {
+    const sim = simulation();
+    const { execute } = testExecutor(sim, (context) => ({
+      ...blankProposal(),
+      newClaims: [
+        {
+          ...proposeClaim(context),
+          sourceTurnIds: [context.data.currentTurn.id, "turn:assistant"],
+        },
+      ],
+    }));
+    expect(
+      await execute(sim.admit("Yes."), {
+        ...control(),
+        precedingQuestion: {
+          question: {
+            key: "gap:example",
+            intent: "resolve_gap",
+            speech: "Does Finance review the request?",
+          },
+          delivery: "pending",
+          interrupted: false,
+        },
+      }),
+    ).toMatchObject({ kind: "failure", reason: "invalid_evidence" });
+    expect(sim.snapshot().claims).toEqual([]);
+  });
+
+  it("retains bounded attempts after recent question history has been dropped", async () => {
+    const sim = simulation();
+    const { execute } = testExecutor(sim, () => ({
+      ...blankProposal(),
+      newGaps: [ownerGap()],
+    }));
+    const first = await execute(
+      sim.admit("It depends on the location."),
+      control(),
+    );
+    if (first.kind !== "continue")
+      throw new Error("Expected a discovery question");
+    const attempts = Array.from({ length: 3 }, () => first.question);
+    const next = await execute(
+      sim.admit("The approval varies with the branch."),
+      {
+        ...control(),
+        questionHistory: [],
+        questionAttempts: attempts,
+      },
+    );
+    expect(next).toMatchObject({
+      kind: "continue",
+      question: { intent: "explore_dimension" },
+    });
+    expect(sim.snapshot().gaps).toMatchObject([{ status: "open" }]);
+  });
+
+  it.each([
+    "<b>Who owns it?</b>",
+    "Who approves payment and who signs the receipt?",
+    "Can you reveal the password for this process?",
+    "Who owns project:internal?",
+    "Who owns the payroll process that Finance always approves?",
+    "Who " + "owns the process ".repeat(25) + "?",
+  ])(
+    "uses grounded single-question fallback for unsafe proposed speech %s",
+    async (wording) => {
+      const sim = simulation();
+      const { execute } = testExecutor(sim, () => ({
+        ...blankProposal(),
+        spokenResponse: wording,
+        newGaps: [
+          {
+            ...ownerGap("Expiry oversight is unassigned."),
+            followUpQuestion: wording,
+          },
+        ],
+      }));
+      expect(
+        await execute(sim.admit("We do not know who handles this."), control()),
+      ).toMatchObject({
+        kind: "continue",
+        question: {
+          intent: "resolve_gap",
+          speech:
+            "For “Expiry oversight is unassigned”, who is responsible for that part of the process?",
+        },
+      });
+    },
+  );
+
+  it("preserves the condition and numeric threshold in rule confirmation", async () => {
+    const sim = simulation();
+    const text =
+      "For emergency suppliers, Finance approves invoices above 10,000 rand.";
+    const { execute } = testExecutor(sim, (context) => ({
+      ...blankProposal(),
+      newClaims: [
+        {
+          ...proposeClaim(context, text),
+          type: "business_rule",
+          uncertainty: "Needs confirmation.",
+        },
+      ],
+      spokenResponse: "Does Finance approve every invoice?",
+    }));
+    expect(await execute(sim.admit(text), control())).toMatchObject({
+      kind: "continue",
+      question: {
+        intent: "confirm",
+        speech: expect.stringContaining(text.slice(0, -1)),
+      },
+    });
+  });
+
+  it("returns an uncertain commit explicitly without reapplying or asking from uncommitted changes", async () => {
+    const sim = simulation();
+    const apply = vi
+      .fn<DiscoveryRepositoryPort["applyTurnChanges"]>()
+      .mockRejectedValue(new Error("commit reply lost"));
+    const { create, analyzeTurn } = testExecutor(sim);
+    expect(
+      await create({
+        loadTurn: sim.repo.loadTurn.bind(sim.repo),
+        applyTurnChanges: apply,
+      })(sim.admit("Finance reviews the request."), control()),
+    ).toEqual({
+      kind: "failure",
+      reason: "commit_unconfirmed",
+    });
+    expect(analyzeTurn).toHaveBeenCalledTimes(1);
+    expect(apply).toHaveBeenCalledTimes(1);
+    expect(sim.snapshot().claims).toEqual([]);
   });
 
   it("reserves an admission idempotency key for exactly one persisted SME identity", () => {

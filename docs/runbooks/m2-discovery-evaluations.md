@@ -22,6 +22,10 @@ The [gold annotations](../../evaluations/fixtures/eight-scenarios.json) describe
 
 Text matching normalizes case, Unicode and whitespace. One observed record can match one gold record. Claim matching also uses the exact type and sorted citation ordinals. Contradiction matching ignores pair order. Aggregate reports sum numerators and denominators by group. A zero denominator yields `null` as the rate. Harness tests exercise duplicates, absent answers, unmatched claims and explicit failure visibility.
 
+## M2-R01 checks
+
+The report includes a separate remediation group from [seven additive annotations](../../evaluations/fixtures/m2-r01.json). The original primary and transfer annotations remain available unchanged. A target check covers a target key, attempt ordinal or required grounded wording as annotated. A completeness check confirms the expected disposition, unresolved counts where specified, and the completion carried into the simulated closure. Selected turns also assert actual scripted model invocations. These checks measure deterministic behavior. Human semantic support, OpenAI performance and caller-perceived latency remain separate gates.
+
 ## Quality evaluation gate
 
 Scripted matches measure graph and harness regression. They cannot measure OpenAI extraction quality or caller-perceived latency. For a separately authorized real evaluation, keep the gold outside the provider input, record prompt/model snapshot, fixture version, head SHA, samples, latency, and observed or estimated spend. Adjudicators should examine source turns and conditions, units, uncertainty and negation. Paraphrases require a semantic match rubric. Review each apparent unsupported claim or contradiction and resolve annotator disagreements before publishing precision or recall. An eligible source reference can coexist with a semantically unsupported claim.

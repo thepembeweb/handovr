@@ -507,6 +507,7 @@ run("M1 real PostgreSQL and local WebSocket integration", () => {
     cap = 30,
     modelTimeout = config.OPENAI_TIMEOUT_MS,
     discovery?: CompletedTurnDiscovery,
+    maxModelRequests?: number,
   ) {
     const app = await buildApp(
       {
@@ -518,6 +519,9 @@ run("M1 real PostgreSQL and local WebSocket integration", () => {
           DEPLOYMENT_SESSION_MAX_SECONDS: cap,
           VOICE_ELIGIBILITY_CHECK_MS: 100,
           OPENAI_TIMEOUT_MS: modelTimeout,
+          ...(maxModelRequests === undefined
+            ? {}
+            : { VOICE_MAX_MODEL_REQUESTS: maxModelRequests }),
         },
       },
       model,
@@ -865,6 +869,17 @@ run("M1 real PostgreSQL and local WebSocket integration", () => {
 
       speak(socket, "Withdrawn answer.");
       await vi.waitFor(() => expect(analyze).toHaveBeenCalledTimes(3));
+      expect(
+        analyze.mock.calls[2]?.[0].data.currentTurn.precedingQuestion,
+      ).toMatchObject({
+        role: "assistant",
+        source: "context_only",
+        intent: "explore_dimension",
+        targetKey: "dimension:activities",
+        text: "What happens next in the process?",
+        delivery: "pending",
+        interrupted: false,
+      });
       const final = nextFrame(socket);
       socket.send(JSON.stringify({ type: "dtmf", digit: "9" }));
       expect(await final).toMatchObject({ type: "end" });
@@ -879,6 +894,201 @@ run("M1 real PostgreSQL and local WebSocket integration", () => {
     } finally {
       interrupted.resolve();
       withdrawn.resolve();
+      await app.close();
+    }
+  });
+
+  it("honors an admitted caller stop after the adaptive model budget is spent", async () => {
+    const { call, admission, invite } = await inviteAndAdmit();
+    await repository.consent(call, admission.step, true);
+    const analyze = vi
+      .fn<DiscoveryAnalysisModel["analyzeTurn"]>()
+      .mockResolvedValue({
+        ok: false,
+        category: "rate_limit",
+      });
+    const { discovery } = localDiscoveryFor(analyze);
+    const { app, ws } = await application(
+      vi.fn<VoiceModel>(),
+      30,
+      1000,
+      discovery,
+      1,
+    );
+    try {
+      const socket = await verifiedSetup(ws, call, admission.step);
+      const recovery = nextFrame(socket);
+      speak(socket, "Finance verifies the request.");
+      expect(await recovery).toMatchObject({
+        type: "text",
+        token: "Could you repeat the main point of your last answer?",
+      });
+      const frames: unknown[] = [];
+      socket.on("message", (data) => frames.push(JSON.parse(String(data))));
+      const closed = once(socket, "close");
+      speak(
+        socket,
+        "Finance approves emergencies, but I'd like to end the interview now.",
+      );
+      await closed;
+      expect(frames).toEqual([
+        expect.objectContaining({
+          type: "text",
+          token: "Understood. Thank you for your time.",
+        }),
+        expect.objectContaining({ type: "end" }),
+      ]);
+      expect(analyze).toHaveBeenCalledTimes(1);
+      expect(discovery).toHaveBeenCalledTimes(2);
+      expect(discovery.mock.calls[1]?.[1].requestsRemaining).toBe(0);
+      expect((await state(call))?.state).toMatchObject({
+        status: "completed",
+        consentStatus: "granted",
+      });
+      const { rows } = await pool.query<{
+        body: string;
+        delivery: string | null;
+      }>(
+        "SELECT body, delivery FROM handovr_m1.turns WHERE interview_id = $1 ORDER BY sequence",
+        [invite.interviewId],
+      );
+      expect(rows.slice(-2)).toMatchObject([
+        {
+          body: "Finance approves emergencies, but I'd like to end the interview now.",
+          delivery: null,
+        },
+        { body: "Understood. Thank you for your time.", delivery: "pending" },
+      ]);
+    } finally {
+      await app.close();
+    }
+  });
+
+  it("closes on a clear caller stop even when there is no full model window", async () => {
+    const { call, admission, invite } = await inviteAndAdmit();
+    await repository.consent(call, admission.step, true);
+    const analyze = vi.fn<DiscoveryAnalysisModel["analyzeTurn"]>();
+    const { discovery } = localDiscoveryFor(analyze);
+    const { app, ws } = await application(
+      vi.fn<VoiceModel>(),
+      3,
+      4000,
+      discovery,
+    );
+    try {
+      const socket = await verifiedSetup(ws, call, admission.step);
+      const frames: unknown[] = [];
+      socket.on("message", (data) => frames.push(JSON.parse(String(data))));
+      const closed = once(socket, "close");
+      speak(socket, "I think that's enough for today.");
+      await closed;
+      expect(frames).toEqual([
+        expect.objectContaining({
+          type: "text",
+          token: "Understood. Thank you for your time.",
+        }),
+        expect.objectContaining({ type: "end" }),
+      ]);
+      expect(analyze).not.toHaveBeenCalled();
+      const { rows } = await pool.query<{ body: string }>(
+        "SELECT body FROM handovr_m1.turns WHERE interview_id = $1 AND role = 'user'",
+        [invite.interviewId],
+      );
+      expect(rows).toEqual([{ body: "I think that's enough for today." }]);
+      expect((await state(call))?.state.terminationReason).toBe("completed");
+    } finally {
+      await app.close();
+    }
+  });
+
+  it.each([
+    "scope_conflict",
+    "revision_conflict",
+    "commit_unconfirmed",
+    "configuration_error",
+  ] as const)(
+    "ends a current %s without leaving the socket waiting or claiming a save",
+    async (reason) => {
+      const { call, admission } = await inviteAndAdmit();
+      await repository.consent(call, admission.step, true);
+      const discovery = vi
+        .fn<CompletedTurnDiscovery>()
+        .mockResolvedValue({ kind: "failure", reason });
+      const { app, ws } = await application(
+        vi.fn<VoiceModel>(),
+        30,
+        1000,
+        discovery,
+      );
+      try {
+        const socket = await verifiedSetup(ws, call, admission.step);
+        const frames: unknown[] = [];
+        socket.on("message", (data) => frames.push(JSON.parse(String(data))));
+        const closed = once(socket, "close");
+        speak(socket, "Finance verifies the request.");
+        await closed;
+        expect(frames).toEqual([
+          expect.objectContaining({
+            type: "text",
+            token:
+              "I’m having trouble continuing the interview. We’ll finish here for now.",
+          }),
+          expect.objectContaining({ type: "end" }),
+        ]);
+        expect(discovery).toHaveBeenCalledTimes(1);
+      } finally {
+        await app.close();
+      }
+    },
+  );
+
+  it("suppresses stale failure output when a newer caller stop cancels discovery", async () => {
+    const { call, admission } = await inviteAndAdmit();
+    await repository.consent(call, admission.step, true);
+    const started = deferred<AbortSignal>();
+    const release = deferred<void>();
+    const discovery = vi
+      .fn<CompletedTurnDiscovery>()
+      .mockImplementation(async (_input, { signal, requestsRemaining }) => {
+        if (requestsRemaining === 0)
+          return {
+            kind: "close",
+            reason: "caller_stop",
+            speech: "Understood. Thank you for your time.",
+          };
+        started.resolve(signal);
+        await release.promise;
+        return { kind: "failure", reason: "commit_unconfirmed" };
+      });
+    const { app, ws } = await application(
+      vi.fn<VoiceModel>(),
+      30,
+      1000,
+      discovery,
+    );
+    try {
+      const socket = await verifiedSetup(ws, call, admission.step);
+      const frames: unknown[] = [];
+      socket.on("message", (data) => frames.push(JSON.parse(String(data))));
+      const closed = once(socket, "close");
+      speak(socket, "An owner needs to check approvals.");
+      const signal = await started.promise;
+      const cancelled = once(signal, "abort");
+      speak(socket, "Thanks, I’m done.");
+      await cancelled;
+      release.resolve();
+      await closed;
+      expect(frames).toEqual([
+        expect.objectContaining({
+          type: "text",
+          token: "Understood. Thank you for your time.",
+        }),
+        expect.objectContaining({ type: "end" }),
+      ]);
+      expect(discovery).toHaveBeenCalledTimes(2);
+      expect(discovery.mock.calls[1]?.[1].requestsRemaining).toBe(0);
+    } finally {
+      release.resolve();
       await app.close();
     }
   });

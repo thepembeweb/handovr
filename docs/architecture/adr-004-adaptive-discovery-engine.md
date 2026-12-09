@@ -24,6 +24,10 @@ LangGraph's Graph API documents typed annotations, state schemas, reducer behavi
 
 The existing economical `gpt-4.1-mini-2025-04-14` snapshot supports Responses Structured Outputs. OpenAI lists the snapshot as deprecated. M2 retains it for provider compatibility and keeps the adapter's model selection explicit. The JSON Schema conversion makes optional strings nullable at the wire boundary. After parsing, the adapter restores omitted optionals and applies the original strict Zod contract, including constraints outside JSON Schema. [OpenAI model compatibility](https://developers.openai.com/api/docs/models/gpt-4.1-mini) · [OpenAI Structured Outputs](https://developers.openai.com/api/docs/guides/structured-outputs?api-mode=responses)
 
+## M2-R01 amendment
+
+The same graph now places explicit caller intent ahead of budget and coverage. Prompt v2 adds a narrow, turn-bound interpretation of caller intent and delivery-qualified preceding questions. Deterministic policy controls the objective, attempt budget, speech and completeness assessment. The simulated repository retains a typed closure assessment separately from the interview lifecycle. The existing opaque turn command and default M1 entry point remain in use. [M2-R01 remediation report](../acceptance/M2-R01-adaptive-questioning-completion-reliability.md)
+
 ## Consequences
 
 The standalone API and web app keep the accepted M1 production path. The local discovery integration requires an explicitly injected handler in a non-production app. The simulated adapter is an in-process test adapter with scoped snapshots and atomic commits. M3 owns durable implementation of the same authority and idempotency semantics. See [runtime architecture](m2-discovery-runtime.md) and the [sequencing amendment](../../specs/04-implementation-roadmap.md#owner-approved-sequencing-amendment--2026-12-08-sast).

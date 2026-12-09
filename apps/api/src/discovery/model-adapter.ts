@@ -55,6 +55,7 @@ function canonicalProposal(value: unknown): unknown {
   const parsed = recordSchema.safeParse(value);
   if (!parsed.success) return value;
   const record = parsed.data;
+  if (record.callerIntent === null) delete record.callerIntent;
   for (const [name, field] of [
     ["newClaims", "uncertainty"],
     ["coverageUpdates", "reason"],

@@ -10,13 +10,19 @@ import {
   discoveryPromptVersion,
   type AnalysisContext,
 } from "./analysis-context.js";
+import {
+  applyCallerIntentProposal,
+  assessCallerIntent,
+  callerClosingSpeech,
+} from "./caller-intent.js";
 import { DiscoveryDomainError } from "./coverage.js";
 import { EvidencePolicyError } from "./evidence.js";
 import {
-  discoveryClosure,
-  explicitStop,
+  assessCompletion,
+  contextualAnswer,
   recoveryQuestion,
   selectQuestion,
+  stopClarification,
   unknownAnswer,
 } from "./question-policy.js";
 import {
@@ -53,6 +59,12 @@ type Observation = {
   reason?: string | undefined;
   intent?: string | undefined;
   invocationCount?: number;
+  attempt?: number;
+  targetCategory?: string;
+  disposition?: string;
+  unresolvedCriticalGaps?: number;
+  unresolvedContradictions?: number;
+  exhaustedObjectives?: number;
   omittedItems?: number | undefined;
   claims?: number;
   gaps?: number;
@@ -79,6 +91,7 @@ const graphState = Annotation.Root({
   command: Annotation<ValidatedTurnApplication>(),
   committed: Annotation<TurnChanges>(),
   failure: Annotation<DiscoveryFailure>(),
+  clarifyAnswer: Annotation<boolean>(),
   outcome: Annotation<DiscoveryOutcome>(),
 });
 type State = typeof graphState.State;
@@ -129,6 +142,8 @@ function resultFailure(code: string): DiscoveryFailure {
       return "consent_required";
     case "invalid_state":
       return "lifecycle_closed";
+    case "commit_unconfirmed":
+      return "commit_unconfirmed";
     case "not_found":
     case "lease_lost":
       return "authority_lost";
@@ -219,6 +234,7 @@ async function invokeModel(
   analysis: AnalysisContext,
   signal: AbortSignal,
   timeoutMs: number,
+  onInvoke: () => void,
 ): ReturnType<DiscoveryAnalysisModel["analyzeTurn"]> {
   const timeout = AbortSignal.timeout(timeoutMs);
   const combined = AbortSignal.any([signal, timeout]);
@@ -233,6 +249,7 @@ async function invokeModel(
       abort = () => resolve(cancelled());
       combined.addEventListener("abort", abort, { once: true });
     });
+    onInvoke();
     const result = await Promise.race([
       model.analyzeTurn(structuredClone(analysis), combined),
       expiration,
@@ -290,6 +307,7 @@ export function createDiscoveryExecutor(
     execution,
     liveUntil,
     committed,
+    context,
   }: State): DiscoveryOutcome | undefined => {
     if (execution.control.signal.aborted)
       return { kind: "cancelled", ...(committed && { committed }) };
@@ -297,6 +315,7 @@ export function createDiscoveryExecutor(
       return {
         kind: "close",
         reason: "duration_expired",
+        ...(context && { completion: assessCompletion(context, committed) }),
         ...(committed && { committed }),
       };
   };
@@ -332,19 +351,39 @@ export function createDiscoveryExecutor(
       }
       if (previousCommit)
         return { outcome: { kind: "replay", committed: previousCommit } };
-      if (now() >= liveUntil)
-        return { outcome: { kind: "close", reason: "duration_expired" } };
-      const turn = context.turns.find((item) => item.id === request.turnId);
-      if (turn && explicitStop(turn.text))
+      const turn = context.turns.find((item) => item.id === request.turnId)!;
+      const preceding = control.precedingQuestion;
+      const intent = assessCallerIntent(
+        turn.text,
+        preceding?.question.intent === "clarify_stop" &&
+          !preceding.interrupted &&
+          ["pending", "confirmed_delivered"].includes(preceding.delivery),
+      );
+      if (intent === "stop")
         return {
           outcome: {
             kind: "close",
             reason: "caller_stop",
-            speech: "Understood. Thank you for your time.",
+            speech: callerClosingSpeech,
+            completion: assessCompletion(context),
+          },
+        };
+      if (now() >= liveUntil || control.modelWindowAvailable?.() === false)
+        return {
+          outcome: {
+            kind: "close",
+            reason: "duration_expired",
+            completion: assessCompletion(context),
           },
         };
       if ((control.requestsRemaining ?? 1) <= 0)
-        return { outcome: { kind: "close", reason: "request_budget" } };
+        return {
+          outcome: {
+            kind: "close",
+            reason: "request_budget",
+            completion: assessCompletion(context),
+          },
+        };
       return { context, liveUntil };
     })
     .addNode("build_context", (state): StateUpdate => {
@@ -356,6 +395,7 @@ export function createDiscoveryExecutor(
         now(),
         state.liveUntil,
         state.execution.control.questionHistory ?? [],
+        state.execution.control,
       );
       observe(state.execution, {
         event: "context_built",
@@ -369,12 +409,13 @@ export function createDiscoveryExecutor(
       if (outcome) return { outcome };
       const { execution, analysis, liveUntil } = state;
       const start = performance.now();
-      observe(execution, { event: "model_requested", invocationCount: 1 });
       const result = await invokeModel(
         model,
         analysis,
         execution.control.signal,
         Math.max(1, Math.min(modelTimeoutMs, Math.ceil(liveUntil - now()))),
+        () =>
+          observe(execution, { event: "model_requested", invocationCount: 1 }),
       );
       observe(execution, {
         event: "model_responded",
@@ -392,15 +433,77 @@ export function createDiscoveryExecutor(
             }
           : {}),
       });
+      if (execution.control.signal.aborted)
+        return { outcome: { kind: "cancelled" } };
+      const parsedAt = performance.now();
+      const parsed = result.ok
+        ? analyzeTurnResultSchema.safeParse(result.value)
+        : undefined;
+      const { currentTurn } = analysis.data;
+      const assisted = applyCallerIntentProposal(
+        currentTurn,
+        parsed?.data?.callerIntent,
+      );
+      if (assisted === "stop") {
+        const latest = await repository.loadTurn(
+          execution.request,
+          execution.control.signal,
+        );
+        if (execution.control.signal.aborted)
+          return { outcome: { kind: "cancelled" } };
+        if (!latest.ok) return failureOutcome(resultFailure(latest.code));
+        const invalid = authorityFailure(
+          latest.value.context,
+          execution.request,
+        );
+        if (invalid) return failureOutcome(invalid);
+        if (latest.value.previousCommit)
+          return {
+            outcome: { kind: "replay", committed: latest.value.previousCommit },
+          };
+        return {
+          outcome: {
+            kind: "close",
+            reason: "caller_stop",
+            speech: callerClosingSpeech,
+            completion: assessCompletion(latest.value.context),
+          },
+        };
+      }
       const after = stopped(state);
       if (after) return { outcome: after };
+      const preceding = currentTurn.precedingQuestion;
+      if (assessCallerIntent(currentTurn.text) === "clarify") {
+        if (preceding?.intent !== "clarify_stop")
+          return {
+            outcome: {
+              kind: "clarify_intent",
+              question: stopClarification(currentTurn.id),
+            },
+          };
+        return {
+          outcome: {
+            kind: "close",
+            reason: "caller_intent_unclear",
+            speech: "Thank you for your time. We can leave it here for today.",
+            completion: assessCompletion(state.context),
+          },
+        };
+      }
       if (!result.ok)
-        return result.category === "cancelled"
-          ? { outcome: { kind: "cancelled" } }
-          : { failure: result.category };
-      const parsedAt = performance.now();
-      const parsed = analyzeTurnResultSchema.safeParse(result.value);
-      const failure = parsed.success
+        return {
+          failure:
+            result.category === "cancelled"
+              ? "provider_unavailable"
+              : result.category,
+        };
+      const clarifyAnswer =
+        contextualAnswer(currentTurn.text) &&
+        (!preceding ||
+          preceding.interrupted ||
+          !["pending", "confirmed_delivered"].includes(preceding.delivery) ||
+          preceding.intent === "clarify_stop");
+      const failure = parsed?.success
         ? proposalFailure(parsed.data, analysis)
         : "invalid_output";
       observe(execution, {
@@ -408,9 +511,22 @@ export function createDiscoveryExecutor(
         elapsedMs: performance.now() - parsedAt,
         failure,
       });
-      return parsed.success && !failure
-        ? { proposal: parsed.data }
-        : { failure: failure ?? "invalid_output" };
+      if (!parsed?.success || failure)
+        return { failure: failure ?? "invalid_output" };
+      if (clarifyAnswer)
+        return {
+          clarifyAnswer,
+          proposal: {
+            ...parsed.data,
+            newClaims: [],
+            confirmedClaimIds: [],
+            potentialContradictions: [],
+            newGaps: [],
+            resolvedGaps: [],
+            coverageUpdates: [],
+          },
+        };
+      return { proposal: parsed.data };
     })
     .addNode("prepare_application", (state): StateUpdate => {
       const outcome = stopped(state);
@@ -454,11 +570,12 @@ export function createDiscoveryExecutor(
       const start = performance.now();
       // This wait is intentional. An adapter must report the real commit outcome even
       // when cancellation becomes observable during a transaction's commit.
-      const applied = await repository.applyTurnChanges(
-        state.command,
-        request,
-        control.signal,
-      );
+      const applied = await repository
+        .applyTurnChanges(state.command, request, control.signal)
+        .catch(() => ({
+          ok: false as const,
+          code: "commit_unconfirmed" as const,
+        }));
       observe(state.execution, {
         event: applied.ok ? "application_committed" : "application_rejected",
         elapsedMs: performance.now() - start,
@@ -498,19 +615,26 @@ export function createDiscoveryExecutor(
       const outcome = stopped(state);
       if (outcome) return { outcome };
       const start = performance.now();
-      const question = selectQuestion(
+      const { question, exhaustedObjectiveKeys } = selectQuestion(
         context,
         committed,
         proposal,
-        execution.control.questionHistory ?? [],
+        execution.control,
+        state.clarifyAnswer === true,
       );
-      const canComplete = discoveryClosure(context, committed);
+      const completion = assessCompletion(
+        context,
+        committed,
+        exhaustedObjectiveKeys,
+      );
+      const canComplete = completion.disposition === "sufficient";
       if (canComplete && (!question || question.intent === "explore_dimension"))
         return {
           outcome: {
             kind: "close",
             reason: "coverage_target",
             speech: closeSpeech,
+            completion,
             committed,
           },
         };
@@ -518,6 +642,10 @@ export function createDiscoveryExecutor(
         event: "question_selected",
         elapsedMs: performance.now() - start,
         intent: question?.intent,
+        ...(question && {
+          attempt: question.attempt ?? 1,
+          targetCategory: question.key.split(":")[0],
+        }),
       });
       return {
         outcome: question
@@ -525,7 +653,9 @@ export function createDiscoveryExecutor(
           : {
               kind: "close",
               reason: "questions_exhausted",
-              speech: "Thank you. We’ll finish here for now.",
+              speech:
+                "Thank you for your time. Some details still need clarification.",
+              completion,
               committed,
             },
       };
@@ -541,7 +671,13 @@ export function createDiscoveryExecutor(
       const invalid = authorityFailure(latest.value.context, request);
       if (invalid) return failureOutcome(invalid);
       if (now() >= latest.value.liveUntil)
-        return { outcome: { kind: "close", reason: "duration_expired" } };
+        return {
+          outcome: {
+            kind: "close",
+            reason: "duration_expired",
+            completion: assessCompletion(latest.value.context),
+          },
+        };
       if (latest.value.previousCommit)
         return {
           outcome: { kind: "replay", committed: latest.value.previousCommit },
@@ -556,6 +692,7 @@ export function createDiscoveryExecutor(
             kind: "failure",
             reason: state.failure,
             close: "failure_budget",
+            completion: assessCompletion(latest.value.context),
           },
         };
       return { outcome: { kind: "failure", reason: state.failure, question } };
@@ -586,20 +723,7 @@ export function createDiscoveryExecutor(
       recover: "recover",
       next: "select_action",
     })
-    .addNode("record_closure", (state): StateUpdate => {
-      if (state.outcome.kind === "close")
-        observe(state.execution, {
-          event: "closure_selected",
-          reason: state.outcome.reason,
-        });
-      return {};
-    })
-    .addEdge("record_closure", END)
-    .addConditionalEdges(
-      "select_action",
-      (state) => (state.outcome?.kind === "close" ? "close" : "end"),
-      { close: "record_closure", end: END },
-    )
+    .addEdge("select_action", END)
     .addEdge("recover", END)
     .compile();
 
@@ -637,7 +761,13 @@ export function createDiscoveryExecutor(
       // Do not race LangGraph itself against the caller signal. Nodes cooperate
       // with cancellation, and only the repository can attest to a commit.
       const result = await graph.invoke({ execution }, { recursionLimit: 10 });
-      outcome = stopped(result) ?? result.outcome;
+      const callerStopped =
+        result.outcome.kind === "close" &&
+        result.outcome.reason === "caller_stop";
+      outcome =
+        callerStopped && !control.signal.aborted
+          ? result.outcome
+          : (stopped(result) ?? result.outcome);
     } catch {
       const commit = execution.committed
         ? { committed: execution.committed }
@@ -647,6 +777,24 @@ export function createDiscoveryExecutor(
         : { kind: "failure", reason: "persistence_failure", ...commit };
     } finally {
       inFlight.delete(key);
+    }
+    if (
+      outcome.kind === "close" ||
+      (outcome.kind === "failure" && outcome.close)
+    ) {
+      const assessment = outcome.completion;
+      observe(execution, {
+        event: "closure_selected",
+        reason: outcome.kind === "close" ? outcome.reason : outcome.close,
+        disposition: assessment?.disposition ?? "not_assessed",
+        coverageAfter: assessment?.coverageScore,
+        ...(assessment && {
+          unresolvedCriticalGaps: assessment.unresolvedCriticalGapIds.length,
+          unresolvedContradictions:
+            assessment.unresolvedContradictionIds.length,
+          exhaustedObjectives: assessment.exhaustedObjectiveKeys.length,
+        }),
+      });
     }
     observe(execution, {
       event: "turn_finished",

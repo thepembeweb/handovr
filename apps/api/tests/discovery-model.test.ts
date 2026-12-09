@@ -46,6 +46,7 @@ const proposal = {
     },
   ],
   proposedNextAction: "continue",
+  callerIntent: null,
   spokenResponse: "Who approves the invoice?",
 };
 
@@ -124,10 +125,44 @@ describe("structured OpenAI discovery adapter", () => {
     if (result.ok) {
       expect(result.value.newClaims[0]).not.toHaveProperty("uncertainty");
       expect(result.value.coverageUpdates[0]).not.toHaveProperty("reason");
+      expect(result.value).not.toHaveProperty("callerIntent");
     }
   });
 
+  it("accepts the narrow stop interpretation over the mocked strict transport", async () => {
+    const callerIntent = {
+      turnId: "turn:one",
+      intent: "stop",
+      excerpt: "I'm going to sign off",
+    };
+    const adapter = openAiDiscoveryModel(
+      { apiKey: "fixture", timeoutMs: 500 },
+      vi
+        .fn<typeof fetch>()
+        .mockResolvedValue(response({ ...proposal, callerIntent })),
+    );
+    expect(
+      await adapter.analyzeTurn(context, new AbortController().signal),
+    ).toMatchObject({
+      ok: true,
+      value: { callerIntent },
+    });
+  });
+
   it.each([
+    [
+      "caller-controlled lifecycle metadata",
+      () =>
+        response({
+          ...proposal,
+          callerIntent: {
+            turnId: "turn:one",
+            intent: "stop",
+            excerpt: "Stop",
+            lifecycle: "completed",
+          },
+        }),
+    ],
     [
       "authoritative claim ID",
       () =>

@@ -3,6 +3,8 @@ import {
   type DiscoveryExecutor,
   type DiscoveryOutcome,
   type DiscoveryQuestion,
+  type QuestionAnswerLink,
+  type QuestionContext,
 } from "@handovr/discovery/runtime";
 import type { Session } from "../voice/store.js";
 
@@ -11,6 +13,10 @@ export type CompletedTurnDiscovery = (
   control: {
     signal: AbortSignal;
     questions: readonly DiscoveryQuestion[];
+    precedingQuestion?: QuestionContext | undefined;
+    recentExchanges?: readonly QuestionAnswerLink[];
+    onResolvedTurn?: (turnId: string) => void;
+    modelWindowAvailable?: () => boolean;
     requestsRemaining: number;
     consecutiveFailures: number;
   },
@@ -28,7 +34,8 @@ export function createVoiceDiscoveryHandler(
     if (control.signal.aborted) return { kind: "cancelled" };
     const turnId = await findCommittedTurnId(session, eventId, control.signal);
     if (control.signal.aborted) return { kind: "cancelled" };
-    if (!turnId) return { kind: "failure", reason: "authority_lost" };
+    if (!turnId) return { kind: "failure", reason: "persistence_failure" };
+    control.onResolvedTurn?.(turnId);
     return execute(
       {
         projectId: session.projectId,
@@ -40,7 +47,10 @@ export function createVoiceDiscoveryHandler(
       },
       {
         ...control,
-        questionHistory: control.questions.flatMap(questionHistoryEntries),
+        questionHistory: control.questions
+          .slice(-12)
+          .flatMap(questionHistoryEntries),
+        questionAttempts: control.questions,
       },
     );
   };

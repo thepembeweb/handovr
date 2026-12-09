@@ -11,6 +11,8 @@ The command runs the generic discovery graph on a synthetic supplier-onboarding 
 
 The expected path moves from 0% to 55% after the standard process and 95% after the emergency instructions. The second answer supports dual Finance and Procurement approval for emergency activation and a 30-day expiry. It leaves expiry monitoring ownership open. A later reference to an older 60-day instruction creates a potential contradiction. The final explicit stop selects closure while both unresolved items remain visible.
 
+The closure includes a typed reason and an independent completion disposition. The supplier example ends at the caller's request with unresolved ownership and a potential contradiction. The [M2-R01 evaluation](m2-discovery-evaluations.md) also exercises exhausted attempts at 85% coverage.
+
 The command uses an isolated in-process store and a scripted transport. It requires no telephone, OpenAI credentials, database, or deployment.
 
 The local voice integration tests use verified Relay-shaped messages against an actual localhost WebSocket and the existing M1 PostgreSQL evidence store. Follow the [disposable database setup](m1-local-voice-testing.md) and run this focused subset.

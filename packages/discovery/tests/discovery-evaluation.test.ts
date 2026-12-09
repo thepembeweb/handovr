@@ -61,6 +61,14 @@ describe("scripted evaluation harness", () => {
         metrics: { security: { numerator: 5, denominator: 5 } },
       },
       transfer: { cases: 2, passed: 2 },
+      remediation: {
+        cases: 7,
+        passed: 7,
+        metrics: {
+          questionTarget: { numerator: 19, denominator: 19 },
+          completeness: { numerator: 2, denominator: 2 },
+        },
+      },
     });
   });
 

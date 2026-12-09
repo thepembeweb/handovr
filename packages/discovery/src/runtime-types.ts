@@ -1,4 +1,8 @@
-import type { AnalyzeTurnResult, TurnChanges } from "@handovr/contracts";
+import type {
+  AnalyzeTurnResult,
+  ConversationTurn,
+  TurnChanges,
+} from "@handovr/contracts";
 import {
   domainIdSchema,
   idempotencyKeySchema,
@@ -28,6 +32,10 @@ export type DiscoveryTurnRequest = z.infer<typeof discoveryTurnRequestSchema>;
 export interface DiscoveryControl {
   signal: AbortSignal;
   questionHistory?: readonly string[];
+  questionAttempts?: readonly DiscoveryQuestion[];
+  precedingQuestion?: QuestionContext | undefined;
+  recentExchanges?: readonly QuestionAnswerLink[];
+  modelWindowAvailable?: (() => boolean) | undefined;
   requestsRemaining?: number;
   consecutiveFailures?: number;
 }
@@ -47,7 +55,9 @@ export interface DiscoveryRepositoryPort {
     command: ValidatedTurnApplication,
     input: DiscoveryTurnRequest,
     signal: AbortSignal,
-  ): Promise<OperationResult<TurnChanges>>;
+  ): Promise<
+    OperationResult<TurnChanges> | { ok: false; code: "commit_unconfirmed" }
+  >;
 }
 
 export interface DiscoveryUsage {
@@ -73,6 +83,7 @@ export interface DiscoveryAnalysisModel {
 
 export type QuestionIntent =
   | "clarify"
+  | "clarify_stop"
   | "confirm"
   | "investigate_contradiction"
   | "explore_exception"
@@ -83,10 +94,33 @@ export interface DiscoveryQuestion {
   intent: QuestionIntent;
   key: string;
   speech: string;
+  attempt?: number;
+  sourceTurnId?: string;
+  answer?: "unknown" | "answered";
+}
+
+export interface QuestionContext {
+  question: DiscoveryQuestion;
+  delivery: NonNullable<ConversationTurn["deliveryStatus"]> | "unknown";
+  interrupted: boolean;
+}
+
+export interface QuestionAnswerLink {
+  answerTurnId: string;
+  preceding: QuestionContext;
+}
+
+export interface DiscoveryCompletionAssessment {
+  disposition: "sufficient" | "incomplete";
+  coverageScore: number | undefined;
+  unresolvedCriticalGapIds: string[];
+  unresolvedContradictionIds: string[];
+  exhaustedObjectiveKeys: string[];
 }
 
 export type ClosureReason =
   | "caller_stop"
+  | "caller_intent_unclear"
   | "duration_expired"
   | "request_budget"
   | "coverage_target"
@@ -105,13 +139,16 @@ export type DiscoveryFailure =
   | "authority_lost"
   | "configuration_error"
   | "context_budget"
-  | "persistence_failure";
+  | "persistence_failure"
+  | "commit_unconfirmed";
 
 export type DiscoveryOutcome =
   | { kind: "continue"; question: DiscoveryQuestion; committed: TurnChanges }
+  | { kind: "clarify_intent"; question: DiscoveryQuestion }
   | {
       kind: "close";
       reason: ClosureReason;
+      completion?: DiscoveryCompletionAssessment;
       speech?: string;
       committed?: TurnChanges;
     }
@@ -123,6 +160,7 @@ export type DiscoveryOutcome =
       committed?: TurnChanges;
       question?: DiscoveryQuestion;
       close?: "failure_budget";
+      completion?: DiscoveryCompletionAssessment;
     };
 
 export type DiscoveryExecutor = (

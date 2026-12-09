@@ -12,6 +12,10 @@ import {
   createDiscoveryExecutor,
   discoveryPromptVersion,
   questionHistoryEntries,
+  unknownAnswer,
+  type DiscoveryQuestion,
+  type QuestionAnswerLink,
+  type QuestionContext,
   type DiscoveryOutcome,
   type QuestionIntent,
 } from "../../src/runtime.js";
@@ -32,7 +36,8 @@ const goldSchema = z
       z
         .object({
           id: z.string(),
-          group: z.enum(["primary", "transfer"]),
+          group: z.enum(["primary", "transfer", "remediation"]),
+          fault: z.literal("commit_unconfirmed").optional(),
           objective: z.string(),
           turns: z
             .array(
@@ -41,6 +46,7 @@ const goldSchema = z
                   answer: z.string(),
                   outcome: z.enum([
                     "continue",
+                    "clarify_intent",
                     "close",
                     "failure",
                     "admission_rejected",
@@ -50,6 +56,7 @@ const goldSchema = z
                     .array(
                       z.enum([
                         "clarify",
+                        "clarify_stop",
                         "confirm",
                         "investigate_contradiction",
                         "explore_exception",
@@ -59,6 +66,28 @@ const goldSchema = z
                     )
                     .optional(),
                   coverage: z.number().optional(),
+                  modelInvocations: z.number().int().nonnegative().optional(),
+                  target: z.string().optional(),
+                  attempt: z.number().int().positive().optional(),
+                  wordingIncludes: z.array(z.string()).optional(),
+                  completeness: z.enum(["sufficient", "incomplete"]).optional(),
+                  unresolvedCriticalGaps: z
+                    .number()
+                    .int()
+                    .nonnegative()
+                    .optional(),
+                  unresolvedContradictions: z
+                    .number()
+                    .int()
+                    .nonnegative()
+                    .optional(),
+                  preceding: z
+                    .object({
+                      text: z.string(),
+                      interrupted: z.boolean().default(false),
+                    })
+                    .strict()
+                    .optional(),
                 })
                 .strict(),
             )
@@ -94,6 +123,15 @@ export function readGold() {
   return goldSchema.parse(raw);
 }
 
+export function readRemediationGold() {
+  const path = new URL(
+    "../../../../evaluations/fixtures/m2-r01.json",
+    import.meta.url,
+  );
+  const raw: unknown = JSON.parse(readFileSync(path, "utf8"));
+  return goldSchema.parse(raw);
+}
+
 type Scenario = ReturnType<typeof readGold>["scenarios"][number];
 type ActualOutcome =
   | DiscoveryOutcome
@@ -104,7 +142,12 @@ export async function runScenario(scenario: Scenario) {
   const sim = simulation(scenario.id, scenario.objective, consent);
   let invocations = 0;
   const execute = createDiscoveryExecutor({
-    repository: sim.repo,
+    repository: scenario.fault
+      ? {
+          loadTurn: sim.repo.loadTurn.bind(sim.repo),
+          applyTurnChanges: async () => ({ ok: false, code: scenario.fault! }),
+        }
+      : sim.repo,
     model: scriptedModel(scenario.id, () => {
       invocations++;
     }),
@@ -112,7 +155,9 @@ export async function runScenario(scenario: Scenario) {
     generateId: sim.generateId,
   });
   const signal = new AbortController().signal;
-  const history: string[] = [];
+  const attempts: DiscoveryQuestion[] = [];
+  const exchanges: QuestionAnswerLink[] = [];
+  let previous: DiscoveryQuestion | undefined;
   let failures = 0;
   const transcript: {
     answer: string;
@@ -121,30 +166,64 @@ export async function runScenario(scenario: Scenario) {
     coverageBefore?: number | undefined;
     coverageAfter?: number | undefined;
     elapsedMs: number;
+    modelInvocations: number;
   }[] = [];
-  for (const { answer } of scenario.turns) {
+  for (const { answer, preceding } of scenario.turns) {
     const turn = sim.makeTurn(answer);
     const coverageBefore = sim.snapshot().discovery.coverageScore;
     const start = performance.now();
     const admitted = sim.repo.admitTurn(turn);
+    const precedingQuestion: QuestionContext | undefined = preceding
+      ? {
+          delivery: "pending",
+          interrupted: preceding.interrupted,
+          question: {
+            intent: "confirm",
+            key: "fixture:confirmation",
+            speech: preceding.text,
+          },
+        }
+      : previous
+        ? { delivery: "pending", interrupted: false, question: previous }
+        : undefined;
+    const index = previous ? attempts.indexOf(previous) : -1;
+    if (index >= 0 && previous && !preceding)
+      attempts[index] = {
+        ...previous,
+        answer: unknownAnswer(answer) ? "unknown" : "answered",
+      };
+    const callsBefore = invocations;
     const outcome = admitted.ok
       ? await execute(admitted.value, {
           signal,
-          questionHistory: history,
+          questionHistory: attempts.slice(-12).flatMap(questionHistoryEntries),
+          questionAttempts: attempts,
+          precedingQuestion,
+          recentExchanges: exchanges.slice(-4),
           consecutiveFailures: failures,
         })
       : { kind: "admission_rejected" as const, reason: admitted.code };
+    if (admitted.ok && precedingQuestion)
+      exchanges.push({
+        answerTurnId: turn.turn.id,
+        preceding: precedingQuestion,
+      });
     if (outcome.kind === "close")
-      sim.repo.finish(sim.scope, sim.sessionId, outcome.reason);
+      sim.repo.finish(
+        sim.scope,
+        sim.sessionId,
+        outcome.reason,
+        outcome.completion,
+      );
     if (outcome.kind === "failure" && outcome.close)
-      sim.repo.finish(sim.scope, sim.sessionId, outcome.close);
-    if (
-      outcome.kind === "continue" ||
-      (outcome.kind === "failure" && outcome.question)
-    ) {
-      if (outcome.question)
-        history.push(...questionHistoryEntries(outcome.question));
-    }
+      sim.repo.finish(
+        sim.scope,
+        sim.sessionId,
+        outcome.close,
+        outcome.completion,
+      );
+    previous = "question" in outcome ? outcome.question : undefined;
+    if (previous) attempts.push(previous);
     failures = outcome.kind === "failure" ? failures + 1 : 0;
     transcript.push({
       answer,
@@ -153,6 +232,7 @@ export async function runScenario(scenario: Scenario) {
       coverageBefore,
       coverageAfter: sim.snapshot().discovery.coverageScore,
       elapsedMs: performance.now() - start,
+      modelInvocations: invocations - callsBefore,
     });
   }
   const snapshot = sim.snapshot();
@@ -203,7 +283,13 @@ export async function runScenario(scenario: Scenario) {
       return { check, passed: passed && snapshot.claims.length === 0 };
     }),
   );
-  return { transcript, snapshot, invocations, security };
+  return {
+    transcript,
+    snapshot,
+    invocations,
+    security,
+    closure: sim.repo.inspectClosure(sim.scope),
+  };
 }
 
 type Run = Awaited<ReturnType<typeof runScenario>>;
@@ -312,6 +398,10 @@ export function scoreScenario(gold: Scenario, run: Run) {
 
   let questionCount = 0;
   let relevantQuestions = 0;
+  let targetChecks = 0;
+  let matchedTargets = 0;
+  let completionChecks = 0;
+  let matchedCompletion = 0;
   gold.turns.forEach((expected, i) => {
     const observed = transcript[i];
     const outcome = observed?.outcome;
@@ -324,8 +414,45 @@ export function scoreScenario(gold: Scenario, run: Run) {
         Math.abs(observed.coverageAfter - expected.coverage) > 1e-9)
     )
       failures.push("turn_" + (i + 1) + "_coverage");
-    const intent: QuestionIntent | undefined =
-      outcome && "question" in outcome ? outcome.question?.intent : undefined;
+    const question =
+      outcome && "question" in outcome ? outcome.question : undefined;
+    const intent: QuestionIntent | undefined = question?.intent;
+    if (
+      expected.modelInvocations !== undefined &&
+      expected.modelInvocations !== observed?.modelInvocations
+    )
+      failures.push("turn_" + (i + 1) + "_model_invocations");
+    if (expected.target || expected.attempt || expected.wordingIncludes) {
+      targetChecks++;
+      if (
+        question &&
+        (!expected.target || expected.target === question.key) &&
+        (!expected.attempt || expected.attempt === question.attempt) &&
+        (!expected.wordingIncludes ||
+          expected.wordingIncludes.every((text) =>
+            question.speech.includes(text),
+          ))
+      )
+        matchedTargets++;
+      else failures.push("turn_" + (i + 1) + "_target");
+    }
+    if (expected.completeness) {
+      completionChecks++;
+      const completion =
+        outcome && "completion" in outcome ? outcome.completion : undefined;
+      if (
+        completion?.disposition === expected.completeness &&
+        (expected.unresolvedCriticalGaps === undefined ||
+          completion.unresolvedCriticalGapIds.length ===
+            expected.unresolvedCriticalGaps) &&
+        (expected.unresolvedContradictions === undefined ||
+          completion.unresolvedContradictionIds.length ===
+            expected.unresolvedContradictions) &&
+        run.closure?.completion?.disposition === completion.disposition
+      )
+        matchedCompletion++;
+      else failures.push("turn_" + (i + 1) + "_completeness");
+    }
     if (expected.intents?.length || intent) {
       questionCount++;
       if (intent && expected.intents?.includes(intent)) relevantQuestions++;
@@ -367,6 +494,8 @@ export function scoreScenario(gold: Scenario, run: Run) {
         expectedContradictions.length,
       ),
       questionRelevance: metric(relevantQuestions, questionCount),
+      questionTarget: metric(matchedTargets, targetChecks),
+      completeness: metric(matchedCompletion, completionChecks),
       security: metric(
         security.filter((item) => item.passed).length,
         security.length,
@@ -388,6 +517,8 @@ function summarize(scores: Score[]) {
     "contradictionPrecision",
     "contradictionRecall",
     "questionRelevance",
+    "questionTarget",
+    "completeness",
     "security",
   ] as const;
   const times = scores
@@ -424,18 +555,23 @@ function summarize(scores: Score[]) {
 
 export async function runEvaluation() {
   const fixtures = readGold();
+  const remediation = readRemediationGold();
   const scores: Score[] = [];
-  for (const scenario of fixtures.scenarios)
+  for (const scenario of [...fixtures.scenarios, ...remediation.scenarios])
     scores.push(scoreScenario(scenario, await runScenario(scenario)));
   return {
     kind: "scripted_regression" as const,
     runId: randomUUID(),
     fixtureVersion: fixtures.version,
+    remediationFixtureVersion: remediation.version,
     promptVersion: discoveryPromptVersion,
     modelVersion: scriptedModelVersion,
     costUsd: 0,
     primary: summarize(scores.filter((item) => item.group === "primary")),
     transfer: summarize(scores.filter((item) => item.group === "transfer")),
+    remediation: summarize(
+      scores.filter((item) => item.group === "remediation"),
+    ),
     results: scores,
     realModelQuality: "unmeasured" as const,
     humanSemanticSupport: "unmeasured" as const,
@@ -461,6 +597,7 @@ export async function supplierInterview() {
           ? { question: outcome.question }
           : {}),
         ...("reason" in outcome ? { reason: outcome.reason } : {}),
+        ...("completion" in outcome ? { completion: outcome.completion } : {}),
       }),
     ),
     claimCount: snapshot.claims.length,

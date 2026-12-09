@@ -1,5 +1,7 @@
 # M2 adaptive discovery engine source acceptance
 
+The follow-up [M2-R01 remediation report](M2-R01-adaptive-questioning-completion-reliability.md) records the fixes and new local acceptance evidence. This page retains the original M2 candidate record.
+
 ## Candidate scope
 
 The effective baseline is `0c40b8891c7b43f0c149b292255db709c9bb30aa`. It matches the accepted main branch and passed the baseline [GitHub Actions workflow](https://github.com/thepembeweb/handovr/actions/runs/48159538460). The local baseline run passed 248 tests, including 54 local PostgreSQL integration tests, with zero skips. It also passed the build, Vercel packaging, and the local packaged HTTP and signed WebSocket smoke tests.
