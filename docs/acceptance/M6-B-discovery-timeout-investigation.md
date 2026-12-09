@@ -126,3 +126,7 @@ The complete localhost run passed 575 repository tests, including 178 disposable
 ## Independent review follow-up
 
 The R01 remediation addresses two local execution-boundary findings. Run 3 evidence, provider uncertainty and open live gates are unchanged. [M6-B-R01 remediation](M6-B-R01-invocation-deadline-and-diagnostic-safety.md)
+
+## M6-B-LA01 controlled follow-up
+
+One separately authorized standalone request returned a valid proposal in 15,028.007 ms, beyond the 6.5-second production reference. The submission-to-headers interval was 14,991.822 ms. The result localizes the delay for this sample to the interval before response headers. The upstream cause and billing of M6-LIVE-001 remain unresolved. [LA01 evidence](M6-B-LA01-openai-discovery-diagnostic.md)
