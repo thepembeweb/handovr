@@ -1,5 +1,6 @@
 import type {
   AnalyzeTurnResult,
+  DiscoveryCompletionAssessment,
   ConversationTurn,
   TurnChanges,
 } from "@handovr/contracts";
@@ -120,18 +121,8 @@ export interface QuestionAnswerLink {
   preceding: QuestionContext;
 }
 
-export const discoveryCompletionAssessmentSchema = z
-  .object({
-    disposition: z.enum(["sufficient", "incomplete"]),
-    coverageScore: z.number().min(0).max(100).optional(),
-    unresolvedCriticalGapIds: z.array(domainIdSchema),
-    unresolvedContradictionIds: z.array(domainIdSchema),
-    exhaustedObjectiveKeys: z.array(z.string().min(1).max(500)),
-  })
-  .strict();
-export type DiscoveryCompletionAssessment = z.infer<
-  typeof discoveryCompletionAssessmentSchema
->;
+export { discoveryCompletionAssessmentSchema } from "@handovr/contracts";
+export type { DiscoveryCompletionAssessment } from "@handovr/contracts";
 
 export const closureReasonSchema = z.enum([
   "caller_stop",

@@ -5,11 +5,25 @@ import { transaction } from "./postgres.js";
 
 export const dispatchPath = "/api/internal/voice-dispatch";
 
-export function protectDispatch(app: FastifyInstance) {
+export function bearerMatches(
+  authorization: string | undefined,
+  expected: Buffer,
+) {
+  const candidate = Buffer.from(authorization ?? "");
+  return (
+    candidate.length === expected.length && timingSafeEqual(candidate, expected)
+  );
+}
+
+export function protectDispatch(
+  app: FastifyInstance,
+  path = dispatchPath,
+  method = "GET",
+) {
   app.addHook("onRequest", async (request, reply) => {
     if (
-      request.routeOptions.url !== dispatchPath &&
-      request.raw.url?.split("?", 1)[0] !== dispatchPath
+      request.routeOptions.url !== path &&
+      request.raw.url?.split("?", 1)[0] !== path
     )
       return;
     reply.headers({
@@ -18,8 +32,8 @@ export function protectDispatch(app: FastifyInstance) {
       "vercel-cdn-cache-control": "no-store",
       vary: "Authorization",
     });
-    if (request.method !== "GET")
-      return reply.header("allow", "GET").code(405).send();
+    if (request.method !== method)
+      return reply.header("allow", method).code(405).send();
   });
 }
 
@@ -76,11 +90,7 @@ export function addDispatchRoute(
 ) {
   const expected = Buffer.from("Bearer " + secret);
   app.get(dispatchPath, { exposeHeadRoute: false }, async (request, reply) => {
-    const candidate = Buffer.from(request.headers.authorization ?? "");
-    if (
-      candidate.length !== expected.length ||
-      !timingSafeEqual(candidate, expected)
-    )
+    if (!bearerMatches(request.headers.authorization, expected))
       return reply.code(401).send();
     try {
       const job = await claimDemoJob(pool);

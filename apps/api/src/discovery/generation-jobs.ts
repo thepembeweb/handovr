@@ -1,12 +1,15 @@
-import { createHash } from "node:crypto";
+import { createHash, randomUUID } from "node:crypto";
 import type { Pool } from "pg";
-import { ZodError } from "zod";
+import { z, ZodError } from "zod";
 import {
   invalidGenerationSource,
   qualifyGenerationSource,
 } from "./generation-qualification.js";
 import {
   artifactSchema,
+  domainIdSchema,
+  revisionSchema,
+  userContextSchema,
   durableJobSchema,
   jobClaimInputSchema,
   jobCompletionInputSchema,
@@ -22,7 +25,16 @@ import {
   type OperationResult,
 } from "@handovr/discovery";
 import { discoveryCompletionAssessmentSchema } from "@handovr/discovery/runtime";
-import { transaction, type VoiceTransaction } from "../voice/postgres.js";
+import {
+  transaction,
+  VoiceCommitUnconfirmed,
+  type VoiceTransaction,
+} from "../voice/postgres.js";
+import { artifactKinds } from "./artifact-preparation.js";
+import {
+  generationTraceSchema,
+  type GenerationTrace,
+} from "./generation-trace.js";
 import { canonicalInterview, type InterviewRow } from "../voice/store.js";
 import {
   databaseBudget,
@@ -37,6 +49,68 @@ const maxAttempts = 3;
 const backoffMs = 1000;
 const failure = (code: OperationFailure) => ({ ok: false as const, code });
 const success = <T>(value: T) => ({ ok: true as const, value });
+
+const regenerationInputSchema = z
+  .object({
+    actor: userContextSchema,
+    discoveryRevision: revisionSchema,
+    reviewRevision: revisionSchema,
+    sourceSequence: z.number().int().positive().safe(),
+    previousJobId: domainIdSchema,
+  })
+  .strict();
+
+async function artifactVersions(client: VoiceTransaction, scope: Scope) {
+  const { rows } = await client.query<{
+    kind: Artifact["type"];
+    version: number;
+  }>(
+    "SELECT kind, max(version) AS version FROM handovr_m1.artifacts WHERE project_id = $1 AND interview_id = $2 GROUP BY kind",
+    scopeValues(scope),
+  );
+  return Object.fromEntries(
+    rows.map(({ kind, version }) => [kind, version]),
+  ) as Partial<Record<Artifact["type"], number>>;
+}
+
+const completionDigest = (records: readonly Artifact[]) =>
+  createHash("sha256")
+    .update(
+      JSON.stringify(
+        [...records].sort((left, right) => left.type.localeCompare(right.type)),
+      ),
+    )
+    .digest("hex");
+
+export async function nextGenerationJob(pool: Pool) {
+  return transaction(
+    pool,
+    async (client) => {
+      const {
+        rows: [row],
+      } = await client.query<{
+        projectId: string;
+        interviewId: string;
+        id: string;
+      }>(`
+      SELECT project_id AS "projectId", interview_id AS "interviewId", id
+      FROM (
+        (SELECT project_id, interview_id, id, available_at AS ready_at
+          FROM handovr_m1.generation_jobs
+          WHERE status='pending' AND available_at <= statement_timestamp()
+          ORDER BY available_at, id LIMIT 1)
+        UNION ALL
+        (SELECT project_id, interview_id, id, lease_until AS ready_at
+          FROM handovr_m1.generation_jobs
+          WHERE status='leased' AND lease_until <= statement_timestamp()
+          ORDER BY lease_until, id LIMIT 1)
+      ) AS ready
+      ORDER BY ready_at, id LIMIT 1`);
+      return row;
+    },
+    databaseBudget(),
+  );
+}
 type Job = ReturnType<typeof durableJobSchema.parse>;
 
 type JobRow = {
@@ -212,6 +286,7 @@ async function generationInput(
     sourceSequence: job.source_sequence,
     replacesJobId: job.replaces_job_id,
     job: canonicalJob(job),
+    artifactVersions: await artifactVersions(client, scope),
   };
 }
 
@@ -230,6 +305,7 @@ export class PostgresGenerationJobs implements JobRepository {
       row: JobRow,
       state: InterviewSource,
     ) => Promise<OperationResult<T>>,
+    readCommittedHistory = false,
   ): Promise<OperationResult<T>> {
     return transaction(
       this.pool,
@@ -244,7 +320,13 @@ export class PostgresGenerationJobs implements JobRepository {
           [...scopeValues(this.scope), id],
         );
         if (!row) return failure("not_found");
-        if (!eligible(state, row)) return failure("lease_lost");
+        const readableHistory =
+          readCommittedHistory &&
+          row.status === "succeeded" &&
+          state.interview.consentStatus === "granted" &&
+          !state.row.withdrawn_at;
+        if (!readableHistory && !eligible(state, row))
+          return failure("lease_lost");
         return work(client, row, state);
       },
       databaseBudget(),
@@ -252,12 +334,48 @@ export class PostgresGenerationJobs implements JobRepository {
       failure(
         error === leaseExpiredDuringCompletion
           ? "lease_lost"
-          : error === invalidGenerationSource ||
-              error instanceof EvidencePolicyError ||
-              error instanceof ZodError
-            ? "invalid_source"
-            : "persistence_failure",
+          : error instanceof VoiceCommitUnconfirmed
+            ? "commit_unconfirmed"
+            : error === invalidGenerationSource ||
+                error instanceof EvidencePolicyError ||
+                error instanceof ZodError
+              ? "invalid_source"
+              : "persistence_failure",
       ),
+    );
+  }
+
+  async readExecution(jobId: string) {
+    return transaction(
+      this.pool,
+      async (client) => {
+        const { rows } = await client.query<{
+          status: Job["status"];
+          failure: string | null;
+          source_revision: number;
+          source_review_revision: number;
+          source_sequence: number;
+          attempt: number | null;
+          invocation_entered_at: Date | null;
+          trace: unknown;
+        }>(
+          `SELECT j.status,j.failure,j.source_revision,j.source_review_revision,j.source_sequence,
+          a.attempt,a.invocation_entered_at,a.trace
+        FROM handovr_m1.generation_jobs j JOIN handovr_m1.interviews i
+          ON i.project_id=j.project_id AND i.id=j.interview_id
+        LEFT JOIN handovr_m1.generation_job_attempts a ON a.project_id=j.project_id
+          AND a.interview_id=j.interview_id AND a.job_id=j.id
+        WHERE j.project_id=$1 AND j.interview_id=$2 AND j.id=$3
+          AND i.withdrawn_at IS NULL AND i.state->>'consentStatus'='granted'
+        ORDER BY a.attempt`,
+          [...scopeValues(this.scope), jobId],
+        );
+        return rows.map(({ trace, ...row }) => ({
+          ...row,
+          trace: generationTraceSchema.parse(trace ?? {}),
+        }));
+      },
+      databaseBudget(),
     );
   }
 
@@ -270,9 +388,17 @@ export class PostgresGenerationJobs implements JobRepository {
           review_revision: number;
           source_sequence: number;
           previous_job_id: string;
-          status: "awaiting_authorization" | "superseded" | "withdrawn";
+          status:
+            | "awaiting_authorization"
+            | "authorized"
+            | "superseded"
+            | "withdrawn";
+          authorized_job_id: string | null;
+          authorized_by: string | null;
+          authorized_at: Date | null;
         }>(
-          `SELECT discovery_revision, review_revision, source_sequence, previous_job_id, status
+          `SELECT discovery_revision, review_revision, source_sequence, previous_job_id, status,
+            authorized_job_id, authorized_by, authorized_at
           FROM handovr_m1.generation_requirements WHERE project_id = $1 AND interview_id = $2
           ORDER BY review_revision DESC LIMIT 100`,
           scopeValues(this.scope),
@@ -283,7 +409,123 @@ export class PostgresGenerationJobs implements JobRepository {
     );
   }
 
-  async claim(raw: JobClaimInput): Promise<OperationResult<Job>> {
+  // The actor comes from trusted authentication, just as it does for claim review.
+  async authorizeRegeneration(
+    raw: z.input<typeof regenerationInputSchema>,
+  ): Promise<OperationResult<{ jobId: string }>> {
+    const parsed = regenerationInputSchema.safeParse(raw);
+    if (
+      !parsed.success ||
+      parsed.data.actor.role !== "knowledge_manager" ||
+      !parsed.data.actor.projectIds.includes(this.scope.projectId)
+    )
+      return failure("scope_mismatch");
+    const input = parsed.data;
+    return transaction<OperationResult<{ jobId: string }>>(
+      this.pool,
+      async (client) => {
+        const state = await lockInterview(client, this.scope);
+        if (!state) return failure("not_found");
+        if (
+          state.row.withdrawn_at ||
+          state.interview.consentStatus !== "granted"
+        )
+          return failure("consent_withdrawn");
+        if (state.row.review_revision !== input.reviewRevision)
+          return failure("revision_conflict");
+        const bind = [
+          ...scopeValues(this.scope),
+          input.discoveryRevision,
+          input.reviewRevision,
+        ];
+        const {
+          rows: [requirement],
+        } = await client.query<{
+          status: string;
+          authorized_job_id: string | null;
+          source_sequence: number;
+          previous_job_id: string;
+          current_sequence: number;
+          available_at: Date;
+          ready: boolean;
+        }>(
+          `SELECT r.status, r.authorized_job_id, r.source_sequence, r.previous_job_id,
+                s.source_sequence AS current_sequence, s.available_at, s.available_at <= clock_timestamp() AS ready
+          FROM handovr_m1.generation_requirements r JOIN handovr_m1.generation_sources s
+            ON s.project_id = r.project_id AND s.interview_id = r.interview_id
+            AND s.source_revision = r.discovery_revision AND s.source_review_revision = r.review_revision
+          JOIN handovr_m1.generation_jobs previous ON previous.project_id = r.project_id
+            AND previous.interview_id = r.interview_id AND previous.id = r.previous_job_id
+            AND previous.status = 'succeeded'
+          WHERE r.project_id=$1 AND r.interview_id=$2 AND r.discovery_revision=$3 AND r.review_revision=$4`,
+          bind,
+        );
+        if (!requirement) return failure("not_found");
+        if (
+          requirement.source_sequence !== input.sourceSequence ||
+          requirement.current_sequence !== input.sourceSequence ||
+          requirement.previous_job_id !== input.previousJobId
+        )
+          return failure("revision_conflict");
+        if (
+          requirement.status === "authorized" &&
+          requirement.authorized_job_id
+        )
+          return success({ jobId: requirement.authorized_job_id });
+        if (
+          requirement.status !== "awaiting_authorization" ||
+          !requirement.ready
+        )
+          return failure("invalid_state");
+        const { rowCount: active } = await client.query(
+          "SELECT 1 FROM handovr_m1.generation_jobs WHERE project_id=$1 AND interview_id=$2 AND status IN ('pending','leased') LIMIT 1",
+          scopeValues(this.scope),
+        );
+        if (active) return failure("duplicate");
+
+        const jobId = "job:" + randomUUID();
+        await client.query(
+          `INSERT INTO handovr_m1.generation_jobs
+          (project_id, interview_id, source_revision, source_review_revision, id, idempotency_key, source_sequence, replaces_job_id, available_at)
+        VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9)`,
+          [
+            ...bind,
+            jobId,
+            "generation:regeneration:" +
+              input.discoveryRevision +
+              ":" +
+              input.reviewRevision,
+            input.sourceSequence,
+            input.previousJobId,
+            requirement.available_at,
+          ],
+        );
+        await client.query(
+          "INSERT INTO handovr_m1.users (id) VALUES ($1) ON CONFLICT DO NOTHING",
+          [input.actor.userId],
+        );
+        await client.query(
+          `UPDATE handovr_m1.generation_requirements SET status='authorized', authorized_by=$5,
+          authorized_job_id=$6, authorized_at=clock_timestamp()
+        WHERE project_id=$1 AND interview_id=$2 AND discovery_revision=$3 AND review_revision=$4`,
+          [...bind, input.actor.userId, jobId],
+        );
+        return success({ jobId });
+      },
+      databaseBudget(),
+    ).catch((error: unknown) =>
+      failure(
+        error instanceof VoiceCommitUnconfirmed
+          ? "commit_unconfirmed"
+          : "persistence_failure",
+      ),
+    );
+  }
+
+  async claim(
+    raw: JobClaimInput,
+    artifactWorker = false,
+  ): Promise<OperationResult<Job>> {
     const parsed = jobClaimInputSchema.safeParse(raw);
     if (!parsed.success || parsed.data.type !== "generate_artifacts")
       return failure("invalid_state");
@@ -306,6 +548,22 @@ export class PostgresGenerationJobs implements JobRepository {
       )
         return failure("lease_lost");
       const scope = [...scopeValues(this.scope), row.id];
+      if (row.status === "leased") {
+        const uncertain = await client.query(
+          `UPDATE handovr_m1.generation_job_attempts SET trace = trace || '{"outcome":"invocation_unconfirmed"}'::jsonb
+          WHERE project_id=$1 AND interview_id=$2 AND job_id=$3 AND attempt=$4 AND invocation_entered_at IS NOT NULL`,
+          [...scope, row.attempt],
+        );
+        if (uncertain.rowCount) {
+          await client.query(
+            `UPDATE handovr_m1.generation_jobs SET status='failed', failure='permanent',
+              lease_owner=NULL, lease_token=NULL, lease_until=NULL, completed_at=clock_timestamp(), updated_at=clock_timestamp()
+            WHERE project_id=$1 AND interview_id=$2 AND id=$3`,
+            scope,
+          );
+          return failure("invalid_state");
+        }
+      }
       if (row.attempt >= maxAttempts) {
         await client.query(
           `UPDATE handovr_m1.generation_jobs SET status = 'failed', failure = 'lease_expired', lease_owner = NULL,
@@ -325,9 +583,9 @@ export class PostgresGenerationJobs implements JobRepository {
       );
       if (!claimed) return failure("lease_lost");
       const attempt = await client.query(
-        `INSERT INTO handovr_m1.generation_job_attempts (project_id, interview_id, job_id, attempt, lease_token)
-          VALUES ($1,$2,$3,$4,$5) ON CONFLICT (lease_token) DO NOTHING`,
-        [...scope, claimed.attempt, input.leaseToken],
+        `INSERT INTO handovr_m1.generation_job_attempts (project_id, interview_id, job_id, attempt, lease_token, artifact_worker)
+          VALUES ($1,$2,$3,$4,$5,$6) ON CONFLICT (lease_token) DO NOTHING`,
+        [...scope, claimed.attempt, input.leaseToken, artifactWorker],
       );
       if (!attempt.rowCount) throw leaseExpiredDuringCompletion;
       return success(canonicalJob(claimed));
@@ -350,6 +608,77 @@ export class PostgresGenerationJobs implements JobRepository {
     });
   }
 
+  async checkAuthority(jobId: string, token: string) {
+    return this.run(jobId, async (_client, job) =>
+      ownsLease(job, token) ? success(undefined) : failure("lease_lost"),
+    );
+  }
+
+  async beginInvocation(jobId: string, token: string, trace: GenerationTrace) {
+    const metadata = generationTraceSchema.parse(trace);
+    return this.run(jobId, async (client, job) => {
+      if (!ownsLease(job, token)) return failure("lease_lost");
+      const result = await client.query(
+        `UPDATE handovr_m1.generation_job_attempts a
+        SET invocation_entered_at=clock_timestamp(), trace=trace || $5::jsonb
+        FROM handovr_m1.generation_jobs j JOIN handovr_m1.generation_sources s
+          ON s.project_id=j.project_id AND s.interview_id=j.interview_id
+          AND s.source_revision=j.source_revision AND s.source_review_revision=j.source_review_revision
+          AND s.source_sequence=j.source_sequence
+        WHERE a.project_id=$1 AND a.interview_id=$2 AND a.job_id=$3 AND a.lease_token=$4
+          AND a.project_id=j.project_id AND a.interview_id=j.interview_id AND a.job_id=j.id
+          AND a.artifact_worker AND a.invocation_entered_at IS NULL AND j.lease_until > clock_timestamp()`,
+        [...scopeValues(this.scope), jobId, token, metadata],
+      );
+      return result.rowCount ? success(undefined) : failure("lease_lost");
+    });
+  }
+
+  async recordAttempt(
+    jobId: string,
+    token: string,
+    trace: GenerationTrace,
+  ): Promise<boolean> {
+    const metadata = generationTraceSchema.parse(trace);
+    // The original attempt can report redacted observations even after its lease is fenced.
+    return transaction(
+      this.pool,
+      async (client) => {
+        const result = await client.query(
+          `UPDATE handovr_m1.generation_job_attempts
+        SET trace=trace || CASE WHEN trace->>'publication'='committed' THEN $5::jsonb - 'publication' ELSE $5::jsonb END
+        WHERE project_id=$1 AND interview_id=$2 AND job_id=$3 AND lease_token=$4
+          AND artifact_worker`,
+          [...scopeValues(this.scope), jobId, token, metadata],
+        );
+        return result.rowCount === 1;
+      },
+      databaseBudget(),
+    ).catch(() => false);
+  }
+
+  async reconcileCompletion(
+    input: JobCompletionInput,
+    artifacts: readonly Artifact[],
+  ) {
+    const records = artifactSchema.array().parse(artifacts);
+    return this.run(
+      input.jobId,
+      async (_client, job) => {
+        if (job.lease_token !== input.leaseToken) return failure("lease_lost");
+        if (job.status === "succeeded")
+          return job.completion_key === input.idempotencyKey &&
+            job.completion_hash === completionDigest(records)
+            ? success("committed" as const)
+            : failure("duplicate");
+        return ownsLease(job, input.leaseToken)
+          ? success("can_replay" as const)
+          : failure("lease_lost");
+      },
+      true,
+    );
+  }
+
   async complete(
     raw: JobCompletionInput,
     artifacts: readonly Artifact[] = [],
@@ -365,9 +694,7 @@ export class PostgresGenerationJobs implements JobRepository {
       new Set(records.map((artifact) => artifact.type)).size !== records.length
     )
       return failure("duplicate");
-    const digest = createHash("sha256")
-      .update(JSON.stringify(records))
-      .digest("hex");
+    const digest = completionDigest(records);
     return this.run(input.jobId, async (client, job, state) => {
       if (job.status === "succeeded") {
         if (job.lease_token !== input.leaseToken) return failure("lease_lost");
@@ -378,6 +705,30 @@ export class PostgresGenerationJobs implements JobRepository {
       }
       if (!ownsLease(job, input.leaseToken)) return failure("lease_lost");
       const source = await generationInput(client, this.scope, state, job);
+      const {
+        rows: [attempt],
+      } = await client.query<{ artifact_worker: boolean }>(
+        `SELECT artifact_worker FROM handovr_m1.generation_job_attempts
+        WHERE project_id=$1 AND interview_id=$2 AND job_id=$3 AND lease_token=$4`,
+        [...scopeValues(this.scope), job.id, input.leaseToken],
+      );
+      if (
+        attempt?.artifact_worker &&
+        (records.length !== artifactKinds.length ||
+          records.some((artifact) => {
+            const stamp = artifact.generation.source;
+            return (
+              !stamp ||
+              stamp.jobId !== job.id ||
+              stamp.reviewRevision !== source.sourceReviewRevision ||
+              stamp.discoveryRevision !== source.sourceRevision ||
+              stamp.evidenceSequence !== source.sourceSequence ||
+              artifact.version !==
+                (source.artifactVersions[artifact.type] ?? 0) + 1
+            );
+          }))
+      )
+        return failure("invalid_state");
       for (const artifact of records) {
         if (
           artifact.projectId !== this.scope.projectId ||
@@ -431,6 +782,12 @@ export class PostgresGenerationJobs implements JobRepository {
         ],
       );
       if (!completed) throw leaseExpiredDuringCompletion;
+      if (attempt?.artifact_worker)
+        await client.query(
+          `UPDATE handovr_m1.generation_job_attempts SET trace=trace || '{"publication":"committed"}'::jsonb
+          WHERE project_id=$1 AND interview_id=$2 AND job_id=$3 AND lease_token=$4`,
+          [...scopeValues(this.scope), job.id, input.leaseToken],
+        );
       return success(canonicalJob(completed));
     });
   }

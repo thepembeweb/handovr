@@ -27,6 +27,7 @@ export const operationFailureSchema = z.enum([
   "consent_withdrawn",
   "persistence_failure",
   "invalid_source",
+  "commit_unconfirmed",
 ]);
 export const invitationAdmissionInputSchema = z
   .object({

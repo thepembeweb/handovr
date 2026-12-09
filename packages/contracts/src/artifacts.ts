@@ -1,5 +1,9 @@
 import { z } from "zod";
 import { domainIdSchema, revisionSchema, timestampSchema } from "./common.js";
+import { knowledgeClaimSchema } from "./claims.js";
+import { eligibleSmeTurnSchema } from "./conversation.js";
+import { knowledgeGapSchema, potentialContradictionSchema } from "./gaps.js";
+import { discoveryCompletionAssessmentSchema } from "./discovery.js";
 
 export const reviewStatusSchema = z.enum([
   "draft",
@@ -18,6 +22,106 @@ export type ArtifactClaimDependency = z.infer<
   typeof artifactClaimDependencySchema
 >;
 
+export const generationLimitationSchema = z.enum([
+  "no_eligible_claims",
+  "unapproved_claims",
+  "ineligible_knowledge",
+  "actionable_gaps",
+  "unresolved_disagreements",
+  "discovery_incomplete",
+  "discovery_assessment_unavailable",
+]);
+export type GenerationLimitation = z.infer<typeof generationLimitationSchema>;
+const sourceReadinessSchema = z
+  .object({
+    historicalCoverage: z.number().min(0).max(100).optional(),
+    historicalCompletion: discoveryCompletionAssessmentSchema.optional(),
+    terminationReason: z.string().optional(),
+    limitations: z.array(generationLimitationSchema),
+  })
+  .strict();
+const artifactSourceSchema = sourceReadinessSchema.extend({
+  jobId: domainIdSchema,
+  discoveryRevision: revisionSchema,
+  reviewRevision: revisionSchema,
+  evidenceSequence: z.number().int().positive().safe(),
+});
+const claimEvidenceSchema = artifactClaimDependencySchema.extend({
+  reviewStatus: knowledgeClaimSchema.shape.reviewStatus,
+  sourceTurnIds: z.array(domainIdSchema).min(1),
+});
+const qualifiedDependencySchema = z
+  .object({
+    claimId: domainIdSchema,
+    revision: revisionSchema,
+    reviewStatus: knowledgeClaimSchema.shape.reviewStatus,
+    eligibility: z.enum([
+      "eligible",
+      "rejected",
+      "superseded",
+      "clarification_required",
+      "ineligible_evidence",
+    ]),
+  })
+  .strict();
+const gapDetailsSchema = z
+  .object({
+    gaps: z.array(
+      knowledgeGapSchema.extend({
+        relatedDependencies: z.array(qualifiedDependencySchema),
+        resolutionDependencies: z.array(qualifiedDependencySchema),
+        generationDisposition: z.enum([
+          "actionable",
+          "historical",
+          "supported_resolution",
+          "reassess_resolution",
+        ]),
+      }),
+    ),
+    contradictions: z.array(
+      potentialContradictionSchema.extend({
+        competingDependencies: z.array(qualifiedDependencySchema),
+        generationDisposition: z.enum([
+          "unresolved",
+          "historical",
+          "historical_support_changed",
+        ]),
+      }),
+    ),
+    historicalDependencies: z.array(
+      qualifiedDependencySchema.extend({
+        historicalStatement: z.string().min(1).max(4000),
+        use: z.literal("historical_only"),
+      }),
+    ),
+  })
+  .strict();
+const graphEntityKind = z.enum([
+  "process",
+  "activity",
+  "role",
+  "team",
+  "system",
+  "document",
+  "business_rule",
+  "decision",
+  "exception",
+  "control",
+  "risk",
+]);
+const graphRelation = z.enum([
+  "performs",
+  "approves",
+  "uses",
+  "requires",
+  "produces",
+  "controls",
+  "depends_on",
+  "applies_to",
+  "precedes",
+  "exception_to",
+  "stores",
+]);
 const supportFields = {
   support: supportSchema,
   sourceClaimIds: z.array(domainIdSchema),
@@ -34,7 +138,9 @@ const artifactBaseSchema = z.object({
     model: z.string().optional(),
     promptVersion: z.string().optional(),
     generatedAt: timestampSchema,
+    source: artifactSourceSchema.optional(),
   }),
+  claimEvidence: z.array(claimEvidenceSchema).optional(),
   staleness: z.object({
     stale: z.boolean(),
     reason: z.string().optional(),
@@ -48,7 +154,7 @@ const sectionSchema = z
     content: text,
     uncertainty: z.string().optional(),
     sourceClaimIds: z.array(domainIdSchema),
-    support: z.enum(["direct", "inferred"]),
+    support: supportSchema,
   })
   .strict();
 const knowledgeDocumentArtifactSchema = artifactBaseSchema.extend({
@@ -110,7 +216,14 @@ const workflowArtifactSchema = artifactBaseSchema.extend({
 const knowledgeGraphArtifactSchema = artifactBaseSchema.extend({
   type: z.literal("knowledge_graph"),
   nodes: z.array(
-    z.object({ id: domainIdSchema, label: text, ...supportFields }).strict(),
+    z
+      .object({
+        id: domainIdSchema,
+        label: text,
+        kind: graphEntityKind.optional(),
+        ...supportFields,
+      })
+      .strict(),
   ),
   edges: z.array(
     z
@@ -119,6 +232,7 @@ const knowledgeGraphArtifactSchema = artifactBaseSchema.extend({
         from: domainIdSchema,
         to: domainIdSchema,
         label: text,
+        relation: graphRelation.optional(),
         ...supportFields,
       })
       .strict(),
@@ -128,11 +242,13 @@ const gapReportArtifactSchema = artifactBaseSchema.extend({
   type: z.literal("knowledge_gap_report"),
   gapIds: z.array(domainIdSchema),
   contradictionIds: z.array(domainIdSchema),
+  details: gapDetailsSchema.optional(),
 });
 const interviewSummaryArtifactSchema = artifactBaseSchema.extend({
   type: z.literal("interview_summary"),
   sections: z.array(sectionSchema).min(1),
   sourceTurnIds: z.array(domainIdSchema).min(1),
+  transcript: z.array(eligibleSmeTurnSchema).min(1).optional(),
 });
 
 const artifactProposalShape = z.discriminatedUnion("type", [
@@ -216,6 +332,113 @@ function validateArtifactStructure(
     }
   }
 }
+
+const [documentProposal, rulesProposal, workflowProposal, graphProposal] =
+  artifactProposalShape.options;
+const graphNode = graphProposal.shape.nodes.element;
+const graphEdge = graphProposal.shape.edges.element;
+const workflowNode = workflowProposal.shape.nodes.element;
+const workflowEdge = workflowProposal.shape.edges.element;
+const rule = rulesProposal.shape.rules.element;
+const labelText = z.string().trim().min(1).max(300);
+const artifactText = z.string().trim().min(1).max(2000);
+const boundedRefs = z.array(domainIdSchema.max(128)).max(24);
+const boundedElement = { sourceClaimIds: boundedRefs };
+
+// A fixed object keeps every core kind required in the provider wire schema.
+export const artifactSynthesisSchema = z
+  .object({
+    document: documentProposal.extend({
+      sections: z
+        .array(
+          sectionSchema.extend({
+            ...boundedElement,
+            content: artifactText,
+            uncertainty: labelText.optional(),
+          }),
+        )
+        .min(1)
+        .max(48),
+    }),
+    rules: rulesProposal.extend({
+      rules: z
+        .array(
+          rule.extend({
+            ...boundedElement,
+            id: domainIdSchema.max(128),
+            conditions: z.array(artifactText).max(12),
+            obligation: artifactText,
+            exceptions: z.array(artifactText).max(12),
+            thresholds: z
+              .array(
+                z
+                  .object({ value: z.number().finite(), unit: labelText })
+                  .strict(),
+              )
+              .max(12),
+          }),
+        )
+        .max(40),
+    }),
+    workflow: workflowProposal.extend({
+      nodes: z
+        .array(
+          workflowNode.extend({
+            ...boundedElement,
+            id: domainIdSchema.max(128),
+            label: labelText,
+          }),
+        )
+        .max(64),
+      edges: z
+        .array(
+          workflowEdge.extend({
+            ...boundedElement,
+            id: domainIdSchema.max(128),
+            from: domainIdSchema.max(128),
+            to: domainIdSchema.max(128),
+            condition: labelText.optional(),
+          }),
+        )
+        .max(96),
+      unknownBranches: z
+        .array(
+          z
+            .object({
+              nodeId: domainIdSchema.max(128),
+              description: labelText,
+            })
+            .strict(),
+        )
+        .max(32),
+    }),
+    graph: graphProposal.extend({
+      nodes: z
+        .array(
+          graphNode.extend({
+            ...boundedElement,
+            id: domainIdSchema.max(128),
+            label: labelText,
+            kind: graphEntityKind,
+          }),
+        )
+        .max(64),
+      edges: z
+        .array(
+          graphEdge.extend({
+            ...boundedElement,
+            id: domainIdSchema.max(128),
+            from: domainIdSchema.max(128),
+            to: domainIdSchema.max(128),
+            label: labelText,
+            relation: graphRelation,
+          }),
+        )
+        .max(96),
+    }),
+  })
+  .strict();
+export type ArtifactSynthesis = z.infer<typeof artifactSynthesisSchema>;
 
 export const artifactProposalSchema = artifactProposalShape.superRefine(
   validateArtifactStructure,

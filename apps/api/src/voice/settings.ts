@@ -6,6 +6,8 @@ export const sessionSid = z.string().regex(/^VX[0-9a-f]{32}$/i);
 export const ttl = z.coerce.number().int().min(60).max(1800).default(1800);
 export const secret = z.string().min(43).max(256);
 export const packagedVoiceRuntimeSeconds = 300;
+export const generationDispatchPath = "/api/internal/artifact-dispatch";
+export const generationFunctionDurationSeconds = 120;
 const positiveSeconds = z.coerce.number().int().min(1).max(1800);
 
 const httpsOrigin = z
@@ -64,8 +66,43 @@ export const voiceSettingsSchema = z
       .max(15000)
       .default(6500),
     CRON_SECRET: secret,
+    ARTIFACT_GENERATION_ENABLED: z.enum(["true", "false"]).optional(),
+    ARTIFACT_MODEL_TIMEOUT_MS: z.coerce
+      .number()
+      .int()
+      .min(1000)
+      .max(95000)
+      .optional(),
+    ARTIFACT_MAX_INPUT_BYTES: z.coerce
+      .number()
+      .int()
+      .min(4096)
+      .max(96000)
+      .optional(),
+    ARTIFACT_MAX_OUTPUT_TOKENS: z.coerce
+      .number()
+      .int()
+      .min(256)
+      .max(8000)
+      .optional(),
+    ARTIFACT_MAX_RUNTIME_MS: z.coerce
+      .number()
+      .int()
+      .min(20000)
+      .max(115000)
+      .optional(),
   })
   .superRefine((value, ctx) => {
+    if (
+      value.ARTIFACT_GENERATION_ENABLED === "true" &&
+      value.VOICE_DISCOVERY_MODE !== "durable"
+    ) {
+      ctx.addIssue({
+        code: z.ZodIssueCode.custom,
+        path: ["ARTIFACT_GENERATION_ENABLED"],
+        message: "Artifact dispatch requires durable discovery mode",
+      });
+    }
     if (
       value.VOICE_RUNTIME_MAX_SECONDS <=
       value.VOICE_RUNTIME_RESERVE_SECONDS + 10

@@ -100,7 +100,7 @@ export async function advanceGeneration(
     `UPDATE handovr_m1.generation_requirements r SET status = 'superseded'
       FROM handovr_m1.interviews i WHERE r.project_id = $1 AND r.interview_id = $2
         AND i.project_id = r.project_id AND i.id = r.interview_id
-        AND r.status = 'awaiting_authorization' AND r.review_revision < i.review_revision`,
+        AND r.status IN ('awaiting_authorization','authorized') AND r.review_revision < i.review_revision`,
     bind,
   );
   await client.query(
@@ -131,7 +131,7 @@ export async function cancelGenerationForWithdrawal(
   );
   await client.query(
     `UPDATE handovr_m1.generation_requirements SET status = 'withdrawn'
-      WHERE project_id = $1 AND interview_id = $2 AND status = 'awaiting_authorization'`,
+      WHERE project_id = $1 AND interview_id = $2 AND status IN ('awaiting_authorization','authorized')`,
     bind,
   );
 }
