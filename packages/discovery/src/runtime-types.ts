@@ -29,6 +29,9 @@ export const discoveryTurnRequestSchema = z
 
 export type DiscoveryTurnRequest = z.infer<typeof discoveryTurnRequestSchema>;
 
+// Reserve time for a fenced control response independently of model latency.
+export const minimumCallerControlMs = 400;
+
 export interface DiscoveryControl {
   signal: AbortSignal;
   questionHistory?: readonly string[];
@@ -36,6 +39,7 @@ export interface DiscoveryControl {
   precedingQuestion?: QuestionContext | undefined;
   recentExchanges?: readonly QuestionAnswerLink[];
   modelWindowAvailable?: (() => boolean) | undefined;
+  controlWindowAvailable?: (() => boolean) | undefined;
   requestsRemaining?: number;
   consecutiveFailures?: number;
 }
@@ -102,6 +106,7 @@ export interface DiscoveryQuestion {
 export interface QuestionContext {
   question: DiscoveryQuestion;
   delivery: NonNullable<ConversationTurn["deliveryStatus"]> | "unknown";
+  assistantEventId?: string;
   interrupted: boolean;
 }
 
@@ -145,6 +150,7 @@ export type DiscoveryFailure =
 export type DiscoveryOutcome =
   | { kind: "continue"; question: DiscoveryQuestion; committed: TurnChanges }
   | { kind: "clarify_intent"; question: DiscoveryQuestion }
+  | { kind: "resume_discovery"; question: DiscoveryQuestion }
   | {
       kind: "close";
       reason: ClosureReason;

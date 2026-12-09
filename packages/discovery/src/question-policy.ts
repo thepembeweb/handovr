@@ -3,7 +3,7 @@ import type {
   KnowledgeGap,
   TurnChanges,
 } from "@handovr/contracts";
-import { gapPriority } from "./analysis-context.js";
+import { gapPriority, precedingQuestionForTurn } from "./analysis-context.js";
 import { callerClarification } from "./caller-intent.js";
 import {
   businessProcessDiscoveryProfile,
@@ -33,15 +33,6 @@ export function unknownAnswer(text: string): boolean {
     /^(?:sorry,? )?(?:i (?:do not|don't) (?:know|remember|have that information)|i(?:'m| am) (?:not sure|unsure)|(?:i have )?no idea|i (?:cannot|can't) (?:say|tell))(?: (?:yet|right now|(?:who|what|whether|when|where|why|how) [^.!?;]+))?$/u.test(
       answer,
     )
-  );
-}
-
-export function contextualAnswer(text: string): boolean {
-  const answer = normalize(text);
-  return (
-    /^(?:yes|no|correct|right|sure|always|never|sometimes|it depends|the (?:first|second|third|last) one)(?:,? (?:always|never|sometimes|please|that's right))?$/u.test(
-      answer,
-    ) || /^[\p{L}\p{M}\p{N}]+(?: [\p{L}\p{M}\p{N}]+)?$/u.test(answer)
   );
 }
 
@@ -255,7 +246,10 @@ export function selectQuestion(
   const attempts = control.questionAttempts ?? [];
   const candidates: Objective[] = [];
   const turn = context.turns.find((item) => item.id === context.currentTurnId);
-  const preceding = control.precedingQuestion?.question;
+  const preceding = turn
+    ? precedingQuestionForTurn(context, turn, control.precedingQuestion)
+        ?.question
+    : undefined;
   if (
     !unknownAnswer(turn?.text ?? "") &&
     (clarifyAnswer || proposal.proposedNextAction === "request_clarification")
@@ -269,7 +263,12 @@ export function selectQuestion(
       limit: 2,
       wording: [
         base
-          ? "Could you give a specific example related to “" + base + "”?"
+          ? clarifyAnswer
+            ? "For “" + base + "”, what applies in your own words?"
+            : "Could you give a specific example related to “" + base + "”?"
+          : undefined,
+        clarifyAnswer
+          ? "Could you state the relevant detail in your own words?"
           : undefined,
         "Could you be more specific about what happened?",
         "What detail would help explain what you meant?",

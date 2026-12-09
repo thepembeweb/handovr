@@ -28,6 +28,10 @@ The existing economical `gpt-4.1-mini-2025-04-14` snapshot supports Responses St
 
 The same graph now places explicit caller intent ahead of budget and coverage. Prompt v2 adds a narrow, turn-bound interpretation of caller intent and delivery-qualified preceding questions. Deterministic policy controls the objective, attempt budget, speech and completeness assessment. The simulated repository retains a typed closure assessment separately from the interview lifecycle. The existing opaque turn command and default M1 entry point remain in use. [M2-R01 remediation report](../acceptance/M2-R01-adaptive-questioning-completion-reliability.md)
 
+## M2-R02 amendment
+
+The graph runs recognised caller control before model gating. An unfamiliar but supported caller expression may trigger one clarification. Pending delivery informs context and supports a narrow verbatim dependency label. Consequential changes require adequately qualified SME evidence before the existing opaque command. [M2-R02 decisions](../acceptance/M2-R02-caller-intent-evidence-qualification.md)
+
 ## Consequences
 
 The standalone API and web app keep the accepted M1 production path. The local discovery integration requires an explicitly injected handler in a non-production app. The simulated adapter is an in-process test adapter with scoped snapshots and atomic commits. M3 owns durable implementation of the same authority and idempotency semantics. See [runtime architecture](m2-discovery-runtime.md) and the [sequencing amendment](../../specs/04-implementation-roadmap.md#owner-approved-sequencing-amendment--2026-12-08-sast).

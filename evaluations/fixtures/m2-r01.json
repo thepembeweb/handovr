@@ -37,7 +37,8 @@
           "outcome": "continue",
           "intents": ["explore_dimension"],
           "preceding": {
-            "text": "Does Finance approve emergency suppliers?"
+            "text": "Does Finance approve emergency suppliers?",
+            "delivery": "confirmed_delivered"
           }
         },
         {
@@ -45,7 +46,8 @@
           "outcome": "continue",
           "intents": ["explore_dimension"],
           "preceding": {
-            "text": "Does Procurement approve new vendors?"
+            "text": "Does Procurement approve new vendors?",
+            "delivery": "confirmed_delivered"
           }
         },
         {

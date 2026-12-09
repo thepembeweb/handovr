@@ -2,6 +2,8 @@
 
 The local and remote branch initially matched the independently reviewed M2 head `73d95bbc22f55a69bd42db27a2c4591622da490c`. That is the effective remediation baseline. The accepted sequencing baseline is `0c40b8891c7b43f0c149b292255db709c9bb30aa`. The assigned worktree is `C:\projects\handovr-m2`, on `m2-adaptive-discovery-engine`. [Draft PR #5 and exact-head validation](https://github.com/thepembeweb/handovr/pull/5)
 
+Independent re-review left M2-001 and M2-002 partially resolved. The [M2-R02 candidate report](M2-R02-caller-intent-evidence-qualification.md) tracks the three residual findings. The table below preserves the historical R01 candidate claims.
+
 ## Source-review traceability
 
 | Finding     | Resolution                                                                                                      | Source                                                                                                                                                                | Regression evidence                                                                                                                              | Status                |

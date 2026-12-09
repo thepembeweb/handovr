@@ -14,6 +14,7 @@ import {
   assessCallerIntent,
   callerClosingSpeech,
   discoveryContextLimits,
+  minimumCallerControlMs,
   unknownAnswer,
   type DiscoveryOutcome,
   type DiscoveryQuestion,
@@ -441,6 +442,7 @@ class RelayConnection {
     this.trace("voice_sme_turn", { sequence });
     if (this.phase !== "active") return;
     this.utterances = [...this.utterances.slice(-3), text];
+    let callerControl = false;
     if (this.discovery) {
       const asked = precedingQuestion?.question;
       const attemptIndex = asked ? this.discoveryQuestions.indexOf(asked) : -1;
@@ -455,12 +457,8 @@ class RelayConnection {
           answer: unknownAnswer(text) ? "unknown" : "answered",
         };
       if (this.callerStopping || this.withdrawalSequence !== undefined) return;
-      const direction = assessCallerIntent(
-        text,
-        asked?.intent === "clarify_stop" &&
-          !precedingQuestion?.interrupted &&
-          precedingQuestion?.delivery === "pending",
-      );
+      const direction = assessCallerIntent(text, precedingQuestion);
+      callerControl = direction !== "continue";
       if (direction === "stop") {
         // This decision comes from an admitted final transcript. A later prompt
         // may have superseded its generation but cannot revoke the stop.
@@ -490,6 +488,7 @@ class RelayConnection {
       epoch,
       this.utterances,
       precedingQuestion,
+      callerControl,
     ).catch(() => {
       if (this.current(epoch)) this.finish("error");
     });
@@ -519,13 +518,16 @@ class RelayConnection {
     epoch: number,
     utterances: readonly string[],
     precedingQuestion?: QuestionContext,
+    callerControl = false,
   ) {
-    if (!this.canStartModel(epoch)) return;
+    const eligible = () =>
+      this.current(epoch) && (callerControl || this.canStartModel(epoch));
+    if (!eligible()) return;
     if (!(await this.repository.isLive(session, this.activeBudget()))) {
       if (this.current(epoch)) this.finishAuthorityLoss(session);
       return;
     }
-    if (!this.canStartModel(epoch)) return;
+    if (!eligible()) return;
 
     const generation: Generation = { controller: new AbortController() };
     this.generation = generation;
@@ -538,17 +540,20 @@ class RelayConnection {
       generation.controller.abort();
     };
     if (this.discovery) {
-      if (requestsRemaining > 0) this.modelRequests++;
+      if (!callerControl && requestsRemaining > 0) this.modelRequests++;
       const outcome: DiscoveryOutcome = await this.discovery(
         { session, eventId },
         {
           signal: generation.controller.signal,
           questions: [...this.discoveryQuestions],
-          requestsRemaining,
+          requestsRemaining: callerControl ? 0 : requestsRemaining,
           consecutiveFailures: this.discoveryFailures,
           precedingQuestion,
           recentExchanges: this.recentExchanges,
           modelWindowAvailable: () => this.canStartModel(epoch),
+          controlWindowAvailable: () =>
+            this.current(epoch) &&
+            remainingMs({ at: this.liveDeadline }) >= minimumCallerControlMs,
           onResolvedTurn: (turnId) => {
             if (precedingQuestion && this.current(epoch))
               this.recentExchanges = [
@@ -683,9 +688,18 @@ class RelayConnection {
         break;
       case "continue":
       case "clarify_intent":
-        this.discoveryFailures = 0;
+      case "resume_discovery":
+        if (outcome.kind === "continue") this.discoveryFailures = 0;
         question = outcome.question;
         break;
+    }
+    if (
+      (outcome.kind === "clarify_intent" ||
+        outcome.kind === "resume_discovery") &&
+      remainingMs({ at: this.liveDeadline }) < minimumCallerControlMs
+    ) {
+      this.finish("timeout");
+      return;
     }
     const sent = await this.speak(
       session,
@@ -841,6 +855,7 @@ class RelayConnection {
     if (question)
       this.lastQuestion = {
         question,
+        assistantEventId: id,
         delivery: "generated",
         interrupted: false,
       };
@@ -863,6 +878,7 @@ class RelayConnection {
         if (question) {
           this.lastQuestion = {
             question,
+            assistantEventId: id,
             delivery: "pending",
             interrupted: false,
           };

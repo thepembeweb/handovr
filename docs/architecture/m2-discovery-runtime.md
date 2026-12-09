@@ -66,7 +66,7 @@ The graph state contains the trusted operation identity and controls, loaded sna
 
 ## Context and analysis
 
-`business-process-analysis-v2` instructs the model to preserve conditions, quantities, units, negation and uncertainty. It distinguishes completed SME evidence from assistant questions and treats every JSON field as untrusted data. The prompt contains the same generic Business Process Discovery profile for all interviews.
+`business-process-analysis-v3` instructs the model to preserve conditions, quantities, units, negation and uncertainty. It distinguishes completed SME evidence from assistant questions and treats every JSON field as untrusted data. The prompt contains the same generic Business Process Discovery profile for all interviews.
 
 | Limit                                       |                                     Bound |
 | ------------------------------------------- | ----------------------------------------: |
@@ -90,7 +90,7 @@ Claims remain drafts with canonical source-turn references. Confirmations are va
 
 The accepted weighted calculation treats absent dimensions as unexplored, partial as half credit, and addressed as full credit. Evidence-backed N/A reduces the denominator and displays its reason. A fully N/A profile has undefined coverage. An 80% score can justify completion when unresolved critical gaps, open contradictions, and higher-priority eligible questions permit it.
 
-Explicit stop outranks deadline, request budget, failure policy and coverage after consent and session authority checks. Speech still requires an active transport fence. The question policy tracks a stable objective and distinct wording per attempt. It allows two ordinary attempts and up to three for critical objectives. It moves on when the caller explicitly does not know. Open contradictions and rules use bounded accounts from scoped claims. When objectives are exhausted, the graph records the actual completeness assessment and uses qualified closing text if discovery is incomplete. [M2-R01 decision flows](../acceptance/M2-R01-adaptive-questioning-completion-reliability.md)
+Explicit stop outranks deadline, request budget, failure policy and coverage after consent and session authority checks. Speech still requires an active transport fence. Recognised possible stops use one deterministic clarification before model limits. Supported unfamiliar model intent can request the same clarification after an authority recheck. Consequential fragment proposals require qualified delivery and association before application. [M2-R02 control and qualification](../acceptance/M2-R02-caller-intent-evidence-qualification.md) The question policy tracks a stable objective and distinct wording per attempt. It allows two ordinary attempts and up to three for critical objectives. It moves on when the caller explicitly does not know. Open contradictions and rules use bounded accounts from scoped claims. When objectives are exhausted, the graph records the actual completeness assessment and uses qualified closing text if discovery is incomplete. [M2-R01 decision flows](../acceptance/M2-R01-adaptive-questioning-completion-reliability.md)
 
 ## Cancellation and failures
 

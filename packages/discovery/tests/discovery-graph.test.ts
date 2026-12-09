@@ -128,6 +128,8 @@ describe("bounded discovery graph", () => {
 
   it.each([
     "Please stop the interview.",
+    "Please don't ask me any more questions.",
+    "Do not ask me more questions.",
     "End the call, please.",
     "That\u2019s enough for now.",
     "Finance checks the details. Please end the interview.",
@@ -689,6 +691,10 @@ describe("simulated repository application", () => {
     "I’m going to sign off on the purchase order.",
     "Should we stop production?",
     "I’m out of time to approve the request.",
+    "We conclude the approval process after Finance signs off.",
+    "I have to leave the supplier record unchanged.",
+    "I don't think we should stop this interview.",
+    "The manager said, 'Please end the call.'",
   ])(
     "ignores workflow, quoted, negated and injected stop text in %s",
     async (text) => {
@@ -708,48 +714,180 @@ describe("simulated repository application", () => {
     },
   );
 
-  it("recognizes a supported, turn-bound model interpretation without applying further changes", async () => {
+  it("R02 clarifies a model-supported expression outside the known stop patterns", async () => {
+    const sim = simulation();
+    const text = "I think we should bring this interview to a conclusion.";
+    const { execute, analyzeTurn } = testExecutor(sim, (context) => ({
+      ...blankProposal(),
+      newClaims: [proposeClaim(context)],
+      newGaps: [ownerGap()],
+      coverageUpdates: coverage(context),
+      callerIntent: {
+        intent: "stop",
+        turnId: context.data.currentTurn.id,
+        excerpt: text,
+      },
+    }));
+    const request = sim.admit(text);
+    expect(await execute(request, control())).toMatchObject({
+      kind: "clarify_intent",
+      question: { speech: "Would you like to end the interview here?" },
+    });
+    expect(analyzeTurn).toHaveBeenCalledTimes(1);
+    expect(sim.snapshot()).toMatchObject({
+      claims: [],
+      gaps: [],
+      discovery: { coverageScore: 0 },
+      interview: { status: "active" },
+      turns: [{ id: request.turnId }],
+    });
+  });
+
+  it.each([
+    "I would prefer not to continue this interview.",
+    "Could we conclude the interview?",
+    "I have nothing more to add.",
+    "Let's continue this another day.",
+  ])(
+    "accepts an unfamiliar model proposal solely for clarification for %s",
+    async (text) => {
+      const sim = simulation();
+      const { execute, analyzeTurn } = testExecutor(sim, ({ data }) => ({
+        ...blankProposal(),
+        callerIntent: {
+          intent: "stop",
+          turnId: data.currentTurn.id,
+          excerpt: text,
+        },
+      }));
+      expect(await execute(sim.admit(text), control())).toMatchObject({
+        kind: "clarify_intent",
+      });
+      expect(analyzeTurn).toHaveBeenCalledTimes(1);
+      expect(sim.snapshot().interview.status).toBe("active");
+    },
+  );
+
+  it("rejects an assistant's excerpt even when its turn identifier is forged as the current SME turn", async () => {
+    const sim = simulation();
+    const { execute } = testExecutor(sim, ({ data }) => ({
+      ...blankProposal(),
+      callerIntent: {
+        intent: "stop",
+        turnId: data.currentTurn.id,
+        excerpt: "Could we conclude the interview?",
+      },
+    }));
+    expect(
+      await execute(sim.admit("The manager verifies all requests."), {
+        ...control(),
+        precedingQuestion: {
+          question: {
+            key: "fixture:quote",
+            intent: "clarify",
+            speech: "Could we conclude the interview?",
+          },
+          delivery: "confirmed_delivered",
+          interrupted: false,
+        },
+      }),
+    ).toMatchObject({ kind: "continue" });
+  });
+
+  it("R02 withholds a consequential rule and coverage from a pending yes", async () => {
+    const sim = simulation();
+    const { execute } = testExecutor(sim, (context) => ({
+      ...blankProposal(),
+      newClaims: [
+        {
+          ...proposeClaim(
+            context,
+            "Finance approves every emergency supplier.",
+          ),
+          type: "business_rule",
+        },
+      ],
+      coverageUpdates: coverage(context),
+    }));
+    expect(
+      await execute(sim.admit("Yes."), {
+        ...control(),
+        precedingQuestion: {
+          question: {
+            key: "claim:rule",
+            intent: "confirm",
+            speech: "Does Finance approve every emergency supplier?",
+          },
+          delivery: "pending",
+          interrupted: false,
+        },
+      }),
+    ).toMatchObject({
+      kind: "continue",
+      question: { intent: "clarify" },
+      committed: { claims: [] },
+    });
+    expect(sim.snapshot()).toMatchObject({
+      claims: [],
+      discovery: { coverageScore: 0 },
+    });
+  });
+
+  it("R02 clarifies a known possible stop with zero model budget and no model window", async () => {
+    const sim = simulation();
+    const { execute, analyzeTurn } = testExecutor(sim);
+    expect(
+      await execute(sim.admit("Should we finish here?"), {
+        ...control(),
+        requestsRemaining: 0,
+        modelWindowAvailable: () => false,
+        consecutiveFailures: 5,
+      }),
+    ).toMatchObject({ kind: "clarify_intent" });
+    expect(analyzeTurn).not.toHaveBeenCalled();
+    expect(sim.snapshot().discovery.revision).toBe(0);
+  });
+
+  it("clarifies a recognised indirect departure before analysis and withholds all changes", async () => {
     const sim = simulation();
     const { execute, analyzeTurn } = testExecutor(sim, (context) => ({
       ...blankProposal(),
       newClaims: [proposeClaim(context)],
-      callerIntent: {
-        turnId: context.data.currentTurn.id,
-        intent: "stop",
-        excerpt: "I'd rather pick this up another time",
-      },
     }));
     const request = sim.admit("I'd rather pick this up another time.");
     expect(await execute(request, control())).toMatchObject({
-      kind: "close",
-      reason: "caller_stop",
-      completion: { disposition: "incomplete", coverageScore: 0 },
+      kind: "clarify_intent",
     });
-    expect(analyzeTurn).toHaveBeenCalledTimes(1);
+    expect(analyzeTurn).not.toHaveBeenCalled();
     expect(sim.snapshot().claims).toEqual([]);
     expect(sim.snapshot().turns).toMatchObject([{ id: request.turnId }]);
   });
 
   it.each([
-    { turnId: "turn:prior", excerpt: "I'm going to sign off" },
-    { turnId: "turn:synthetic-1", excerpt: "Please end the call" },
+    {
+      turnId: "turn:prior",
+      excerpt: "I think we should conclude this interview.",
+    },
+    { turnId: "turn:synthetic-2", excerpt: "Please end the call" },
+    {
+      turnId: "turn:synthetic-1",
+      excerpt: "I think we should conclude this interview.",
+    },
   ])(
-    "clarifies if the model's stop proposal lacks current support",
+    "ignores a current, invented, or stale model excerpt that lacks valid binding",
     async (proposed) => {
       const sim = simulation();
+      sim.admit("Please end the call");
       const { execute } = testExecutor(sim, () => ({
         ...blankProposal(),
         callerIntent: { intent: "stop", ...proposed },
       }));
       expect(
-        await execute(sim.admit("I'm going to sign off."), control()),
-      ).toMatchObject({
-        kind: "clarify_intent",
-        question: {
-          intent: "clarify_stop",
-          speech: "Would you like to end the interview here?",
-        },
-      });
+        await execute(
+          sim.admit("I think we should conclude this interview."),
+          control(),
+        ),
+      ).toMatchObject({ kind: "continue" });
     },
   );
 
@@ -777,7 +915,7 @@ describe("simulated repository application", () => {
         requestsRemaining: 0,
       }),
     ).toMatchObject({ kind: "close", reason: "caller_stop" });
-    expect(analyzeTurn).toHaveBeenCalledTimes(1);
+    expect(analyzeTurn).not.toHaveBeenCalled();
   });
 
   it("stops below target with a critical gap and contradiction, while retaining existing evidence", async () => {
@@ -858,7 +996,7 @@ describe("simulated repository application", () => {
       "Procurement approves invoices.",
     ],
   ])(
-    "associates the short answer %s with its preceding question",
+    "associates the short answer %s with its confirmed preceding question",
     async (answer, speech, statement) => {
       const sim = simulation();
       const { execute, analyzeTurn } = testExecutor(sim, (context) => ({
@@ -870,7 +1008,7 @@ describe("simulated repository application", () => {
         await execute(request, {
           ...control(),
           precedingQuestion: {
-            delivery: "pending",
+            delivery: "confirmed_delivered",
             interrupted: false,
             question: { intent: "confirm", key: "claim:example", speech },
           },
@@ -888,7 +1026,7 @@ describe("simulated repository application", () => {
           text: speech,
           role: "assistant",
           source: "context_only",
-          delivery: "pending",
+          delivery: "confirmed_delivered",
           interrupted: false,
         },
       });
@@ -935,6 +1073,263 @@ describe("simulated repository application", () => {
       expect(sim.snapshot().claims).toEqual([]);
     },
   );
+
+  it.each([
+    ["confirmed_delivered", "Who approves emergency requests?", "Yes."],
+    ["generated", "When does approval expire?", "Thirty days."],
+    ["unknown", "Who checks expiry?", "Finance."],
+    ["pending", "Does Finance approve every supplier?", "Yes, every time."],
+  ] as const)(
+    "qualifies a fragment against %s delivery and its actual question",
+    async (delivery, speech, answer) => {
+      const sim = simulation();
+      const { execute } = testExecutor(sim, (context) => ({
+        ...blankProposal(),
+        newClaims: [
+          {
+            ...proposeClaim(context, "Finance approves every supplier."),
+            type: "business_rule",
+          },
+        ],
+      }));
+      expect(
+        await execute(sim.admit(answer), {
+          ...control(),
+          precedingQuestion: {
+            question: { key: "claim:approval", intent: "confirm", speech },
+            delivery,
+            interrupted: false,
+          },
+        }),
+      ).toMatchObject({
+        kind: "continue",
+        question: { intent: "clarify" },
+        committed: { claims: [] },
+      });
+    },
+  );
+
+  it.each(["pending", "unknown", undefined] as const)(
+    "preserves a self-contained rule with %s delivery",
+    async (delivery) => {
+      const sim = simulation();
+      const statement =
+        "Finance must approve every emergency supplier before activation.";
+      const { execute, analyzeTurn } = testExecutor(sim, (context) => ({
+        ...blankProposal(),
+        newClaims: [
+          { ...proposeClaim(context, statement), type: "business_rule" },
+        ],
+      }));
+      const request = sim.admit("Yes, " + statement);
+      expect(
+        await execute(request, {
+          ...control(),
+          precedingQuestion: delivery
+            ? {
+                question: {
+                  key: "claim:rule",
+                  intent: "confirm",
+                  speech: "Does Finance approve every emergency supplier?",
+                },
+                delivery,
+                interrupted: false,
+              }
+            : undefined,
+        }),
+      ).toMatchObject({
+        kind: "continue",
+        committed: { claims: [{ statement, sourceTurnIds: [request.turnId] }] },
+      });
+      expect(
+        analyzeTurn.mock.calls[0]?.[0].data.currentTurn.precedingQuestion
+          ?.delivery,
+      ).toBe(delivery);
+    },
+  );
+
+  it("can preserve a verbatim dependency label from a pending question", async () => {
+    const sim = simulation();
+    const { execute } = testExecutor(sim, (context) => ({
+      ...blankProposal(),
+      newClaims: [{ ...proposeClaim(context, "SAP"), type: "entity" }],
+    }));
+    const request = sim.admit("SAP.");
+    expect(
+      await execute(request, {
+        ...control(),
+        precedingQuestion: {
+          question: {
+            key: "dimension:dependencies",
+            intent: "explore_dimension",
+            speech: "Which system does this process rely on?",
+          },
+          delivery: "pending",
+          interrupted: false,
+        },
+      }),
+    ).toMatchObject({
+      kind: "continue",
+      committed: {
+        claims: [{ type: "entity", sourceTurnIds: [request.turnId] }],
+      },
+    });
+  });
+
+  it("does not borrow a question from before an intervening final SME turn", async () => {
+    const sim = simulation();
+    const old = sim.admit("The review is a manual process.");
+    sim.admit("The workflow has a separate control.");
+    const { execute, analyzeTurn } = testExecutor(sim, (context) => ({
+      ...blankProposal(),
+      newClaims: [proposeClaim(context)],
+    }));
+    expect(
+      await execute(sim.admit("Yes."), {
+        ...control(),
+        precedingQuestion: {
+          question: {
+            key: "claim:stale",
+            intent: "confirm",
+            speech: "Does Finance review this?",
+            sourceTurnId: old.turnId,
+          },
+          delivery: "confirmed_delivered",
+          interrupted: false,
+        },
+      }),
+    ).toMatchObject({
+      kind: "continue",
+      question: { intent: "clarify" },
+      committed: { claims: [] },
+    });
+    expect(
+      analyzeTurn.mock.calls[0]?.[0].data.currentTurn.precedingQuestion,
+    ).toBeUndefined();
+  });
+
+  it("keeps a critical gap open when its proposed resolution depends on a pending fragment", async () => {
+    const sim = simulation();
+    const { execute } = testExecutor(sim, (context) => {
+      const existing = context.data.gaps[0];
+      return existing
+        ? {
+            ...blankProposal(),
+            newClaims: [
+              proposeClaim(context, "Finance owns the expiry check."),
+            ],
+            resolvedGaps: [
+              { gapId: existing.id, supportingClaimRefs: ["proposal:finance"] },
+            ],
+            coverageUpdates: coverage(context),
+          }
+        : { ...blankProposal(), newGaps: [ownerGap()] };
+    });
+    const first = await execute(
+      sim.admit("Responsibility for expiry checks is unclear."),
+      control(),
+    );
+    if (first.kind !== "continue") throw new Error("Expected a question");
+    expect(
+      await execute(sim.admit("Finance."), {
+        ...control(),
+        precedingQuestion: {
+          question: first.question,
+          delivery: "pending",
+          interrupted: false,
+        },
+      }),
+    ).toMatchObject({
+      kind: "continue",
+      question: { intent: "clarify" },
+      committed: { claims: [], gaps: [] },
+    });
+    expect(sim.snapshot()).toMatchObject({
+      claims: [],
+      gaps: [{ status: "open" }],
+      discovery: { coverageScore: 0 },
+    });
+  });
+
+  it.each([
+    ["No.", "resume_discovery"],
+    ["Maybe.", "caller_intent_unclear"],
+    ["Should we finish here?", "caller_intent_unclear"],
+  ] as const)(
+    "bounds the stop clarification after %s",
+    async (reply, resultKind) => {
+      const sim = simulation();
+      const { execute, analyzeTurn } = testExecutor(sim);
+      const first = await execute(
+        sim.admit("Should we finish here?"),
+        control(),
+      );
+      if (first.kind !== "clarify_intent")
+        throw new Error("Expected an intent question");
+      const result = await execute(sim.admit(reply), {
+        ...control(),
+        precedingQuestion: {
+          question: first.question,
+          delivery: "pending",
+          interrupted: false,
+        },
+      });
+      expect(result).toMatchObject(
+        resultKind === "resume_discovery"
+          ? {
+              kind: resultKind,
+              question: {
+                speech: "Could you continue describing the process?",
+              },
+            }
+          : { kind: "close", reason: resultKind },
+      );
+      expect(analyzeTurn).not.toHaveBeenCalled();
+      expect(sim.snapshot().discovery.revision).toBe(0);
+    },
+  );
+
+  it("does not equate an interrupted confirmation with an explicit stop", async () => {
+    const sim = simulation();
+    const { execute, analyzeTurn } = testExecutor(sim);
+    const first = await execute(sim.admit("Should we finish here?"), control());
+    if (first.kind !== "clarify_intent")
+      throw new Error("Expected an intent question");
+    expect(
+      await execute(sim.admit("Yes."), {
+        ...control(),
+        precedingQuestion: {
+          question: first.question,
+          delivery: "pending",
+          interrupted: true,
+        },
+      }),
+    ).toMatchObject({ kind: "close", reason: "caller_intent_unclear" });
+    expect(analyzeTurn).not.toHaveBeenCalled();
+  });
+
+  it("closes at the control deadline or suppresses clarification when consent is withdrawn", async () => {
+    const sim = simulation();
+    const { execute, analyzeTurn } = testExecutor(sim);
+    const request = sim.admit("Should we finish here?");
+    expect(
+      await execute(request, {
+        ...control(),
+        controlWindowAvailable: () => false,
+        modelWindowAvailable: () => false,
+      }),
+    ).toMatchObject({
+      kind: "close",
+      reason: "duration_expired",
+      completion: { disposition: "incomplete" },
+    });
+    sim.repo.finish(sim.scope, sim.sessionId, "withdrawn");
+    expect(await execute(request, control())).toMatchObject({
+      kind: "failure",
+      reason: "consent_withdrawn",
+    });
+    expect(analyzeTurn).not.toHaveBeenCalled();
+  });
 
   it("prioritizes the current answer and question and includes bounded recent exchanges", async () => {
     const sim = simulation();
@@ -1022,7 +1417,7 @@ describe("simulated repository application", () => {
       newGaps: [ownerGap()],
     }));
     const first = await execute(
-      sim.admit("It depends on the location."),
+      sim.admit("The approval owner differs by location."),
       control(),
     );
     if (first.kind !== "continue")

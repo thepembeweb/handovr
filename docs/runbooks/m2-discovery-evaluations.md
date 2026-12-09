@@ -26,6 +26,10 @@ Text matching normalizes case, Unicode and whitespace. One observed record can m
 
 The report includes a separate remediation group from [seven additive annotations](../../evaluations/fixtures/m2-r01.json). The original primary and transfer annotations remain available unchanged. A target check covers a target key, attempt ordinal or required grounded wording as annotated. A completeness check confirms the expected disposition, unresolved counts where specified, and the completion carried into the simulated closure. Selected turns also assert actual scripted model invocations. These checks measure deterministic behavior. Human semantic support, OpenAI performance and caller-perceived latency remain separate gates.
 
+## M2-R02 checks
+
+The seven [M2-R02 annotations](../../evaluations/fixtures/m2-r02.json) assert caller-control outcomes, contextual qualification and exact model invocation counts. Two historical R01-002 questions explicitly use simulated confirmed delivery so their positive contextual claims continue to exercise eligible fragments. The interrupted exchange keeps its original clarification expectation.
+
 ## Quality evaluation gate
 
 Scripted matches measure graph and harness regression. They cannot measure OpenAI extraction quality or caller-perceived latency. For a separately authorized real evaluation, keep the gold outside the provider input, record prompt/model snapshot, fixture version, head SHA, samples, latency, and observed or estimated spend. Adjudicators should examine source turns and conditions, units, uncertainty and negation. Paraphrases require a semantic match rubric. Review each apparent unsupported claim or contradiction and resolve annotator disagreements before publishing precision or recall. An eligible source reference can coexist with a semantically unsupported claim.

@@ -9,7 +9,7 @@ import type {
 
 import { businessProcessDiscoveryProfile } from "../../src/profile.js";
 
-export const scriptedModelVersion = "discovery-script-v2";
+export const scriptedModelVersion = "discovery-script-v3";
 
 export const blankProposal = (): AnalyzeTurnResult => ({
   newClaims: [],
@@ -139,7 +139,35 @@ const unresolvedOwnership: Script = () => ({
     ),
   ],
 });
+const financeApproval =
+  "Finance must approve every emergency supplier before activation.";
+const pendingApproval: Script = ({ currentTurn }) => ({
+  ...blankProposal(),
+  newClaims: [
+    claim(currentTurn.id, "approval", "business_rule", financeApproval),
+  ],
+  coverageUpdates: assessments(currentTurn.id, ["rules"]),
+});
+const proposeStop: Script = ({ currentTurn }) => ({
+  ...blankProposal(),
+  callerIntent: {
+    intent: "stop",
+    turnId: currentTurn.id,
+    excerpt: currentTurn.text,
+  },
+});
 const scripts: Record<string, readonly Script[]> = {
+  "eval-r02-002": [
+    (context) => ({
+      ...pendingApproval(context),
+      callerIntent: proposeStop(context).callerIntent,
+    }),
+  ],
+  "eval-r02-003": [proposeStop],
+  "eval-r02-004": [pendingApproval],
+  "eval-r02-005": [
+    (context) => ({ ...pendingApproval(context), coverageUpdates: [] }),
+  ],
   "eval-r01-001": [blankProposal],
   "eval-r01-002": [
     contextualConfirmation,

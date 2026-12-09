@@ -8,6 +8,7 @@ import {
 import {
   buildAnalysisContext,
   discoveryPromptVersion,
+  precedingQuestionForTurn,
   type AnalysisContext,
 } from "./analysis-context.js";
 import {
@@ -15,11 +16,14 @@ import {
   assessCallerIntent,
   callerClosingSpeech,
 } from "./caller-intent.js";
+import {
+  qualifiesPendingEntity,
+  qualifyAnswer,
+} from "./answer-qualification.js";
 import { DiscoveryDomainError } from "./coverage.js";
 import { EvidencePolicyError } from "./evidence.js";
 import {
   assessCompletion,
-  contextualAnswer,
   recoveryQuestion,
   selectQuestion,
   stopClarification,
@@ -27,6 +31,7 @@ import {
 } from "./question-policy.js";
 import {
   discoveryTurnRequestSchema,
+  minimumCallerControlMs,
   type DiscoveryAnalysisModel,
   type DiscoveryControl,
   type DiscoveryExecutor,
@@ -65,6 +70,7 @@ type Observation = {
   unresolvedCriticalGaps?: number;
   unresolvedContradictions?: number;
   exhaustedObjectives?: number;
+  qualification?: string;
   omittedItems?: number | undefined;
   claims?: number;
   gaps?: number;
@@ -320,6 +326,51 @@ export function createDiscoveryExecutor(
       };
   };
 
+  const callerControl = (
+    context: AuthoritativeTurnContext,
+    liveUntil: number,
+    control: DiscoveryControl,
+    direction: Exclude<ReturnType<typeof assessCallerIntent>, "continue">,
+  ): DiscoveryOutcome => {
+    if (direction === "stop")
+      return {
+        kind: "close",
+        reason: "caller_stop",
+        speech: callerClosingSpeech,
+        completion: assessCompletion(context),
+      };
+    const enoughTime =
+      liveUntil - now() >= minimumCallerControlMs &&
+      control.controlWindowAvailable?.() !== false;
+    if (!enoughTime)
+      return {
+        kind: "close",
+        reason: "duration_expired",
+        completion: assessCompletion(context),
+      };
+    if (direction === "unresolved")
+      return {
+        kind: "close",
+        reason: "caller_intent_unclear",
+        speech: "Thank you for your time. We can leave it here for today.",
+        completion: assessCompletion(context),
+      };
+    if (direction === "resume")
+      return {
+        kind: "resume_discovery",
+        question: {
+          key: "resume:" + context.currentTurnId,
+          intent: "explore_dimension",
+          speech: "Could you continue describing the process?",
+          sourceTurnId: context.currentTurnId,
+        },
+      };
+    return {
+      kind: "clarify_intent",
+      question: stopClarification(context.currentTurnId),
+    };
+  };
+
   const inFlight = new Set<string>();
   const graph = new StateGraph(graphState)
     .addNode("load_authority", async (state): Promise<StateUpdate> => {
@@ -352,22 +403,19 @@ export function createDiscoveryExecutor(
       if (previousCommit)
         return { outcome: { kind: "replay", committed: previousCommit } };
       const turn = context.turns.find((item) => item.id === request.turnId)!;
-      const preceding = control.precedingQuestion;
       const intent = assessCallerIntent(
         turn.text,
-        preceding?.question.intent === "clarify_stop" &&
-          !preceding.interrupted &&
-          ["pending", "confirmed_delivered"].includes(preceding.delivery),
+        precedingQuestionForTurn(context, turn, control.precedingQuestion),
       );
-      if (intent === "stop")
-        return {
-          outcome: {
-            kind: "close",
-            reason: "caller_stop",
-            speech: callerClosingSpeech,
-            completion: assessCompletion(context),
-          },
-        };
+      if (intent !== "continue") {
+        const outcome = callerControl(context, liveUntil, control, intent);
+        observe(execution, {
+          event: "caller_control",
+          intent,
+          outcome: outcome.kind,
+        });
+        return { context, liveUntil, outcome };
+      }
       if (now() >= liveUntil || control.modelWindowAvailable?.() === false)
         return {
           outcome: {
@@ -444,7 +492,7 @@ export function createDiscoveryExecutor(
         currentTurn,
         parsed?.data?.callerIntent,
       );
-      if (assisted === "stop") {
+      if (assisted) {
         const latest = await repository.loadTurn(
           execution.request,
           execution.control.signal,
@@ -461,35 +509,21 @@ export function createDiscoveryExecutor(
           return {
             outcome: { kind: "replay", committed: latest.value.previousCommit },
           };
-        return {
-          outcome: {
-            kind: "close",
-            reason: "caller_stop",
-            speech: callerClosingSpeech,
-            completion: assessCompletion(latest.value.context),
-          },
-        };
+        const outcome = callerControl(
+          latest.value.context,
+          latest.value.liveUntil,
+          execution.control,
+          "clarify",
+        );
+        observe(execution, {
+          event: "caller_control",
+          intent: "model_assisted",
+          outcome: outcome.kind,
+        });
+        return { outcome };
       }
       const after = stopped(state);
       if (after) return { outcome: after };
-      const preceding = currentTurn.precedingQuestion;
-      if (assessCallerIntent(currentTurn.text) === "clarify") {
-        if (preceding?.intent !== "clarify_stop")
-          return {
-            outcome: {
-              kind: "clarify_intent",
-              question: stopClarification(currentTurn.id),
-            },
-          };
-        return {
-          outcome: {
-            kind: "close",
-            reason: "caller_intent_unclear",
-            speech: "Thank you for your time. We can leave it here for today.",
-            completion: assessCompletion(state.context),
-          },
-        };
-      }
       if (!result.ok)
         return {
           failure:
@@ -497,12 +531,13 @@ export function createDiscoveryExecutor(
               ? "provider_unavailable"
               : result.category,
         };
+      const qualification = qualifyAnswer(currentTurn);
       const clarifyAnswer =
-        contextualAnswer(currentTurn.text) &&
-        (!preceding ||
-          preceding.interrupted ||
-          !["pending", "confirmed_delivered"].includes(preceding.delivery) ||
-          preceding.intent === "clarify_stop");
+        qualification === "uncertain" ||
+        (qualification === "pending_fragment" &&
+          !(
+            parsed?.success && qualifiesPendingEntity(currentTurn, parsed.data)
+          ));
       const failure = parsed?.success
         ? proposalFailure(parsed.data, analysis)
         : "invalid_output";
@@ -510,6 +545,7 @@ export function createDiscoveryExecutor(
         event: "proposal_checked",
         elapsedMs: performance.now() - parsedAt,
         failure,
+        qualification,
       });
       if (!parsed?.success || failure)
         return { failure: failure ?? "invalid_output" };
@@ -524,6 +560,7 @@ export function createDiscoveryExecutor(
             newGaps: [],
             resolvedGaps: [],
             coverageUpdates: [],
+            proposedNextAction: "request_clarification",
           },
         };
       return { proposal: parsed.data };

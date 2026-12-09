@@ -1,6 +1,6 @@
 # M2 adaptive discovery engine source acceptance
 
-The follow-up [M2-R01 remediation report](M2-R01-adaptive-questioning-completion-reliability.md) records the fixes and new local acceptance evidence. This page retains the original M2 candidate record.
+The follow-up [M2-R01 remediation report](M2-R01-adaptive-questioning-completion-reliability.md) records the fixes and new local acceptance evidence. The [M2-R02 candidate report](M2-R02-caller-intent-evidence-qualification.md) covers the subsequent work on caller intent and contextual evidence qualification. This page retains the original M2 candidate record.
 
 ## Candidate scope
 

@@ -1,4 +1,5 @@
 import type { AnalyzeTurnResult } from "@handovr/contracts";
+import type { QuestionContext } from "./runtime-types.js";
 
 export const callerClosingSpeech = "Understood. Thank you for your time.";
 export const callerClarification = "Would you like to end the interview here?";
@@ -51,24 +52,42 @@ const possible =
 
 export function assessCallerIntent(
   text: string,
-  awaitingStopConfirmation = false,
-): "stop" | "clarify" | "continue" {
+  preceding?: QuestionContext,
+): "stop" | "clarify" | "resume" | "unresolved" | "continue" {
   const parts = clauses(text);
-  if (
-    awaitingStopConfirmation &&
-    /^(?:yes(?:,? please)?|please do|sure|that's right)[.!?]*$/u.test(
-      normalize(text),
-    )
-  )
-    return "stop";
+
   for (const part of parts) {
     if (
       direct.test(part) ||
       personal.test(part) ||
+      /^(?:please )?(?:don't|do not) ask me (?:any )?more questions$/u.test(
+        part,
+      ) ||
       (bare.test(part) &&
         (parts.length === 1 || /^[\s]*(?:thanks|thank you)[,.!]/iu.test(text)))
     )
       return "stop";
+  }
+  if (
+    preceding?.question.intent === "clarify_stop" &&
+    preceding.question.speech === callerClarification
+  ) {
+    if (
+      !preceding.interrupted &&
+      (preceding.delivery === "pending" ||
+        preceding.delivery === "confirmed_delivered")
+    ) {
+      const answer = normalize(text).replace(/[.!?]+$/u, "");
+      if (/^(?:yes(?:,? please)?|please do|sure|that's right)$/u.test(answer))
+        return "stop";
+      if (
+        /^(?:no(?:,? (?:thanks|please continue|keep going|let's continue))?|let's (?:continue|keep going)|please (?:continue|keep going)|i (?:want|would like) to continue(?: this interview)?|i (?:don't|do not) want to (?:stop|end)(?: the interview)?)$/u.test(
+          answer,
+        )
+      )
+        return "resume";
+    }
+    return "unresolved";
   }
   return parts.some((part) => possible.test(part) || departure.test(part))
     ? "clarify"
@@ -78,24 +97,43 @@ export function assessCallerIntent(
 export function applyCallerIntentProposal(
   current: { id: string; text: string },
   proposal: AnalyzeTurnResult["callerIntent"],
-): "stop" | "clarify" | undefined {
+): boolean {
   if (
     !proposal ||
     proposal.turnId !== current.id ||
-    !current.text.includes(proposal.excerpt) ||
-    assessCallerIntent(current.text) !== "clarify" ||
-    assessCallerIntent(proposal.excerpt) !== "clarify" ||
-    !clauses(current.text).includes(
-      normalize(proposal.excerpt).replace(/[.!?;]+$/u, ""),
+    !current.text.includes(proposal.excerpt)
+  )
+    return false;
+
+  // A full unquoted clause keeps negation and the speaker in view. These
+  // guards license a neutral question only. They never authorize closure.
+  const clause = normalize(proposal.excerpt).replace(/[.!?;]+$/u, "");
+  if (
+    !clauses(current.text).includes(clause) ||
+    /\b(?:said|says|asked|asks|told|quoted|if|workflow|status|override|ignore)\b/u.test(
+      clause,
+    ) ||
+    /\b(?:(?:don't|do not|never)(?: want to| wish to| intend to| think (?:we|i) should)?|not ready to)\s+(?:stop|end|finish|close|conclude|wrap up)\b/u.test(
+      clause,
     )
   )
-    return;
-  // A question about whether to stop is a request for clarification. Indirect
-  // first-person statements of departure can support a stop interpretation.
-  if (
-    proposal.intent === "stop" &&
-    departure.test(normalize(proposal.excerpt).replace(/[.!?;]+$/u, ""))
-  )
-    return "stop";
-  return "clarify";
+    return false;
+
+  const addressingInterviewer =
+    /^(?:i\b|we\b|let's\b|please\b|(?:can|could|shall|should|may|would|will) (?:we|you|i)\b)/u.test(
+      clause,
+    );
+  const interviewScope =
+    /\b(?:interview|(?:this|the|our) (?:call|conversation|session)|(?:answer|ask me|asking me) (?:any |more |any more |further )?questions|nothing (?:more|else) to add)\b/u.test(
+      clause,
+    );
+  const ending =
+    /\b(?:stop|end|finish|conclude|conclusion|wrap|close|continue|another day|nothing (?:more|else) to add|(?:don't|do not) ask)\b/u.test(
+      clause,
+    );
+  return (
+    addressingInterviewer &&
+    ((interviewScope && ending) ||
+      /\blet's (?:continue|pick this up) (?:this )?another day\b/u.test(clause))
+  );
 }

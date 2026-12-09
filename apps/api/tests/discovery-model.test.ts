@@ -115,6 +115,10 @@ describe("structured OpenAI discovery adapter", () => {
       input: [{ role: "user", content: JSON.stringify(context.data) }],
     });
     expect(body.instructions).not.toContain(context.data.currentTurn.text);
+    expect(body.instructions).toContain("Pending delivery records submission");
+    expect(body.instructions).toContain(
+      "quote an exact, complete caller clause",
+    );
     expect(body.text.format.schema).toMatchObject({ type: "object" });
     assertStrictObjects(body.text.format.schema);
     expect(result).toMatchObject({
@@ -129,11 +133,11 @@ describe("structured OpenAI discovery adapter", () => {
     }
   });
 
-  it("accepts the narrow stop interpretation over the mocked strict transport", async () => {
+  it("accepts an unfamiliar caller expression over the unchanged strict transport", async () => {
     const callerIntent = {
       turnId: "turn:one",
       intent: "stop",
-      excerpt: "I'm going to sign off",
+      excerpt: "I think we should bring this interview to a conclusion.",
     };
     const adapter = openAiDiscoveryModel(
       { apiKey: "fixture", timeoutMs: 500 },

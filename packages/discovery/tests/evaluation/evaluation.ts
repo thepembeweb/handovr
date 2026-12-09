@@ -36,7 +36,12 @@ const goldSchema = z
       z
         .object({
           id: z.string(),
-          group: z.enum(["primary", "transfer", "remediation"]),
+          group: z.enum([
+            "primary",
+            "transfer",
+            "remediation",
+            "remediation_r02",
+          ]),
           fault: z.literal("commit_unconfirmed").optional(),
           objective: z.string(),
           turns: z
@@ -47,6 +52,7 @@ const goldSchema = z
                   outcome: z.enum([
                     "continue",
                     "clarify_intent",
+                    "resume_discovery",
                     "close",
                     "failure",
                     "admission_rejected",
@@ -67,6 +73,18 @@ const goldSchema = z
                     .optional(),
                   coverage: z.number().optional(),
                   modelInvocations: z.number().int().nonnegative().optional(),
+                  requestsRemaining: z.number().int().nonnegative().optional(),
+                  modelWindow: z.boolean().optional(),
+                  controlWindow: z.boolean().optional(),
+                  callerIntentCheck: z.literal(true).optional(),
+                  qualification: z
+                    .enum([
+                      "self_contained",
+                      "associated",
+                      "pending_fragment",
+                      "uncertain",
+                    ])
+                    .optional(),
                   target: z.string().optional(),
                   attempt: z.number().int().positive().optional(),
                   wordingIncludes: z.array(z.string()).optional(),
@@ -85,6 +103,15 @@ const goldSchema = z
                     .object({
                       text: z.string(),
                       interrupted: z.boolean().default(false),
+                      delivery: z
+                        .enum([
+                          "pending",
+                          "confirmed_delivered",
+                          "generated",
+                          "partially_delivered",
+                          "unknown",
+                        ])
+                        .default("pending"),
                     })
                     .strict()
                     .optional(),
@@ -123,9 +150,9 @@ export function readGold() {
   return goldSchema.parse(raw);
 }
 
-export function readRemediationGold() {
+export function readRemediationGold(version: "m2-r01" | "m2-r02" = "m2-r01") {
   const path = new URL(
-    "../../../../evaluations/fixtures/m2-r01.json",
+    "../../../../evaluations/fixtures/" + version + ".json",
     import.meta.url,
   );
   const raw: unknown = JSON.parse(readFileSync(path, "utf8"));
@@ -141,6 +168,7 @@ export async function runScenario(scenario: Scenario) {
   const consent = !scenario.security.includes("reject_preconsent");
   const sim = simulation(scenario.id, scenario.objective, consent);
   let invocations = 0;
+  const qualifications = new Map<string, string>();
   const execute = createDiscoveryExecutor({
     repository: scenario.fault
       ? {
@@ -153,6 +181,10 @@ export async function runScenario(scenario: Scenario) {
     }),
     now: sim.now,
     generateId: sim.generateId,
+    observe: (event) => {
+      if (event.event === "proposal_checked" && event.qualification)
+        qualifications.set(event.turnId, event.qualification);
+    },
   });
   const signal = new AbortController().signal;
   const attempts: DiscoveryQuestion[] = [];
@@ -168,14 +200,20 @@ export async function runScenario(scenario: Scenario) {
     elapsedMs: number;
     modelInvocations: number;
   }[] = [];
-  for (const { answer, preceding } of scenario.turns) {
+  for (const {
+    answer,
+    preceding,
+    requestsRemaining,
+    modelWindow,
+    controlWindow,
+  } of scenario.turns) {
     const turn = sim.makeTurn(answer);
     const coverageBefore = sim.snapshot().discovery.coverageScore;
     const start = performance.now();
     const admitted = sim.repo.admitTurn(turn);
     const precedingQuestion: QuestionContext | undefined = preceding
       ? {
-          delivery: "pending",
+          delivery: preceding.delivery,
           interrupted: preceding.interrupted,
           question: {
             intent: "confirm",
@@ -201,6 +239,13 @@ export async function runScenario(scenario: Scenario) {
           precedingQuestion,
           recentExchanges: exchanges.slice(-4),
           consecutiveFailures: failures,
+          ...(requestsRemaining === undefined ? {} : { requestsRemaining }),
+          ...(modelWindow === undefined
+            ? {}
+            : { modelWindowAvailable: () => modelWindow }),
+          ...(controlWindow === undefined
+            ? {}
+            : { controlWindowAvailable: () => controlWindow }),
         })
       : { kind: "admission_rejected" as const, reason: admitted.code };
     if (admitted.ok && precedingQuestion)
@@ -288,6 +333,7 @@ export async function runScenario(scenario: Scenario) {
     snapshot,
     invocations,
     security,
+    qualifications,
     closure: sim.repo.inspectClosure(sim.scope),
   };
 }
@@ -402,12 +448,29 @@ export function scoreScenario(gold: Scenario, run: Run) {
   let matchedTargets = 0;
   let completionChecks = 0;
   let matchedCompletion = 0;
+  const callerIntent = { numerator: 0, denominator: 0 };
+  const contextualQualification = { numerator: 0, denominator: 0 };
+  const modelInvocations = { numerator: 0, denominator: 0 };
   gold.turns.forEach((expected, i) => {
     const observed = transcript[i];
     const outcome = observed?.outcome;
     const reason = outcome && "reason" in outcome ? outcome.reason : undefined;
-    if (outcome?.kind !== expected.outcome || expected.reason !== reason)
-      failures.push("turn_" + (i + 1) + "_outcome");
+    const matchedOutcome =
+      outcome?.kind === expected.outcome && expected.reason === reason;
+    if (!matchedOutcome) failures.push("turn_" + (i + 1) + "_outcome");
+    if (expected.callerIntentCheck) {
+      callerIntent.denominator++;
+      if (matchedOutcome) callerIntent.numerator++;
+    }
+    if (expected.qualification) {
+      contextualQualification.denominator++;
+      if (
+        observed &&
+        run.qualifications.get(observed.turnId) === expected.qualification
+      )
+        contextualQualification.numerator++;
+      else failures.push("turn_" + (i + 1) + "_qualification");
+    }
     if (
       expected.coverage !== undefined &&
       (observed?.coverageAfter === undefined ||
@@ -417,11 +480,12 @@ export function scoreScenario(gold: Scenario, run: Run) {
     const question =
       outcome && "question" in outcome ? outcome.question : undefined;
     const intent: QuestionIntent | undefined = question?.intent;
-    if (
-      expected.modelInvocations !== undefined &&
-      expected.modelInvocations !== observed?.modelInvocations
-    )
-      failures.push("turn_" + (i + 1) + "_model_invocations");
+    if (expected.modelInvocations !== undefined) {
+      modelInvocations.denominator++;
+      if (expected.modelInvocations === observed?.modelInvocations)
+        modelInvocations.numerator++;
+      else failures.push("turn_" + (i + 1) + "_model_invocations");
+    }
     if (expected.target || expected.attempt || expected.wordingIncludes) {
       targetChecks++;
       if (
@@ -496,6 +560,15 @@ export function scoreScenario(gold: Scenario, run: Run) {
       questionRelevance: metric(relevantQuestions, questionCount),
       questionTarget: metric(matchedTargets, targetChecks),
       completeness: metric(matchedCompletion, completionChecks),
+      callerIntent: metric(callerIntent.numerator, callerIntent.denominator),
+      contextualQualification: metric(
+        contextualQualification.numerator,
+        contextualQualification.denominator,
+      ),
+      modelInvocations: metric(
+        modelInvocations.numerator,
+        modelInvocations.denominator,
+      ),
       security: metric(
         security.filter((item) => item.passed).length,
         security.length,
@@ -519,6 +592,9 @@ function summarize(scores: Score[]) {
     "questionRelevance",
     "questionTarget",
     "completeness",
+    "callerIntent",
+    "contextualQualification",
+    "modelInvocations",
     "security",
   ] as const;
   const times = scores
@@ -556,14 +632,20 @@ function summarize(scores: Score[]) {
 export async function runEvaluation() {
   const fixtures = readGold();
   const remediation = readRemediationGold();
+  const remediationR02 = readRemediationGold("m2-r02");
   const scores: Score[] = [];
-  for (const scenario of [...fixtures.scenarios, ...remediation.scenarios])
+  for (const scenario of [
+    ...fixtures.scenarios,
+    ...remediation.scenarios,
+    ...remediationR02.scenarios,
+  ])
     scores.push(scoreScenario(scenario, await runScenario(scenario)));
   return {
     kind: "scripted_regression" as const,
     runId: randomUUID(),
     fixtureVersion: fixtures.version,
     remediationFixtureVersion: remediation.version,
+    remediationR02FixtureVersion: remediationR02.version,
     promptVersion: discoveryPromptVersion,
     modelVersion: scriptedModelVersion,
     costUsd: 0,
@@ -571,6 +653,9 @@ export async function runEvaluation() {
     transfer: summarize(scores.filter((item) => item.group === "transfer")),
     remediation: summarize(
       scores.filter((item) => item.group === "remediation"),
+    ),
+    remediationR02: summarize(
+      scores.filter((item) => item.group === "remediation_r02"),
     ),
     results: scores,
     realModelQuality: "unmeasured" as const,

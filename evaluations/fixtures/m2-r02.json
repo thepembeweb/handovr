@@ -1,0 +1,155 @@
+{
+  "version": "m2-r02-v1",
+  "scenarios": [
+    {
+      "id": "eval-r02-001",
+      "group": "remediation_r02",
+      "objective": "Document emergency supplier approval.",
+      "turns": [
+        {
+          "answer": "Please don't ask me any more questions.",
+          "outcome": "close",
+          "callerIntentCheck": true,
+          "reason": "caller_stop",
+          "modelInvocations": 0,
+          "coverage": 0
+        }
+      ],
+      "claims": [],
+      "gaps": [],
+      "contradictions": [],
+      "assessments": {}
+    },
+    {
+      "id": "eval-r02-002",
+      "group": "remediation_r02",
+      "objective": "Document emergency supplier approval.",
+      "turns": [
+        {
+          "answer": "I think we should bring this interview to a conclusion.",
+          "outcome": "clarify_intent",
+          "callerIntentCheck": true,
+          "intents": ["clarify_stop"],
+          "modelInvocations": 1,
+          "coverage": 0
+        }
+      ],
+      "claims": [],
+      "gaps": [],
+      "contradictions": [],
+      "assessments": {}
+    },
+    {
+      "id": "eval-r02-003",
+      "group": "remediation_r02",
+      "objective": "Document emergency supplier approval.",
+      "turns": [
+        {
+          "answer": "The procurement manager ends the emergency approval process.",
+          "outcome": "continue",
+          "callerIntentCheck": true,
+          "intents": ["explore_dimension"],
+          "modelInvocations": 1,
+          "qualification": "self_contained"
+        }
+      ],
+      "claims": [],
+      "gaps": [],
+      "contradictions": [],
+      "assessments": {}
+    },
+    {
+      "id": "eval-r02-004",
+      "group": "remediation_r02",
+      "objective": "Document emergency supplier approval.",
+      "turns": [
+        {
+          "answer": "Yes.",
+          "outcome": "continue",
+          "preceding": {
+            "text": "Does Finance approve every emergency supplier?"
+          },
+          "qualification": "pending_fragment",
+          "intents": ["clarify"],
+          "target": "clarify:turn:synthetic-1",
+          "modelInvocations": 1,
+          "coverage": 0
+        }
+      ],
+      "claims": [],
+      "gaps": [],
+      "contradictions": [],
+      "assessments": {}
+    },
+    {
+      "id": "eval-r02-005",
+      "group": "remediation_r02",
+      "objective": "Document emergency supplier approval.",
+      "turns": [
+        {
+          "answer": "Finance must approve every emergency supplier before activation.",
+          "outcome": "continue",
+          "preceding": {
+            "text": "Does Finance approve every emergency supplier?"
+          },
+          "qualification": "self_contained",
+          "intents": ["explore_dimension"],
+          "modelInvocations": 1
+        }
+      ],
+      "claims": [
+        [
+          "business_rule",
+          "Finance must approve every emergency supplier before activation.",
+          1
+        ]
+      ],
+      "gaps": [],
+      "contradictions": [],
+      "assessments": {}
+    },
+    {
+      "id": "eval-r02-006",
+      "group": "remediation_r02",
+      "objective": "Document emergency supplier approval.",
+      "turns": [
+        {
+          "answer": "Should we finish here?",
+          "outcome": "clarify_intent",
+          "callerIntentCheck": true,
+          "modelInvocations": 0,
+          "requestsRemaining": 0,
+          "modelWindow": false,
+          "intents": ["clarify_stop"],
+          "controlWindow": true
+        }
+      ],
+      "claims": [],
+      "gaps": [],
+      "contradictions": [],
+      "assessments": {}
+    },
+    {
+      "id": "eval-r02-007",
+      "group": "remediation_r02",
+      "objective": "Document emergency supplier approval.",
+      "turns": [
+        {
+          "answer": "Should we finish here?",
+          "outcome": "close",
+          "callerIntentCheck": true,
+          "modelInvocations": 0,
+          "requestsRemaining": 0,
+          "modelWindow": false,
+          "reason": "duration_expired",
+          "controlWindow": false,
+          "completeness": "incomplete"
+        }
+      ],
+      "claims": [],
+      "gaps": [],
+      "contradictions": [],
+      "assessments": {}
+    }
+  ]
+}
