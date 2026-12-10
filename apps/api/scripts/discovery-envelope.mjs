@@ -14,13 +14,18 @@ import {
   runDiscoveryDiagnostic,
   selectDiscoveryDiagnostic,
 } from "../src/discovery/diagnostic.ts";
+import { discoveryStreamingRequestBody } from "../src/discovery/diagnostic-stream.ts";
 import { discoveryRequestBody } from "../src/discovery/model-adapter.ts";
 import { readGold } from "../../../packages/discovery/tests/evaluation/evaluation.ts";
-import { scriptedModel } from "../../../packages/discovery/tests/evaluation/scripted-model.ts";
+import {
+  scriptedModel,
+  wireProposal,
+} from "../../../packages/discovery/tests/evaluation/scripted-model.ts";
 import { simulation } from "../../../packages/discovery/tests/evaluation/simulation.ts";
 
 const liveArguments = process.argv.slice(2);
-const { mode, profile } = selectDiscoveryDiagnostic(liveArguments);
+const { mode, profile, observationMode } =
+  selectDiscoveryDiagnostic(liveArguments);
 let sourceSha;
 try {
   const gitOptions = {
@@ -67,6 +72,7 @@ if (mode === "authorized_live_provider") {
       prepare: prepareSupplierContext,
       sourceSha,
       profile,
+      observationMode,
       liveArguments,
     });
     console.log(JSON.stringify(result, null, 2));
@@ -87,6 +93,10 @@ async function dryRun() {
   const startedAt = performance.now();
   const byteLength = (text) => Buffer.byteLength(text, "utf8");
   const report = [];
+  const observeRequest = (body) =>
+    observationMode === "streaming"
+      ? discoveryStreamingRequestBody(body)
+      : body;
   const selected = new Set([
     "complete-process",
     "hidden-exception",
@@ -110,7 +120,7 @@ async function dryRun() {
       model: {
         modelId: model.modelId,
         async analyzeTurn(context, signal) {
-          const body = discoveryRequestBody(context, profile);
+          const body = observeRequest(discoveryRequestBody(context, profile));
           const request = JSON.parse(body);
           requestMetrics ??= {
             model: request.model,
@@ -122,19 +132,7 @@ async function dryRun() {
           };
           const outcome = await model.analyzeTurn(context, signal);
           assert.equal(outcome.ok, true, "Expected a scripted proposal");
-          const proposal = outcome.value;
-          const wire = {
-            ...proposal,
-            callerIntent: proposal.callerIntent ?? null,
-            newClaims: proposal.newClaims.map((claim) => ({
-              ...claim,
-              uncertainty: claim.uncertainty ?? null,
-            })),
-            coverageUpdates: proposal.coverageUpdates.map((update) => ({
-              ...update,
-              reason: update.reason ?? null,
-            })),
-          };
+          const wire = wireProposal(outcome.value);
           const { data } = context;
           report.push({
             scenario: scenario.id,
@@ -188,9 +186,24 @@ async function dryRun() {
     }
   }
   const representative = await prepareSupplierContext();
-  const requestBytes = byteLength(
-    discoveryRequestBody(representative, profile),
-  );
+  const nonStreamingBody = discoveryRequestBody(representative, profile);
+  const observedBody = observeRequest(nonStreamingBody);
+  const requestBytes = byteLength(observedBody);
+  let requestParity;
+  if (observationMode === "streaming") {
+    const { stream, ...rest } = JSON.parse(observedBody);
+    assert.equal(stream, true);
+    assert.deepEqual(
+      rest,
+      JSON.parse(nonStreamingBody),
+      "The streaming envelope must differ only by stream=true",
+    );
+    requestParity = {
+      onlyStreamOptionAdded: true,
+      nonStreamingBytes: byteLength(nonStreamingBody),
+      streamingBytes: requestBytes,
+    };
+  }
   assert.equal(
     requestBytes,
     report[0]?.requestBytes,
@@ -199,10 +212,11 @@ async function dryRun() {
   console.log(
     JSON.stringify(
       {
-        ...discoveryDiagnosticIdentity(sourceSha, profile),
+        ...discoveryDiagnosticIdentity(sourceSha, profile, observationMode),
         ...requestMetrics,
         mode,
         requestBytes,
+        ...(requestParity && { requestParity }),
         elapsedMs: performance.now() - startedAt,
         adapterEntries: 0,
         transportSubmissions: 0,

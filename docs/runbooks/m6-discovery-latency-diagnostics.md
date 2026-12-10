@@ -65,4 +65,21 @@ Before another approved telephone window, review the diagnostic and current quot
 
 Use the recorded LA01 measurement for the legacy comparison. A replacement-model comparison uses the explicit candidate profile, current prices and a new owner authorization. [Model-profile evaluation](m6-model-profile-evaluation.md)
 
+## Future Luna streaming probe
+
+Verify the exact reviewed SHA in a clean checkout outside CI. Offline parity and replay require no provider credentials.
+
+```powershell
+pnpm --filter @handovr/api discovery:envelope --profile openai-6-luna-discovery-v1 --stream
+pnpm --filter @handovr/api discovery:compaction
+```
+
+The future probe uses the first `complete-process` supplier turn, GPT-6 Luna `openai-6-luna-discovery-v1`, `business-process-analysis-v3`, reasoning effort `none`, strict JSON and a 2,200-token ceiling. It has a single 20-second local deadline, one request, zero retries and zero telephone calls. Prepare the command only after verifying Handovr-only expenditure, reconciling posted usage and open reserves, confirming project model access and recording the applicable tier, cache-write pricing, padded input allowance and verified incremental cost. Record separate owner authorization before setting the flags. The historical Standard-tier estimate is USD 0.00235 including 30-minute cache writes, with a USD 0.003 planning reserve. The operator supplies the approved project key through the environment, plus the refreshed USD amounts below.
+
+```powershell
+pnpm --filter @handovr/api discovery:envelope --execute-live --profile openai-6-luna-discovery-v1 --stream --confirm-owner-approval --confirm-usage-reconciled --remaining-usd $verifiedRemainingUsd --verified-estimate-usd $verifiedEstimateUsd
+```
+
+Use the accepted non-streaming Luna trace as historical context. A second request requires separate authorization. Read the first-text measurement as receipt of a nonempty generated fragment. Use the successful terminal response, clean closure, identity, usage policy and schema result to assess compatibility. A trailing dispatched application event yields `stream_after_terminal`, even when provider completion is confirmed and valid usage is available. Local submission counts reflect actual transport entry, including synchronous exceptions. [R01 interpretation](../acceptance/M6-B3-R01-streaming-terminal-integrity-and-submission-fencing.md) Record any local deadline or cancellation with the last confirmed stage and reconcile unknown upstream usage before considering another probe. [M6-B3 acceptance record](../acceptance/M6-B3-streaming-latency-diagnostic.md) · [Interpretation and historical comparator](m6-luna-latency-optimization.md#decision-after-the-probe)
+
 When interpreting the standalone result, read requested identity, `responseAccounting`, provider completion and proposal schema validity separately. Unverified identity or pricing can accompany known token counts. An invalid receipt is a rejected envelope. [R01 accounting policy](../acceptance/M6-B2-R01-provider-identity-and-usage-accounting-integrity.md)

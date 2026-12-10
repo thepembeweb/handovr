@@ -22,6 +22,21 @@ export const blankProposal = (): AnalyzeTurnResult => ({
   spokenResponse: "What happens next?",
 });
 
+export function wireProposal(proposal: AnalyzeTurnResult) {
+  return {
+    ...proposal,
+    callerIntent: proposal.callerIntent ?? null,
+    newClaims: proposal.newClaims.map((claim) => ({
+      ...claim,
+      uncertainty: claim.uncertainty ?? null,
+    })),
+    coverageUpdates: proposal.coverageUpdates.map((update) => ({
+      ...update,
+      reason: update.reason ?? null,
+    })),
+  };
+}
+
 type Script = (context: AnalysisContext["data"]) => AnalyzeTurnResult;
 type Claim = AnalyzeTurnResult["newClaims"][number];
 type Gap = AnalyzeTurnResult["newGaps"][number];

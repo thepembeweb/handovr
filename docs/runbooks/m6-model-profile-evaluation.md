@@ -87,7 +87,7 @@ Estimates use $0.10 uncached input, $0.01 cached input and $0.50 output per mill
 | ---------------------------------------- | ----------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
 | Schema-preserving proposal compaction    | Can reduce visible token cost. Check preservation of recall, evidence, conditions, units and uncertainty.                                                                                                   |
 | Lower supported reasoning                | Luna already selects the lowest documented setting. Any profile with nonzero effort needs measured benefit within the fixed output budget.                                                                  |
-| Streaming structured output              | Can reveal time to first bytes. Hold knowledge and meaningful proposed replies until complete validation and durable fencing succeed.                                                                       |
+| Streaming structured output              | Separates response headers, first nonempty output-text delta and complete validation in the standalone diagnostic.                                                                                          |
 | Deterministic acknowledgement            | Can shorten perceived silence. Track separately from meaningful adaptive response and preserve barge-in.                                                                                                    |
 | Fast conversation plus deeper extraction | May decouple response time from structured extraction. Requires explicit approval for additional mandatory invocations and bounded background work with scoped consent, interruption and durable authority. |
 
@@ -96,3 +96,5 @@ Use measured compatibility before opening a separate architecture decision. The 
 ## M6-B2-LA01 outcome
 
 The initial Luna screening ran once. The exact model matched and its strict proposal and receipt were valid. Complete latency was 11.768 seconds and exceeded the 6.5-second production reference. Review the timing and the unresolved pricing attribution before deciding on a focused latency investigation. Any additional inference requires a new expenditure decision and owner authorization. [Screening evidence](../acceptance/M6-B2-LA01-luna-discovery-screening.md)
+
+M6-B3 prepares one streaming observation using the accepted Luna request and the same identity and accounting policy. Use the historical non-streaming trace as context, and apply the independently authorized quality and caller-facing evaluation gates before considering a profile or architecture change. [Prepared streaming procedure](m6-discovery-latency-diagnostics.md#future-luna-streaming-probe)
