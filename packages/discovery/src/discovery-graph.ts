@@ -4,6 +4,7 @@ import { Annotation, END, START, StateGraph } from "@langchain/langgraph";
 import {
   analyzeTurnResultSchema,
   type AnalyzeTurnResult,
+  type OpenAiResponseAccounting,
   type TurnChanges,
 } from "@handovr/contracts";
 import {
@@ -38,6 +39,7 @@ import {
   type DiscoveryModelStage,
   minimumCallerControlMs,
   type DiscoveryAnalysisModel,
+  type DiscoveryModelAccounting,
   type DiscoveryControl,
   type DiscoveryExecutor,
   type DiscoveryFailure,
@@ -87,7 +89,7 @@ type Observation = {
   contradictions?: number;
   coverageBefore?: number | undefined;
   coverageAfter?: number | undefined;
-} & Partial<DiscoveryUsage>;
+} & Partial<DiscoveryUsage & OpenAiResponseAccounting>;
 
 export type DiscoveryObservation = Observation & {
   traceId: string;
@@ -96,6 +98,7 @@ export type DiscoveryObservation = Observation & {
   turnId: string;
   promptVersion: string;
   modelId: string;
+  modelProfileId?: string;
 };
 
 const graphState = Annotation.Root({
@@ -277,7 +280,7 @@ async function invokeModel(
     if (entered) observe(event);
     else entryObservations.push(event);
   };
-  const cancelled = (usage?: DiscoveryUsage) => {
+  const cancelled = (receipt?: DiscoveryModelAccounting) => {
     const reason = (
       Object.keys(discoveryAbort) as Array<keyof typeof discoveryAbort>
     ).find((key) => discoveryAbort[key] === combined.reason);
@@ -298,7 +301,8 @@ async function invokeModel(
       category: deadline.timedOut()
         ? ("timeout" as const)
         : ("cancelled" as const),
-      usage,
+      usage: receipt?.usage,
+      accounting: receipt?.accounting,
     };
   };
   try {
@@ -318,7 +322,7 @@ async function invokeModel(
       entryObservations.forEach(observe);
     }
     const result = await Promise.race([pending, deadline.interrupted]);
-    return !deadline.isActive() || !result ? cancelled(result?.usage) : result;
+    return !deadline.isActive() || !result ? cancelled(result) : result;
   } catch {
     return deadline.isActive()
       ? { ok: false, category: "provider_unavailable" }
@@ -362,6 +366,7 @@ export function createDiscoveryExecutor(
         turnId: request.turnId,
         promptVersion: discoveryPromptVersion,
         modelId: model.modelId,
+        ...(model.modelProfileId && { modelProfileId: model.modelProfileId }),
       });
     } catch {
       // An observation callback cannot affect authority or the commit result.
@@ -553,10 +558,17 @@ export function createDiscoveryExecutor(
         outcome: result.ok ? "ok" : result.category,
         invocationCount: execution.modelInvocations,
         usageKnown: result.usage !== undefined,
+        ...result.accounting,
         ...(result.usage
           ? {
               inputTokens: result.usage.inputTokens,
               outputTokens: result.usage.outputTokens,
+              ...(result.usage.cachedInputTokens === undefined
+                ? {}
+                : { cachedInputTokens: result.usage.cachedInputTokens }),
+              ...(result.usage.reasoningTokens === undefined
+                ? {}
+                : { reasoningTokens: result.usage.reasoningTokens }),
               ...(result.usage.estimatedMicroUsd === undefined
                 ? {}
                 : {

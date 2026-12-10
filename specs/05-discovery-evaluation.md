@@ -20,6 +20,8 @@ Eight annotated cases: complete process, vague answer, hidden exception, missing
 - Voice median <=2s/p95 <=4s measured and sample size disclosed; artifact generation <=120s target; two concurrent calls.
 Record fixtures, model/version, prompt version, run ID, sample counts, numerator/denominator, failures, latency distribution, spend and limitations. No metric claims before actual runs. Use exact-head reports and distinguish simulated from real call tests.
 
+For replacement models, preserve the LA01 representative input and separate one-request compatibility screening from human-adjudicated quality and deployed caller-perceived timing. [M6-B2 evaluation procedure](../docs/runbooks/m6-model-profile-evaluation.md)
+
 ## Acceptance path
 Create project -> invite -> real inbound verified call and consent -> adaptive discovery with exception -> close -> durable job -> four artifacts plus transcript/gaps -> click claim evidence -> reviewer edit -> stale marker -> regenerate -> trace. Test negative authorization and deletion. Demo only synthetic content. 
 

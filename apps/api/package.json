@@ -11,8 +11,9 @@
     "test": "vitest run",
     "lint": "eslint src tests",
     "voice:operator": "node --env-file-if-exists=../../.env --import tsx src/voice/operators.ts",
-    "voice:vercel": "node scripts/build-vercel.mjs",
+    "voice:vercel": "node --import tsx scripts/build-vercel.mjs",
     "discovery:envelope": "node --import tsx scripts/discovery-envelope.mjs",
+    "model:readiness": "node --import tsx scripts/model-readiness.mjs",
     "artifacts:evaluate": "node --import tsx tests/artifact-evaluation-cli.ts",
     "studio:provision": "node --env-file-if-exists=../../.env --import tsx src/studio/provision.ts",
     "test:e2e": "playwright test"

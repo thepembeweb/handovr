@@ -22,5 +22,9 @@ Tables: users, projects, participants, interviews, conversation_turns, knowledge
 ## M1 acceptance additions
 Actual deployed Vercel WSS call from supplied number, consent and invite checks, interruption and graceful duration cap, durable state across invocations, measured call latency/cost, protected routes, job dispatch proof of concept. Record plan and region, exact runtime limits, redacted evidence, and credit consumption. If incompatible, report blocker and propose choices; do not claim live acceptance. Neon provisioning and Vercel deployment remain pending verification. No paid upgrades authorized by this decision.
 
+## OpenAI model profiles
+
+OpenAI workload profiles are selected explicitly for durable discovery and artifact synthesis. Release preparation checks both configured models against the planned support horizon and requires measured workload acceptance before approving an evaluation profile. The retained legacy model shuts down before the submission and judging window. [M6-B2 lifecycle evidence](../docs/acceptance/M6-B2-model-lifecycle-migration.md)
+
 ## Budget
 $20 Twilio credit confirmed; monitor actual balance and usage; maintain judge availability with owner-approved funding. Neon and Vercel plan/costs unconfirmed; measure before spending. Keep repository private until approved public release and secret scan.

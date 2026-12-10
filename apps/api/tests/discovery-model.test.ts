@@ -1,5 +1,6 @@
 import { spawnSync } from "node:child_process";
 import { fileURLToPath } from "node:url";
+import { legacyOpenAiModel, lunaDiscoveryProfile } from "@handovr/contracts";
 import { afterEach, describe, expect, it, vi } from "vitest";
 import {
   diagnosticDeadlineMs,
@@ -64,6 +65,7 @@ const proposal = {
 function response(value: unknown, status = "completed") {
   return Response.json({
     status,
+    model: legacyOpenAiModel,
     output: [
       {
         type: "message",
@@ -98,6 +100,215 @@ function assertStrictObjects(schema: unknown) {
   }
   for (const item of Object.values(schema)) assertStrictObjects(item);
 }
+
+describe("GPT-6 Luna discovery compatibility", () => {
+  const reasoning = {
+    type: "reasoning",
+    summary: [{ type: "summary_text", text: "private fixture" }],
+  };
+  const message = {
+    type: "message",
+    role: "assistant",
+    status: "completed",
+    phase: "final_answer",
+    content: [{ type: "output_text", text: JSON.stringify(proposal) }],
+  };
+  const usage = {
+    input_tokens: 100,
+    output_tokens: 50,
+    output_tokens_details: { reasoning_tokens: 12 },
+  };
+  const execute = async (payload: Record<string, unknown>) => {
+    const transport = vi
+      .fn<typeof fetch>()
+      .mockResolvedValue(Response.json({ model: "gpt-6-luna", ...payload }));
+    const model = openAiDiscoveryModel(
+      { apiKey: "fixture", profile: lunaDiscoveryProfile },
+      transport,
+    );
+    const result = await model.analyzeTurn(
+      context,
+      new AbortController().signal,
+    );
+    expect(transport).toHaveBeenCalledOnce();
+    expect(model.modelProfileId).toBe(lunaDiscoveryProfile);
+    expect(JSON.stringify(result)).not.toContain("private fixture");
+    return {
+      result,
+      request: JSON.parse(String(transport.mock.calls[0]?.[1]?.body)),
+    };
+  };
+
+  it("preserves the strict schema and accepts a single final proposal with reasoning items", async () => {
+    const { result, request } = await execute({
+      status: "completed",
+      output: [reasoning, reasoning, message],
+      usage,
+    });
+    expect(result).toMatchObject({
+      ok: true,
+      value: { newClaims: [{ statement: "Finance verifies the invoice." }] },
+      usage: {
+        inputTokens: 100,
+        outputTokens: 50,
+        reasoningTokens: 12,
+        estimatedMicroUsd: 35,
+      },
+    });
+    expect(request).toMatchObject({
+      model: "gpt-6-luna",
+      store: false,
+      tools: [],
+      reasoning: { effort: "none" },
+      max_output_tokens: 2200,
+      text: { format: { strict: true, name: "analyze_turn" } },
+    });
+    expect(request).not.toHaveProperty("temperature");
+    expect(request.text).not.toHaveProperty("verbosity");
+    assertStrictObjects(request.text.format.schema);
+  });
+
+  it.each([
+    ["duplicate final messages", "completed", [message, reasoning, message]],
+    [
+      "unexpected tool output",
+      "completed",
+      [message, { type: "function_call" }],
+    ],
+    ["incomplete response", "incomplete", [message]],
+    [
+      "refusal",
+      "completed",
+      [
+        {
+          ...message,
+          content: [{ type: "refusal", refusal: "private fixture" }],
+        },
+      ],
+    ],
+    ["commentary", "completed", [{ ...message, phase: "commentary" }]],
+    [
+      "invalid proposal",
+      "completed",
+      [{ ...message, content: [{ type: "output_text", text: "{}" }] }],
+    ],
+  ] as const)(
+    "rejects %s and keeps a verified usage receipt",
+    async (_kind, status, output) => {
+      const { result } = await execute({ status, output, usage });
+      expect(result).toMatchObject({
+        ok: false,
+        category: "invalid_output",
+        usage: {
+          inputTokens: 100,
+          outputTokens: 50,
+          reasoningTokens: 12,
+          estimatedMicroUsd: 35,
+        },
+      });
+    },
+  );
+
+  it("omits usage when no receipt was supplied", async () => {
+    const { result } = await execute({
+      status: "completed",
+      output: [message],
+    });
+    expect(result.ok).toBe(true);
+    expect(result.usage).toBeUndefined();
+  });
+
+  it.each([
+    ["null receipt", "gpt-6-luna", null, true, "exact_match", "absent"],
+    [
+      "invalid receipt",
+      "gpt-6-luna",
+      { ...usage, input_tokens: -1 },
+      false,
+      "exact_match",
+      "invalid",
+    ],
+    ["mismatched model", legacyOpenAiModel, usage, false, "mismatch", "valid"],
+    ["missing model", undefined, usage, false, "missing", "valid"],
+  ] as const)(
+    "applies the shared policy to %s",
+    async (_label, model, supplied, ok, modelIdentity, usageReceipt) => {
+      const { result } = await execute({
+        status: "completed",
+        output: [message],
+        model,
+        usage: supplied,
+      });
+      expect(result).toMatchObject({
+        ok,
+        accounting: {
+          usageReceipt,
+          modelIdentity,
+          pricingAttribution: "unresolved",
+        },
+      });
+      if (usageReceipt === "valid")
+        expect(result.usage).toEqual({
+          inputTokens: 100,
+          outputTokens: 50,
+          reasoningTokens: 12,
+        });
+      else expect(result.usage).toBeUndefined();
+      if (!ok) expect(result).not.toHaveProperty("value");
+    },
+  );
+
+  const runOfflineEnvelope = (profile: string) => {
+    const blocked =
+      'globalThis.fetch = () => { throw new Error("Unexpected network"); };';
+    const cwd = fileURLToPath(new URL("../", import.meta.url));
+    const args = [
+      "--import",
+      "tsx",
+      "--import",
+      "data:text/javascript," + encodeURIComponent(blocked),
+      "scripts/discovery-envelope.mjs",
+    ];
+    const env = {
+      PATH: process.env.PATH,
+      SystemRoot: process.env.SystemRoot,
+      TEMP: process.env.TEMP,
+      TMP: process.env.TMP,
+      OPENAI_API_KEY: "synthetic-private-key",
+      CI: "true",
+    };
+    return spawnSync(process.execPath, [...args, "--profile", profile], {
+      cwd,
+      env,
+      encoding: "utf8",
+      timeout: 12_000,
+    });
+  };
+
+  it("builds the representative candidate envelope offline even with a key", () => {
+    const offline = runOfflineEnvelope(lunaDiscoveryProfile);
+    expect(offline.status).toBe(0);
+    expect(JSON.parse(offline.stdout)).toMatchObject({
+      mode: "offline_dry_run",
+      model: "gpt-6-luna",
+      modelProfileId: lunaDiscoveryProfile,
+      scenario: "complete-process",
+      adapterEntries: 0,
+      transportSubmissions: 0,
+      outputTokenLimit: 2200,
+      costPlan: { estimatedMaximumUsd: 0.0021, reserveUsd: 0.003 },
+    });
+    expect(offline.stdout).not.toContain("synthetic-private-key");
+  });
+
+  it("rejects an invalid diagnostic profile without printing it", () => {
+    const invalid = runOfflineEnvelope("synthetic-private-key");
+    expect(invalid.status).toBe(1);
+    expect(invalid.stdout + invalid.stderr).not.toContain(
+      "synthetic-private-key",
+    );
+  });
+});
 
 describe("structured OpenAI discovery adapter", () => {
   it("sends a strict schema derived from Zod, pins the model and separates data and instructions", async () => {
@@ -322,6 +533,8 @@ describe("standalone discovery diagnostic", () => {
     "0.02",
     "--verified-estimate-usd",
     "0.00752",
+    "--profile",
+    "openai-4.1-mini-discovery-v1",
   ];
   it.each([undefined, "fake-key-that-must-stay-private"])(
     "defaults to an offline diagnostic with synthetic key %s",
@@ -371,6 +584,12 @@ describe("standalone discovery diagnostic", () => {
       "offline_dry_run",
     );
     expect(() => selectDiscoveryDiagnosticMode(["--execute-live"])).toThrow();
+    expect(() =>
+      selectDiscoveryDiagnosticMode([
+        "--execute-live",
+        ...preflight.slice(0, -2),
+      ]),
+    ).toThrow();
     expect(() => selectDiscoveryDiagnosticMode(preflight)).toThrow();
     expect(() =>
       selectDiscoveryDiagnosticMode([
@@ -409,6 +628,97 @@ describe("standalone discovery diagnostic", () => {
       transport,
       ...changes,
     });
+
+  it.each([
+    [
+      "gpt-6-luna",
+      { input_tokens: 100, output_tokens: 50 },
+      "ok",
+      "exact_match",
+      "known",
+    ],
+    [
+      undefined,
+      { input_tokens: 100, output_tokens: 50 },
+      "invalid_output",
+      "missing",
+      "known",
+    ],
+    [
+      legacyOpenAiModel,
+      { input_tokens: 100, output_tokens: 50 },
+      "invalid_output",
+      "mismatch",
+      "known",
+    ],
+    [
+      "gpt-6-luna",
+      { input_tokens: 100, output_tokens: "fixture-private" },
+      "invalid_output",
+      "exact_match",
+      "invalid",
+    ],
+    [
+      "https://fixture.invalid/fixture-private",
+      null,
+      "invalid_output",
+      "invalid",
+      "unknown",
+    ],
+  ] as const)(
+    "records redacted candidate attribution for %s",
+    async (model, usage, outcome, modelIdentity, state) => {
+      const transport = vi.fn<typeof fetch>().mockResolvedValue(
+        Response.json({
+          status: "completed",
+          model,
+          usage,
+          output: [
+            {
+              type: "reasoning",
+              summary: [{ type: "summary_text", text: "fixture-private" }],
+            },
+            {
+              type: "message",
+              role: "assistant",
+              content: [
+                { type: "output_text", text: JSON.stringify(proposal) },
+              ],
+            },
+          ],
+        }),
+      );
+      const result = await run(transport, { profile: lunaDiscoveryProfile });
+      expect(result).toMatchObject({
+        requestedModelId: "gpt-6-luna",
+        requestedProfileId: lunaDiscoveryProfile,
+        outcome,
+        providerCompleted: true,
+        proposalSchemaValid: outcome === "ok" ? true : null,
+        responseAccounting: {
+          modelIdentity,
+          pricingAttribution: outcome === "ok" ? "profile_rates" : "unresolved",
+        },
+        usage: { state },
+        transportSubmissions: 1,
+        retryCount: 0,
+      });
+      if (state === "known" && outcome !== "ok") {
+        expect(result.usage).toEqual({
+          state,
+          inputTokens: 100,
+          outputTokens: 50,
+        });
+      }
+      if (model === legacyOpenAiModel)
+        expect(result.responseAccounting?.returnedModelId).toBe(
+          legacyOpenAiModel,
+        );
+      expect(JSON.stringify(result)).not.toContain("fixture-private");
+      expect(JSON.stringify(result)).not.toContain("fixture-secret");
+      expect(transport).toHaveBeenCalledOnce();
+    },
+  );
 
   it("rejects a missing key in the explicitly selected runner", async () => {
     const transport = vi.fn<typeof fetch>();

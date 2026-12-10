@@ -56,7 +56,7 @@ export function createDurableVoiceDiscovery(
     scriptedModel ??
     openAiDiscoveryModel({
       apiKey: settings.OPENAI_API_KEY,
-      model: settings.OPENAI_MODEL,
+      profile: settings.OPENAI_DISCOVERY_PROFILE,
     });
   const observations = new Map<string, DiscoveryObservation[]>();
   const execute = createDiscoveryExecutor({
@@ -147,6 +147,7 @@ export function createDurableVoiceDiscovery(
           turnId: request.turnId,
           promptVersion: discoveryPromptVersion,
           modelId: model.modelId,
+          ...(model.modelProfileId && { modelProfileId: model.modelProfileId }),
         });
       timing("operation_reserved", reservationElapsed, "completed");
       observations.set(key, events);

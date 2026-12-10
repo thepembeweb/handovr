@@ -37,4 +37,6 @@ Review the scoped run 3 decision and the deterministic timing results. If the ow
 
 ## M6-B-LA01 result
 
+Use the accepted LA01 result as the baseline for replacement-model screening. Reconcile the ledger before any paid operation and require separate approvals for model screening, artifact quality and the deployed two-call window. [Model-profile evaluation](m6-model-profile-evaluation.md)
+
 The standalone diagnostic returned a valid proposal after 15.028 s, with most of the elapsed time before response headers. The measurement exceeded the production 6.5 s reference. Review the timing and resolve the pending charge before requesting another paid operation. The proposed repeat requires its own approval. [LA01 evidence](../acceptance/M6-B-LA01-openai-discovery-diagnostic.md)

@@ -1,7 +1,16 @@
-import { artifactSynthesisSchema } from "@handovr/contracts";
+import {
+  artifactSynthesisSchema,
+  legacyArtifactProfile,
+  resolveOpenAiProfile,
+  type OpenAiProfileId,
+} from "@handovr/contracts";
 import { z } from "zod";
 import { zodToJsonSchema } from "zod-to-json-schema";
-import { supportedDiscoveryModel } from "./model-adapter.js";
+import {
+  openAiProfileRequestOptions,
+  openAiStructuredEnvelope,
+  readOpenAiResponseAccounting,
+} from "./openai-responses.js";
 import {
   artifactInstructions,
   artifactLimits,
@@ -39,28 +48,7 @@ const wireSchema = zodToJsonSchema(wireProposal, {
 });
 delete wireSchema.$schema;
 
-const usage = z.object({
-  input_tokens: z.number().int().min(0).max(1_000_000),
-  output_tokens: z.number().int().min(0).max(artifactLimits.outputTokens),
-  input_tokens_details: z
-    .object({ cached_tokens: z.number().int().nonnegative() })
-    .optional(),
-});
-const envelope = z.object({
-  status: z.literal("completed"),
-  output: z.tuple([
-    z.object({
-      type: z.literal("message"),
-      role: z.literal("assistant"),
-      content: z.tuple([
-        z.object({
-          type: z.literal("output_text"),
-          text: z.string().min(1).max(artifactLimits.responseBytes),
-        }),
-      ]),
-    }),
-  ]),
-});
+const readProposalText = openAiStructuredEnvelope(artifactLimits.responseBytes);
 function canonicalWire(value: z.infer<typeof wireProposal>) {
   return {
     ...value,
@@ -106,13 +94,20 @@ async function readBoundedResponse(response: Response): Promise<unknown> {
 export function openAiArtifactModel(
   settings: {
     apiKey: string;
+    profile?: OpenAiProfileId | undefined;
     timeoutMs?: number | undefined;
     outputTokens?: number | undefined;
   },
   transport: typeof fetch = fetch,
 ): ArtifactGenerationModel {
+  const profile = resolveOpenAiProfile(
+    "artifact",
+    settings.profile === undefined ? legacyArtifactProfile : settings.profile,
+  );
+  const outputCeiling = settings.outputTokens ?? artifactLimits.outputTokens;
   return {
-    modelId: supportedDiscoveryModel,
+    modelId: profile.modelId,
+    modelProfileId: profile.id,
     async generate(context, cancellation) {
       const timeout = AbortSignal.timeout(
         settings.timeoutMs ?? artifactLimits.providerMs,
@@ -137,13 +132,13 @@ export function openAiArtifactModel(
               "content-type": "application/json",
             },
             body: JSON.stringify({
-              model: supportedDiscoveryModel,
+              model: profile.modelId,
               store: false,
               tools: [],
               instructions: artifactInstructions,
               input: [{ role: "user", content: context.json }],
-              max_output_tokens:
-                settings.outputTokens ?? artifactLimits.outputTokens,
+              max_output_tokens: outputCeiling,
+              ...openAiProfileRequestOptions(profile),
               text: {
                 format: {
                   type: "json_schema",
@@ -168,43 +163,26 @@ export function openAiArtifactModel(
         const payload = await readBoundedResponse(response);
         if (signal.aborted) return aborted();
         confirmed = true;
-        const usageFields = z
-          .object({ usage: usage.optional() })
-          .safeParse(payload);
-        const counts = usageFields.success && usageFields.data.usage;
-        const cached = counts
-          ? Math.min(
-              counts.input_tokens,
-              counts.input_tokens_details?.cached_tokens ?? 0,
-            )
-          : 0;
-        const accounting = counts
-          ? {
-              inputTokens: counts.input_tokens,
-              outputTokens: counts.output_tokens,
-              estimatedMicroUsd:
-                (counts.input_tokens - cached) * 0.4 +
-                cached * 0.1 +
-                1.6 * counts.output_tokens,
-            }
-          : undefined;
-        const parsed = envelope.safeParse(payload);
-        if (!parsed.success)
+        const { usage, accounting, acceptsMetadata } =
+          readOpenAiResponseAccounting(payload, profile, outputCeiling);
+        const metadata = { usage, accounting };
+        const content = readProposalText(payload, profile);
+        if (!acceptsMetadata || content === undefined)
           return {
             ok: false,
             code: "invalid_output",
             responseConfirmed: true,
-            usage: accounting,
+            ...metadata,
           };
         let proposal: unknown;
         try {
-          proposal = JSON.parse(parsed.data.output[0].content[0].text);
+          proposal = JSON.parse(content);
         } catch {
           return {
             ok: false,
             code: "invalid_output",
             responseConfirmed: true,
-            usage: accounting,
+            ...metadata,
           };
         }
         const validated = wireProposal.safeParse(proposal);
@@ -212,13 +190,13 @@ export function openAiArtifactModel(
           ? {
               ok: true,
               proposal: canonicalWire(validated.data),
-              usage: accounting,
+              ...metadata,
             }
           : {
               ok: false,
               code: "invalid_output",
               responseConfirmed: true,
-              usage: accounting,
+              ...metadata,
             };
       } catch (error) {
         if (signal.aborted) return aborted();

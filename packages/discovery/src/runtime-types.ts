@@ -2,6 +2,7 @@ import type {
   AnalyzeTurnResult,
   DiscoveryCompletionAssessment,
   ConversationTurn,
+  OpenAiResponseAccounting,
   TurnChanges,
 } from "@handovr/contracts";
 import {
@@ -75,6 +76,7 @@ export type DiscoveryModelStage = z.infer<typeof discoveryModelStageSchema>;
 export type DiscoveryModelObservation = {
   event: DiscoveryModelStage | "model_diagnostic";
   elapsedMs: number;
+  providerCompleted?: boolean;
   diagnostic?: DiscoveryDiagnostic;
   httpStatus?: number;
 };
@@ -119,11 +121,19 @@ export interface DiscoveryRepositoryPort {
 export interface DiscoveryUsage {
   inputTokens: number;
   outputTokens: number;
+  cachedInputTokens?: number;
+  reasoningTokens?: number;
   estimatedMicroUsd?: number;
 }
 
+export type DiscoveryModelAccounting = {
+  usage?: DiscoveryUsage | undefined;
+  accounting?: OpenAiResponseAccounting | undefined;
+};
+
 export interface DiscoveryAnalysisModel {
   readonly modelId: string;
+  readonly modelProfileId?: string;
   analyzeTurn(
     context: AnalysisContext,
     signal: AbortSignal,
@@ -131,12 +141,11 @@ export interface DiscoveryAnalysisModel {
     // Check the owner's cutoff and signal expiry without a new timer.
     isExecutionActive?: () => boolean,
   ): Promise<
-    | { ok: true; value: AnalyzeTurnResult; usage?: DiscoveryUsage | undefined }
-    | {
-        ok: false;
-        category: ProviderFailureCategory | "cancelled";
-        usage?: DiscoveryUsage | undefined;
-      }
+    DiscoveryModelAccounting &
+      (
+        | { ok: true; value: AnalyzeTurnResult }
+        | { ok: false; category: ProviderFailureCategory | "cancelled" }
+      )
   >;
 }
 

@@ -1,3 +1,10 @@
+import {
+  artifactModelProfileIdSchema,
+  discoveryModelProfileIdSchema,
+  legacyArtifactProfile,
+  legacyDiscoveryProfile,
+  legacyOpenAiModel,
+} from "@handovr/contracts";
 import { z } from "zod";
 
 export const callSid = z.string().regex(/^CA[0-9a-f]{32}$/i);
@@ -23,6 +30,42 @@ const httpsOrigin = z
 
 export const voiceDiscoveryModeSchema = z.enum(["m1", "durable"]).default("m1");
 
+const openAiDeployment = z.object({
+  OPENAI_MODEL: z.literal(legacyOpenAiModel).optional(),
+  OPENAI_DISCOVERY_PROFILE: discoveryModelProfileIdSchema.optional(),
+  OPENAI_ARTIFACT_PROFILE: artifactModelProfileIdSchema.optional(),
+  VOICE_DISCOVERY_MODE: voiceDiscoveryModeSchema,
+});
+
+function validateOpenAiDeployment(
+  value: z.infer<typeof openAiDeployment>,
+  ctx: z.RefinementCtx,
+) {
+  for (const [key, legacy] of [
+    ["OPENAI_DISCOVERY_PROFILE", legacyDiscoveryProfile],
+    ["OPENAI_ARTIFACT_PROFILE", legacyArtifactProfile],
+  ] as const) {
+    const profile = value[key];
+    if (profile === undefined || profile === legacy) continue;
+    if (value.OPENAI_MODEL !== undefined)
+      ctx.addIssue({
+        code: z.ZodIssueCode.custom,
+        path: [key],
+        message: "Remove OPENAI_MODEL before configuring a replacement profile",
+      });
+    if (value.VOICE_DISCOVERY_MODE !== "durable")
+      ctx.addIssue({
+        code: z.ZodIssueCode.custom,
+        path: [key],
+        message: "Replacement profiles require durable discovery mode",
+      });
+  }
+}
+
+export const openAiDeploymentSchema = openAiDeployment.superRefine(
+  validateOpenAiDeployment,
+);
+
 export const voiceSettingsSchema = z
   .object({
     PUBLIC_BASE_URL: httpsOrigin,
@@ -34,9 +77,7 @@ export const voiceSettingsSchema = z
     TWILIO_AUTH_TOKEN: z.string().min(16),
     TWILIO_PHONE_NUMBER: z.string().regex(/^\+[1-9]\d{7,14}$/),
     OPENAI_API_KEY: z.string().min(1),
-    OPENAI_MODEL: z
-      .enum(["gpt-4.1-mini-2025-04-14"])
-      .default("gpt-4.1-mini-2025-04-14"),
+    ...openAiDeployment.shape,
     INVITATION_VERIFIER_SECRET: secret,
     INVITATION_MAX_ATTEMPTS: z.coerce.number().int().min(1).max(5).default(5),
     DEPLOYMENT_SESSION_MAX_SECONDS: positiveSeconds.default(240),
@@ -48,7 +89,6 @@ export const voiceSettingsSchema = z
       .max(180)
       .default(60),
     VOICE_SILENCE_SECONDS: positiveSeconds.default(45),
-    VOICE_DISCOVERY_MODE: voiceDiscoveryModeSchema,
     VOICE_MAX_MODEL_REQUESTS: z.coerce
       .number()
       .int()
@@ -95,6 +135,7 @@ export const voiceSettingsSchema = z
       .optional(),
   })
   .superRefine((value, ctx) => {
+    validateOpenAiDeployment(value, ctx);
     if (
       value.ARTIFACT_MAX_RUNTIME_MS !== undefined &&
       value.ARTIFACT_MODEL_TIMEOUT_MS !== undefined &&

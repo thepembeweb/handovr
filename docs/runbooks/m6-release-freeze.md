@@ -1,5 +1,7 @@
 # M6 release freeze
 
+Before freezing a release, recheck the official model lifecycle evidence and run the credential-free model readiness command against the proposed discovery and artifact profile settings. Both workloads must pass for the February 17, 2027 support horizon. The legacy model has a known retirement conflict. Luna remains evaluation-only pending measured evidence and explicit selection. [Model-profile evaluation](m6-model-profile-evaluation.md)
+
 The official [overview](https://twilio.devpost.com/), [rules](https://twilio.devpost.com/rules), [resources](https://twilio.devpost.com/resources) and [FAQ](https://twilio.devpost.com/details/faqs) were checked on 2026-12-09 SAST. Conversation Relay qualifies for Track 1. The deadline is 25 January 2027 at 17:00 PST, or 26 January at 03:00 SAST. The internal target is 20 January 2027. Registration and eligibility are owner-confirmed. Recheck the official rules on submission day.
 
 ```mermaid
