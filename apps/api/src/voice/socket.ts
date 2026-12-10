@@ -800,6 +800,8 @@ class RelayConnection {
     // Synchronize the already-admitted evidence with the discovery adapter
     // when there is room for a bounded authority lookup. Closing does not
     // depend on that adapter's timing or on an available model request.
+    let fallbackCause = "insufficient_budget";
+    let closingSpeech: string | undefined = callerClosingSpeech;
     if (this.discovery && remainingMs({ at: this.liveDeadline }) > 500) {
       const controller = new AbortController();
       const signal = AbortSignal.any([
@@ -830,15 +832,23 @@ class RelayConnection {
       } catch {
         // The transport may still close using the durably accepted transcript.
       } finally {
+        fallbackCause =
+          signal.reason instanceof DOMException &&
+          signal.reason.name === "TimeoutError"
+            ? "settlement_deadline"
+            : "unsettled";
         if (this.generation === generation) this.generation = undefined;
         controller.abort();
       }
       if (outcome?.kind === "operation_recovery") {
-        // Direct caller stop still ends the active call, without resending acknowledgement.
-        if (outcome.state === "in_progress") this.finish("discovery");
-        else await this.respondToDiscovery(session, sequence, epoch, outcome);
-        if (this.current(epoch)) this.finish("discovery");
-        return;
+        const recorded = outcome.progress?.decision;
+        if (recorded && "closure" in recorded && recorded.closure) {
+          await this.respondToDiscovery(session, sequence, epoch, outcome);
+          return;
+        }
+        // Keep the admitted stop even when recovery finds no settled closure.
+        // Speech may already have been submitted by the owner of the operation.
+        closingSpeech = undefined;
       }
       if (
         (outcome?.kind === "close" && outcome.reason === "caller_stop") ||
@@ -859,14 +869,15 @@ class RelayConnection {
       sequence,
       outcome: "close",
       reason: "caller_stop",
+      ...(this.discovery && { fallbackCause }),
     });
     await this.closeDiscovery(
       session,
       sequence,
       epoch,
       "discovery",
-      callerClosingSpeech,
-      { reason: "caller_stop" },
+      closingSpeech,
+      { reason: "caller_stop", callerStopEventId: eventId },
     );
   }
 
