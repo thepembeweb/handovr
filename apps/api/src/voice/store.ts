@@ -1036,6 +1036,9 @@ export class VoiceStore {
             { projectId: row.project_id, interviewId: row.id },
             discoveryClosure ??
               (!session ? { transportReason: "provider_callback" } : undefined),
+            session && row.revision === session.revision
+              ? discoveryClosure?.callerStopEventId
+              : undefined,
           );
         return true;
       },

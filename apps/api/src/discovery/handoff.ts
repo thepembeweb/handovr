@@ -1,9 +1,16 @@
 import { randomUUID } from "node:crypto";
 import {
+  discoveryStateSchema,
+  knowledgeGapSchema,
+  potentialContradictionSchema,
+} from "@handovr/contracts";
+import {
+  assessCompletion,
   discoveryCompletionAssessmentSchema,
   type ClosureReason,
   type DiscoveryCompletionAssessment,
 } from "@handovr/discovery/runtime";
+import { z } from "zod";
 import type { VoiceTransaction } from "../voice/postgres.js";
 import { scopeValues, type Scope } from "./records.js";
 
@@ -21,13 +28,66 @@ export type DiscoveryClosure = {
     | "shutdown";
   completion?: DiscoveryCompletionAssessment | undefined;
   sourceRevision?: number | undefined;
+  callerStopEventId?: string | undefined;
 };
+
+const completionStateSchema = z.object({
+  discovery: discoveryStateSchema,
+  gaps: z.array(knowledgeGapSchema),
+  contradictions: z.array(potentialContradictionSchema),
+});
+
+// Only the winning local terminal transaction may derive a fallback assessment.
+// The call and interview locks serialize this read with discovery and withdrawal.
+async function readCallerStopAssessment(
+  client: VoiceTransaction,
+  scope: Scope,
+  eventId: string,
+) {
+  const {
+    rows: [row],
+  } = await client.query(
+    `SELECT s.payload AS discovery,
+      ARRAY(SELECT payload FROM handovr_m1.gaps WHERE project_id = $1 AND interview_id = $2 ORDER BY id) AS gaps,
+      ARRAY(SELECT payload FROM handovr_m1.contradictions WHERE project_id = $1 AND interview_id = $2 ORDER BY id) AS contradictions
+    FROM handovr_m1.interviews i
+    JOIN handovr_m1.calls c ON c.sid = i.call_sid AND c.closed_at IS NOT NULL
+    JOIN handovr_m1.discovery_states s ON s.project_id = i.project_id AND s.interview_id = i.id
+    WHERE i.project_id = $1 AND i.id = $2 AND i.discovery_enabled AND i.withdrawn_at IS NULL
+      AND i.state->>'status' = 'completed' AND i.state->>'consentStatus' = 'granted'
+      AND i.state->'consentRecord'->'scopeAccepted' = 'true'::jsonb
+      AND EXISTS (
+        SELECT 1 FROM handovr_m1.turns t
+        WHERE t.project_id = i.project_id AND t.interview_id = i.id
+          AND t.session_sid = i.session_sid AND t.event_id = $3 AND t.role = 'user'
+          AND t.recorded_at >= greatest((i.state->>'startedAt')::timestamptz, (i.state->'consentRecord'->>'consentedAt')::timestamptz)
+          AND t.recorded_at < least(i.live_until, c.closed_at)
+      )`,
+    [...scopeValues(scope), eventId],
+  );
+  const state = completionStateSchema.safeParse(row);
+  if (!state.success) return;
+  return {
+    completion: assessCompletion(state.data),
+    sourceRevision: state.data.discovery.revision,
+  };
+}
 
 export async function recordDiscoveryHandoff(
   client: VoiceTransaction,
   scope: Scope,
   decision?: DiscoveryClosure,
+  callerStopEventId?: string,
 ) {
+  const fallback =
+    callerStopEventId &&
+    decision?.reason === "caller_stop" &&
+    decision.transportReason === "discovery" &&
+    decision.completion === undefined &&
+    decision.sourceRevision === undefined
+      ? await readCallerStopAssessment(client, scope, callerStopEventId)
+      : undefined;
+  const completion = decision?.completion ?? fallback?.completion;
   const bind = scopeValues(scope);
   await client.query(
     `INSERT INTO handovr_m1.discovery_completion AS existing
@@ -60,10 +120,8 @@ export async function recordDiscoveryHandoff(
     [
       ...bind,
       decision?.reason ?? null,
-      decision?.completion
-        ? discoveryCompletionAssessmentSchema.parse(decision.completion)
-        : null,
-      decision?.sourceRevision ?? null,
+      completion ? discoveryCompletionAssessmentSchema.parse(completion) : null,
+      decision?.sourceRevision ?? fallback?.sourceRevision ?? null,
       decision?.transportReason ?? null,
     ],
   );

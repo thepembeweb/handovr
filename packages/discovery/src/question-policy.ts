@@ -176,10 +176,12 @@ function gapObjective(
   };
 }
 
-function discoveryItems(
-  context: AuthoritativeTurnContext,
-  committed?: TurnChanges,
-) {
+type CompletionState = Pick<
+  AuthoritativeTurnContext,
+  "discovery" | "gaps" | "contradictions"
+>;
+
+function discoveryItems(context: CompletionState, committed?: TurnChanges) {
   const gaps = new Map(context.gaps.map((item) => [item.id, item]));
   for (const item of committed?.gaps ?? []) gaps.set(item.id, item);
   const contradictions = new Map(
@@ -197,7 +199,7 @@ function discoveryItems(
 }
 
 export function assessCompletion(
-  context: AuthoritativeTurnContext,
+  context: CompletionState,
   committed?: TurnChanges,
   exhaustedObjectiveKeys: string[] = [],
 ): DiscoveryCompletionAssessment {

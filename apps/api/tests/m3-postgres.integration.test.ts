@@ -1,5 +1,5 @@
 import { randomUUID } from "node:crypto";
-import { once } from "node:events";
+import { on, once } from "node:events";
 import { setTimeout as delay } from "node:timers/promises";
 import { readFile } from "node:fs/promises";
 import { request as httpRequest } from "node:http";
@@ -70,7 +70,10 @@ import {
 } from "../src/discovery/review.js";
 import { acceptEvidence } from "../src/voice/evidence.js";
 import { migrateDatabase, migrateVoice } from "../src/voice/operators.js";
-import { openVoicePool } from "../src/voice/postgres.js";
+import {
+  openVoicePool,
+  VoiceCommitUnconfirmed,
+} from "../src/voice/postgres.js";
 import {
   canonicalStreamUrl,
   normalizeRelayEvent,
@@ -98,7 +101,11 @@ const emptyKnowledge = {
   gaps: [],
   contradictions: [],
 };
-const bind = ({ projectId, interviewId }: Session) => [projectId, interviewId];
+type InterviewScope = Pick<Session, "projectId" | "interviewId">;
+const bind = ({ projectId, interviewId }: InterviewScope) => [
+  projectId,
+  interviewId,
+];
 const actor = (projectId: string) => ({
   userId: "user:integration-reviewer",
   role: "knowledge_manager" as const,
@@ -332,7 +339,7 @@ run("M3 disposable PostgreSQL persistence", () => {
     return result.value;
   }
 
-  async function readyJob(active: Session) {
+  async function readyJob(active: InterviewScope) {
     const {
       rows: [job],
     } = await pool.query<{ id: string }>(
@@ -5233,7 +5240,191 @@ run("M3 disposable PostgreSQL persistence", () => {
     }
   }, 15000);
 
-  it("runs scripted M2 over a signed local WebSocket through canonical answers and one generation handoff", async () => {
+  it.each(["missing state", "another interview's receipt"] as const)(
+    "keeps assessment unavailable for a caller stop with %s",
+    async (scenario) => {
+      const active = await session();
+      const separate = await session();
+      await apply(await admit(separate));
+      const receiptOwner = scenario === "missing state" ? active : separate;
+      const callerStop = await admit(
+        receiptOwner,
+        3,
+        "Please stop the interview.",
+      );
+      if (scenario !== "missing state") await apply(await admit(active));
+      expect(
+        await voice.end(
+          active.callSid,
+          "completed",
+          "completed",
+          active,
+          undefined,
+          undefined,
+          {
+            reason: "caller_stop",
+            transportReason: "discovery",
+            callerStopEventId: callerStop.idempotencyKey,
+          },
+        ),
+      ).toBe(true);
+      expect(
+        (
+          await pool.query(
+            "SELECT assessment, assessed_at, discovery_reason, source_revision FROM handovr_m1.discovery_completion WHERE project_id=$1 AND interview_id=$2",
+            bind(active),
+          )
+        ).rows,
+      ).toEqual([
+        {
+          assessment: null,
+          assessed_at: null,
+          discovery_reason: "caller_stop",
+          source_revision: scenario === "missing state" ? 0 : 1,
+        },
+      ]);
+      expect(
+        (
+          await pool.query(
+            "SELECT interview_id, source_revision FROM handovr_m1.generation_jobs WHERE interview_id=ANY($1)",
+            [[active.interviewId, separate.interviewId]],
+          )
+        ).rows,
+      ).toEqual([
+        {
+          interview_id: active.interviewId,
+          source_revision: scenario === "missing state" ? 0 : 1,
+        },
+      ]);
+      expect(await voice.isLive(separate)).toBe(true);
+    },
+  );
+
+  it.each(["assessed", "historical reason only"] as const)(
+    "preserves an existing %s caller-stop handoff across concurrent and conflicting terminal replays",
+    async (existing) => {
+      const active = await session();
+      await apply(await admit(active));
+      const stop = await admit(active, 3, "Please stop the interview.");
+      const fallback = {
+        reason: "caller_stop",
+        transportReason: "discovery",
+        callerStopEventId: stop.idempotencyKey,
+      } as const;
+      const other = new VoiceStore(
+        second,
+        config.INVITATION_VERIFIER_SECRET,
+        5,
+        true,
+      );
+      const complete = (
+        decision:
+          | typeof fallback
+          | { reason: "caller_stop"; transportReason: "discovery" },
+      ) =>
+        voice.end(
+          active.callSid,
+          "completed",
+          "completed",
+          active,
+          undefined,
+          undefined,
+          decision,
+        );
+      const callback = () =>
+        other.end(active.callSid, "interrupted", "interruption");
+      let competing: Promise<boolean> | undefined;
+      if (existing === "assessed") {
+        const restore = setupFault(pool, (sql) => {
+          if (sql.includes("UPDATE handovr_m1.calls SET closed = true"))
+            competing = callback();
+          if (sql === "COMMIT")
+            throw new Error(
+              "Synthetic loss of terminal commit acknowledgement",
+            );
+        });
+        try {
+          await expect(complete(fallback)).rejects.toBeInstanceOf(
+            VoiceCommitUnconfirmed,
+          );
+          expect(competing).toBeDefined();
+          expect(await competing).toBe(true);
+        } finally {
+          restore();
+        }
+      } else {
+        expect(
+          await complete({
+            reason: "caller_stop",
+            transportReason: "discovery",
+          }),
+        ).toBe(true);
+      }
+
+      const handoff = () =>
+        pool
+          .query(
+            "SELECT d.*, j.id AS job, i.state->>'status' AS status FROM handovr_m1.discovery_completion d JOIN handovr_m1.generation_jobs j USING (project_id, interview_id) JOIN handovr_m1.interviews i ON i.project_id=d.project_id AND i.id=d.interview_id WHERE d.project_id=$1 AND d.interview_id=$2",
+            bind(active),
+          )
+          .then(({ rows }) => rows);
+      const before = await handoff();
+      expect(before).toMatchObject([
+        {
+          assessment:
+            existing === "assessed"
+              ? expect.objectContaining({ disposition: "incomplete" })
+              : null,
+          discovery_reason: "caller_stop",
+          source_revision: 1,
+          termination_event: "discovery",
+          status: "completed",
+          job: expect.any(String),
+        },
+      ]);
+      const conflicting = {
+        disposition: "sufficient" as const,
+        coverageScore: 100,
+        unresolvedCriticalGapIds: [],
+        unresolvedContradictionIds: [],
+        exhaustedObjectiveKeys: [],
+      };
+      const replay = (sourceRevision: number) =>
+        other.end(
+          active.callSid,
+          "completed",
+          "completed",
+          active,
+          undefined,
+          undefined,
+          {
+            ...fallback,
+            sourceRevision,
+            completion: conflicting,
+          },
+        );
+      expect(
+        await Promise.all([
+          complete(fallback),
+          replay(1),
+          replay(0),
+          callback(),
+          callback(),
+        ]),
+      ).toEqual([true, true, true, true, true]);
+      expect(await handoff()).toEqual(before);
+    },
+  );
+
+  async function verifyCallerStop(
+    reservation:
+      | "ordinary"
+      | "never"
+      | "late"
+      | "failure"
+      | "settlement failure"
+      | "withdrawal",
+  ) {
     const { invitation, call, step } = await invite();
     const model = vi.fn<DiscoveryAnalysisModel["analyzeTurn"]>(
       async ({ data }) => ({
@@ -5256,6 +5447,59 @@ run("M3 disposable PostgreSQL persistence", () => {
       undefined,
       { modelId: "scripted-m3", analyzeTurn: model },
     );
+    let releaseReservation!: () => void;
+    const reservationGate = new Promise<void>((resolve) => {
+      releaseReservation = resolve;
+    });
+    let notifyReservationStarted!: () => void;
+    const reservationEntered = new Promise<void>((resolve) => {
+      notifyReservationStarted = resolve;
+    });
+    const originalReserve = PostgresDiscoveryRepository.prototype.reserve;
+    let stopSignal: AbortSignal | undefined;
+    let lateResult: ReturnType<typeof originalReserve> | undefined;
+    const reserve =
+      reservation === "ordinary" || reservation === "settlement failure"
+        ? undefined
+        : vi
+            .spyOn(PostgresDiscoveryRepository.prototype, "reserve")
+            .mockImplementation(async function (
+              this: PostgresDiscoveryRepository,
+              ...args
+            ) {
+              if (
+                args[0].interviewId !== invitation.interviewId ||
+                model.mock.calls.length !== 2
+              )
+                return originalReserve.apply(this, args);
+              stopSignal = args[1];
+              notifyReservationStarted();
+              if (reservation === "failure")
+                throw new Error("Synthetic caller-stop reservation failure");
+              await reservationGate;
+              lateResult = originalReserve.apply(this, args);
+              return lateResult;
+            });
+    const originalSettle = PostgresDiscoveryRepository.prototype.settle;
+    const settle =
+      reservation === "settlement failure"
+        ? vi
+            .spyOn(PostgresDiscoveryRepository.prototype, "settle")
+            .mockImplementation(async function (
+              this: PostgresDiscoveryRepository,
+              ...args
+            ) {
+              const [input, outcome, abort] = args;
+              if (
+                input.interviewId !== invitation.interviewId ||
+                outcome.kind !== "close" ||
+                outcome.reason !== "caller_stop"
+              )
+                return originalSettle.apply(this, args);
+              stopSignal = abort;
+              return { ok: false, code: "persistence_failure" };
+            })
+        : undefined;
     let socket: WebSocket | undefined;
     try {
       await app.listen({ host: "127.0.0.1", port: 0 });
@@ -5266,8 +5510,12 @@ run("M3 disposable PostgreSQL persistence", () => {
         },
       });
       const ws = socket;
-      const next = async () =>
-        JSON.parse(String((await once(ws, "message"))[0])) as unknown;
+      const messages = on(ws, "message", { close: ["close"] });
+      const next = async () => {
+        const message = await messages.next();
+        if (message.done) throw new Error("Relay closed before the next frame");
+        return JSON.parse(String(message.value[0])) as unknown;
+      };
       const prompt = (voicePrompt: string) =>
         ws.send(
           JSON.stringify({
@@ -5298,39 +5546,126 @@ run("M3 disposable PostgreSQL persistence", () => {
           )
         ).rowCount,
       ).toBe(1);
-      const closing = next();
+      const scope = [invitation.projectId, invitation.interviewId];
+      const readCompletion = async () =>
+        (
+          await pool.query(
+            "SELECT assessment, discovery_reason, source_revision, assessed_at, termination_event FROM handovr_m1.discovery_completion WHERE project_id=$1 AND interview_id=$2",
+            scope,
+          )
+        ).rows;
       prompt("Please stop the interview.");
-      expect(await closing).toMatchObject({
-        type: "text",
-        token: "Understood. Thank you for your time.",
+      if (reservation === "withdrawal") {
+        await reservationEntered;
+        ws.send(JSON.stringify({ type: "dtmf", digit: "9" }));
+        expect(await next()).toMatchObject({
+          type: "end",
+          handoffData: JSON.stringify({ reasonCode: "withdraw" }),
+        });
+        expect(stopSignal?.aborted).toBe(true);
+        expect(model).toHaveBeenCalledTimes(2);
+        expect(await readCompletion()).toEqual([
+          {
+            assessment: null,
+            assessed_at: null,
+            discovery_reason: null,
+            source_revision: 2,
+            termination_event: "withdraw",
+          },
+        ]);
+        expect(
+          (
+            await pool.query(
+              "SELECT state->>'status' AS status, state->>'consentStatus' AS consent FROM handovr_m1.interviews WHERE project_id=$1 AND id=$2",
+              scope,
+            )
+          ).rows,
+        ).toEqual([{ status: "cancelled", consent: "withdrawn" }]);
+        expect(
+          (
+            await pool.query(
+              "SELECT id FROM handovr_m1.generation_jobs WHERE project_id=$1 AND interview_id=$2",
+              scope,
+            )
+          ).rowCount,
+        ).toBe(0);
+        return;
+      }
+      if (reservation !== "settlement failure")
+        expect(await next()).toMatchObject({
+          type: "text",
+          token: "Understood. Thank you for your time.",
+        });
+      expect(await next()).toMatchObject({
+        type: "end",
+        handoffData: JSON.stringify({ reasonCode: "discovery" }),
       });
-      expect(await next()).toMatchObject({ type: "end" });
       expect(model).toHaveBeenCalledTimes(2);
+      if (reservation !== "ordinary") expect(stopSignal?.aborted).toBe(true);
+      if (reservation === "never" || reservation === "late")
+        expect(stopSignal?.reason).toMatchObject({ name: "TimeoutError" });
+      if (reservation === "late") {
+        releaseReservation();
+        await Promise.resolve();
+        expect(lateResult).toBeDefined();
+        expect(await lateResult).toEqual({ ok: false, code: "lease_lost" });
+      }
+      const originalCompletion = await readCompletion();
+      const knowledge = await readKnowledge(pool, invitation);
+      expect(knowledge.discovery?.revision).toBe(2);
+      expect(knowledge.gaps).toHaveLength(1);
+      const assessment = {
+        disposition: "incomplete",
+        coverageScore: knowledge.discovery!.coverageScore,
+        unresolvedCriticalGapIds: [knowledge.gaps[0]!.id],
+        unresolvedContradictionIds: [],
+        exhaustedObjectiveKeys: [],
+      };
+      expect(originalCompletion).toEqual([
+        {
+          discovery_reason: "caller_stop",
+          source_revision: 2,
+          termination_event: "discovery",
+          assessed_at: expect.any(Date),
+          assessment,
+        },
+      ]);
+      expect(
+        (
+          await pool.query(
+            "SELECT body FROM handovr_m1.turns WHERE project_id=$1 AND interview_id=$2 AND role='user' ORDER BY sequence",
+            scope,
+          )
+        ).rows,
+      ).toEqual(
+        [statement, "Yes.", "Please stop the interview."].map((body) => ({
+          body,
+        })),
+      );
+      expect(
+        (
+          await pool.query(
+            "SELECT payload->>'statement' AS statement FROM handovr_m1.claims WHERE project_id=$1 AND interview_id=$2",
+            scope,
+          )
+        ).rows,
+      ).toEqual([{ statement }]);
       const selected = await pool.query(
         "SELECT metadata FROM handovr_m1.discovery_events WHERE project_id=$1 AND stage='question_selected' ORDER BY recorded_at LIMIT 1",
         [invitation.projectId],
       );
       expect(selected.rows).toMatchObject([
         {
-          metadata: { intent: "confirm", attempt: 1, targetCategory: "claim" },
+          metadata: {
+            intent: "confirm",
+            attempt: 1,
+            targetCategory: "claim",
+          },
         },
       ]);
       expect(
         model.mock.calls[1]?.[0].data.currentTurn.precedingQuestion?.delivery,
       ).toBe("pending");
-      expect(
-        (
-          await pool.query(
-            "SELECT assessment, discovery_reason FROM handovr_m1.discovery_completion WHERE project_id=$1",
-            [invitation.projectId],
-          )
-        ).rows,
-      ).toMatchObject([
-        {
-          discovery_reason: "caller_stop",
-          assessment: { disposition: "incomplete" },
-        },
-      ]);
       expect(
         (
           await pool.query(
@@ -5347,7 +5682,10 @@ run("M3 disposable PostgreSQL persistence", () => {
           )
         ).rows,
       ).toEqual(
-        Array.from({ length: 2 }, () => ({ outcome: "ok", input_tokens: 20 })),
+        Array.from({ length: 2 }, () => ({
+          outcome: "ok",
+          input_tokens: 20,
+        })),
       );
       expect(
         (
@@ -5364,14 +5702,45 @@ run("M3 disposable PostgreSQL persistence", () => {
       expect(
         (
           await second.query(
-            "SELECT id FROM handovr_m1.generation_jobs WHERE project_id=$1",
-            [invitation.projectId],
+            "SELECT status, source_revision, source_review_revision FROM handovr_m1.generation_jobs WHERE project_id=$1 AND interview_id=$2",
+            scope,
           )
-        ).rowCount,
-      ).toBe(1);
+        ).rows,
+      ).toEqual([
+        { status: "pending", source_revision: 2, source_review_revision: 0 },
+      ]);
+      expect(await readCompletion()).toEqual(originalCompletion);
+      const jobId = await readyJob(invitation);
+      const generation = new PostgresGenerationJobs(pool, invitation);
+      const request = lease(jobId);
+      value(await generation.claim(request));
+      expect(
+        value(await generation.loadInput(jobId, request.leaseToken)),
+      ).toMatchObject({
+        historicalCompletion: assessment,
+        discoveryReason: "caller_stop",
+        sourceRevision: 2,
+        sourceReviewRevision: 0,
+      });
     } finally {
+      if (reservation === "withdrawal") releaseReservation();
+      settle?.mockRestore();
+      reserve?.mockRestore();
       socket?.terminate();
       await app.close();
     }
-  }, 15000);
+  }
+
+  it.each([
+    "ordinary",
+    "never",
+    "late",
+    "failure",
+    "settlement failure",
+    "withdrawal",
+  ] as const)(
+    "runs scripted M2 over a signed local WebSocket through canonical answers and one generation handoff (%s)",
+    verifyCallerStop,
+    15000,
+  );
 });
