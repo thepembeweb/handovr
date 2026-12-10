@@ -5,7 +5,7 @@ import {
   generationDispatchPath,
   generationFunctionDurationSeconds,
 } from "../src/voice/settings.ts";
-import { cp, mkdir, writeFile } from "node:fs/promises";
+import { cp, mkdir, rm, writeFile } from "node:fs/promises";
 import { join } from "node:path";
 import { fileURLToPath } from "node:url";
 
@@ -64,10 +64,14 @@ const endpoints = voiceOnly
       generationDispatchPath.slice(1),
       ...voice,
     ];
-if (!voiceOnly)
-  await cp(join(root, "apps/web/dist"), join(out, "static"), {
+if (!voiceOnly) {
+  const staticOutput = join(out, "static");
+  await rm(join(staticOutput, "tsconfig.tsbuildinfo"), { force: true });
+  await cp(join(root, "apps/web/dist"), staticOutput, {
     recursive: true,
+    filter: (source) => !source.endsWith(".tsbuildinfo"),
   });
+}
 for (const path of endpoints) {
   const folder = join(out, "functions", path + ".func");
   await mkdir(folder, { recursive: true });

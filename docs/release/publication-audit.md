@@ -30,3 +30,7 @@ Tracked and historical path checks found zero actual environment files, Vercel/g
 | PUB-04 | Final release scope                     | Repeat exact-SHA tree and reachable history scans, including any additional public branches and tags. Inspect staged/ignored paths and generated distribution artifacts. Record tool version, rule policy, redacted adjudication and owner approval.                                                                                                                          |
 
 If a genuine secret is identified, pause publication for that scope and give the owner only a redacted incident entry. The owner must separately direct incident response, rotation and any history change. A checkout-only deletion does not remove data from historical refs.
+
+## M6-F clean source candidate
+
+Recommend a separate clean source repository and preserve the private engineering refs. The accepted baseline `cf09a3900005ad1ed13db55c127e601f701bfbd0` and 113 reachable commits were rescanned with the same Gitleaks 8.30.1 rules. The baseline directory had two findings and its history had four, matching the two adjudications above. The independent 193-file local export had two equivalent findings. The source scope, replacement documents, hash manifest and outstanding exact-release approval are recorded in M6-F. [M6-F evidence](../acceptance/M6-F-release-decision-public-candidate.md)

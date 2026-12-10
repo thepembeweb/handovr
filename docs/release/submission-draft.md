@@ -20,7 +20,7 @@ A handover checklist can capture the normal path and miss the exception that mat
 
 A Knowledge Manager creates a project and issues a short-lived interview invitation. The expert calls in, hears the AI and transcription disclosure, and gives consent. The interviewer asks focused follow-ups as the expert describes the process. The application uses completed interview turns as evidence, records gaps and flags potential contradictions.
 
-Studio presents a knowledge document, business rules, a process workflow, a knowledge graph, a gap report and a transcript. A reviewer can follow a claim to its source, record a decision, and explicitly regenerate after a change while retaining history. In the fictional supplier-onboarding scenario, the interview can capture a dual approval and a 30-day expiry while leaving enforcement ownership open.
+Studio presents a knowledge document, business rules, a process workflow, a knowledge graph, a knowledge gap report, and an interview summary, including the transcript. A reviewer can follow a claim to its source, record a decision, and explicitly regenerate after a change while retaining history. In the fictional supplier-onboarding scenario, the interview can capture a dual approval and a 30-day expiry while leaving enforcement ownership open.
 
 ## How we built it
 

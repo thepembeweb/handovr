@@ -15,7 +15,7 @@ A process can be spread across several people and a set of documents that no lon
 1. A Knowledge Manager signs in to Studio, creates a project, adds a participant, and issues an expiring, one-time interview invitation.
 2. Signed Twilio admission binds the call to the interview. The caller hears the AI and transcription disclosure and gives consent before discovery begins. Refusal and withdrawal affect what work is permitted.
 3. The interviewer asks adaptive follow-up questions. The application stores eligible completed turns and validates structured proposals against scoped evidence. It tracks unanswered questions and possible contradictions for review.
-4. A durable generation job produces versioned drafts. Studio shows the knowledge document, business rules, process workflow, knowledge graph, gap report, and transcript.
+4. A durable generation job produces versioned drafts. Studio shows the knowledge document, business rules, process workflow, knowledge graph, knowledge gap report, and interview summary, including the transcript.
 5. The manager follows a claim to its transcript evidence, reviews or corrects the claim, and can explicitly regenerate affected artifacts. History and execution traces remain available to the authorized manager.
 
 ## Architecture

@@ -220,7 +220,24 @@ if (process.argv.includes("--voice-only")) {
     /Invalid controlled-run voice settings/,
   );
 }
-const assets = new URL("static/assets/", outputRoot);
+const staticRoot = new URL("static/", outputRoot);
+const staticFiles = await readdir(staticRoot, { recursive: true });
+assert.ok(staticFiles.includes("index.html"));
+assert.ok(staticFiles.every((file) => !file.endsWith(".tsbuildinfo")));
+const html = await readFile(new URL("index.html", staticRoot), "utf8");
+for (const extension of ["js", "css"]) {
+  const asset = [...html.matchAll(/"\/(assets\/[^"?#]+)"/gu)].find((match) =>
+    match[1].endsWith("." + extension),
+  );
+  assert.ok(
+    asset,
+    "Studio entry point must reference a " + extension + " asset",
+  );
+  assert.ok(
+    staticFiles.map((file) => file.replaceAll("\\", "/")).includes(asset[1]),
+  );
+}
+const assets = new URL("assets/", staticRoot);
 for (const file of await readdir(assets)) {
   if (!file.endsWith(".js")) continue;
   assert.doesNotMatch(

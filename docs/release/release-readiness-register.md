@@ -36,3 +36,7 @@
 ¹ Retained synthetic staging packages used `f35364ac9528ef3f9bae108d68acda421ace0d92`. Other historical source identities and deployment scopes are recorded in each linked acceptance report. They apply to those observations. Verify the release candidate independently.
 
 The owner deferred live execution and financial reconciliation. Retain both gates and all historical reserves. Do not reopen A1, A2, B1, or B2. Keep `business-process-analysis-v3`, current configured discovery and synthesis profiles, production streaming disabled, the evaluation-only Luna and compact prompt, and existing deadlines, consent, validation and accounting policies until separately approved work changes them. [Owner decisions](owner-decision-register.md)
+
+## M6-F preparation disposition
+
+A locally audited accepted-baseline source export is available for review. A separate `handovr-public` repository is recommended pending approval, and the existing release gate decisions remain open. A new hosted preview, public source, model promotion, live and paid execution, release deployment and competition submission require their applicable evidence and separate authorization. [M6-F decision package](../acceptance/M6-F-release-decision-public-candidate.md)
