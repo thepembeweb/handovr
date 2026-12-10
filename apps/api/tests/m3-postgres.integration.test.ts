@@ -5028,6 +5028,211 @@ run("M3 disposable PostgreSQL persistence", () => {
     expect(await discovery.reconcile(request)).toEqual({ kind: "reserved" });
   });
 
+  it("isolates overlapping durable Relay sessions through interruption, withdrawal and duplicate closure", async () => {
+    const [supplier, incident] = await Promise.all([invite(), invite(voice)]);
+    const incidentRule = "Security approves incident escalation before paging.";
+    const superseded = "Procurement checks SAP before updating the record.";
+    const stopped = "Please stop the interview.";
+    let release!: () => void;
+    const held = new Promise<void>((resolve) => {
+      release = resolve;
+    });
+    const pending = new Map<string, AbortSignal>();
+    const model = vi.fn<DiscoveryAnalysisModel["analyzeTurn"]>(
+      async ({ data }, signal) => {
+        const { id, text } = data.currentTurn;
+        if (text === superseded || text === incidentRule) {
+          pending.set(text, signal);
+          await held;
+        }
+        const result = proposal(id);
+        return {
+          ok: true,
+          value: {
+            ...result,
+            newClaims: result.newClaims.map((claim) => ({
+              ...claim,
+              statement: text,
+            })),
+          },
+        };
+      },
+    );
+    const app = await buildApp(
+      {
+        NODE_ENV: "test",
+        LOG_LEVEL: "silent",
+        voice: {
+          ...config,
+          DATABASE_URL: databaseUrl,
+          VOICE_DISCOVERY_MODE: "durable",
+        },
+      },
+      async () => {
+        throw new Error(
+          "A durable session must use the scripted discovery port",
+        );
+      },
+      undefined,
+      { modelId: "scripted-concurrent", analyzeTurn: model },
+    );
+    const sockets: WebSocket[] = [];
+    const readSession = async ({ invitation }: typeof supplier) =>
+      (
+        await second.query(
+          "SELECT state FROM handovr_m1.interviews WHERE project_id=$1 AND id=$2",
+          [invitation.projectId, invitation.interviewId],
+        )
+      ).rows[0]?.state;
+    const closeStatus = ({ call }: typeof supplier) =>
+      app.inject(
+        signedForm("/api/voice/status", {
+          AccountSid: config.TWILIO_ACCOUNT_SID,
+          CallSid: call,
+          CallStatus: "completed",
+          CallDuration: "10",
+        }),
+      );
+    try {
+      await app.listen({ host: "127.0.0.1", port: 0 });
+      const { port } = app.server.address() as AddressInfo;
+      const connect = async ({ call, step }: typeof supplier) => {
+        const socket = new WebSocket(
+          "ws://127.0.0.1:" + port + "/api/voice/stream",
+          {
+            headers: {
+              "x-twilio-signature": signature(canonicalStreamUrl(origin)),
+            },
+          },
+        );
+        sockets.push(socket);
+        const next = async () =>
+          JSON.parse(
+            String(
+              (
+                await once(socket, "message", {
+                  signal: AbortSignal.timeout(5000),
+                })
+              )[0],
+            ),
+          ) as unknown;
+        await once(socket, "open", { signal: AbortSignal.timeout(5000) });
+        const session = sid("VX");
+        const opening = next();
+        socket.send(JSON.stringify(setup(call, session, step)));
+        expect(await opening).toMatchObject({ type: "text" });
+        const send = (message: object) => socket.send(JSON.stringify(message));
+        const prompt = (voicePrompt: string) =>
+          send({ type: "prompt", voicePrompt, last: true, lang: "en-US" });
+        return { next, send, prompt, session };
+      };
+      const [a, b] = await Promise.all([connect(supplier), connect(incident)]);
+      for (const caller of [supplier, incident])
+        expect(await readSession(caller)).toMatchObject({
+          status: "active",
+          consentStatus: "granted",
+        });
+
+      const supplierReply = a.next();
+      a.prompt(statement);
+      expect(await supplierReply).toMatchObject({
+        token: expect.stringContaining(statement.slice(0, -1)),
+      });
+      const incidentReply = b.next();
+      a.prompt(superseded);
+      b.prompt(incidentRule);
+      await vi.waitFor(() => {
+        expect(pending.get(superseded)?.aborted).toBe(false);
+        expect(pending.get(incidentRule)?.aborted).toBe(false);
+      });
+      a.send({
+        type: "interrupt",
+        durationUntilInterruptMs: 123,
+        utteranceUntilInterrupt: "Does this rule apply",
+      });
+      await vi.waitFor(() =>
+        expect(pending.get(superseded)?.aborted).toBe(true),
+      );
+      expect(pending.get(incidentRule)?.aborted).toBe(false);
+      const withdrawn = a.next();
+      a.send({ type: "dtmf", digit: "9" });
+      expect(await withdrawn).toMatchObject({
+        type: "end",
+        handoffData: JSON.stringify({ reasonCode: "withdraw" }),
+      });
+      expect(await readSession(incident)).toMatchObject({ status: "active" });
+      expect(pending.get(incidentRule)?.aborted).toBe(false);
+      release();
+      expect(await incidentReply).toMatchObject({
+        token: expect.stringContaining(incidentRule.slice(0, -1)),
+      });
+
+      const closing = b.next();
+      b.prompt(stopped);
+      expect(await closing).toMatchObject({
+        token: "Understood. Thank you for your time.",
+      });
+      expect(await b.next()).toMatchObject({ type: "end" });
+      for (const caller of [supplier, incident]) {
+        expect((await closeStatus(caller)).statusCode).toBe(204);
+        expect((await closeStatus(caller)).statusCode).toBe(204);
+      }
+      expect(await readSession(supplier)).toMatchObject({
+        status: "cancelled",
+        consentStatus: "withdrawn",
+      });
+      expect(await readSession(incident)).toMatchObject({
+        status: "completed",
+        consentStatus: "granted",
+      });
+      for (const [caller, relay, evidence, claim] of [
+        [supplier, a, [statement, superseded], statement],
+        [incident, b, [incidentRule, stopped], incidentRule],
+      ] as const) {
+        const scope = [
+          caller.invitation.projectId,
+          caller.invitation.interviewId,
+        ];
+        expect(
+          (
+            await second.query(
+              "SELECT session_sid, body FROM handovr_m1.turns WHERE project_id=$1 AND interview_id=$2 AND role='user' ORDER BY sequence",
+              scope,
+            )
+          ).rows,
+        ).toEqual(
+          evidence.map((body) => ({ session_sid: relay.session, body })),
+        );
+        expect(
+          (
+            await second.query(
+              "SELECT t.body FROM handovr_m1.claim_evidence e JOIN handovr_m1.turns t USING (project_id, interview_id, turn_id) WHERE e.project_id=$1 AND e.interview_id=$2",
+              scope,
+            )
+          ).rows,
+        ).toEqual([{ body: claim }]);
+      }
+      expect(
+        (
+          await second.query(
+            "SELECT interview_id FROM handovr_m1.generation_jobs WHERE interview_id=ANY($1)",
+            [
+              [
+                supplier.invitation.interviewId,
+                incident.invitation.interviewId,
+              ],
+            ],
+          )
+        ).rows,
+      ).toEqual([{ interview_id: incident.invitation.interviewId }]);
+      expect(model).toHaveBeenCalledTimes(3);
+    } finally {
+      release();
+      for (const socket of sockets) socket.terminate();
+      await app.close();
+    }
+  }, 15000);
+
   it("runs scripted M2 over a signed local WebSocket through canonical answers and one generation handoff", async () => {
     const { invitation, call, step } = await invite();
     const model = vi.fn<DiscoveryAnalysisModel["analyzeTurn"]>(

@@ -44,3 +44,11 @@ M2 deterministic development and source review may proceed against the accepted 
 - M1-LA-004: demonstrate live silence closure, durable terminal state and preserved evidence.
 
 M1-LA-003 retains only the previously recorded owner-approved exception for exact Relay charges and promotional-credit allocation; recheck billing before spending and preserve the cumulative USD 2 Twilio and USD 0.25 OpenAI ceilings. M1-LA-005 is passed: retain existing acceptance routing per owner decision; verify rollback availability before future routing changes. No further gates, security controls, release requirements or P0 scope are waived. Complete the outstanding live checks when authorized callers are available, preferably with the combined operator procedure in the [partial close-out report](../docs/acceptance/M1-LA-R01-final-live-acceptance.md). Preserve the existing M1 deployment and evidence until a separately authorized integrated acceptance deployment is ready.
+
+## M6 readiness sequencing and Phase 2 deferred work
+
+M6-C is the offline readiness package for the integrated voice and Studio journey. It follows the partial M6-B4-LA01 evidence merge in PR #19. The stopped comparison remains incomplete. Real-model quality evaluation, the controlled live journey and release acceptance retain their own requirements and authorization. [M6-C readiness record](../docs/acceptance/M6-C-integrated-voice-readiness.md)
+
+**Cache-Write Pricing and Accounting Integrity (proposed M6-B4-R02)** is deferred to Phase 2 by owner decision. Future work covers correct pricing for the supported cache-write lifetimes, mutually exclusive token accounting, pricing provenance and versioning, regional and service-tier applicability, confidence classification, historical receipt reconciliation and deterministic regression coverage.
+
+Existing financial gates and classified receipts continue to apply. Keep unresolved reserves held and require reconciliation and explicit authorization before any dependent paid activity. [Partial comparison and ledger](../docs/acceptance/M6-B4-LA01-controlled-prompt-compactness-comparison.md)

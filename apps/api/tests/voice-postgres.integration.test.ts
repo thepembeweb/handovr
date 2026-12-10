@@ -508,6 +508,7 @@ run("M1 real PostgreSQL and local WebSocket integration", () => {
     modelTimeout = config.OPENAI_TIMEOUT_MS,
     discovery?: CompletedTurnDiscovery,
     maxModelRequests?: number,
+    silenceSeconds = config.VOICE_SILENCE_SECONDS,
   ) {
     const app = await buildApp(
       {
@@ -517,6 +518,7 @@ run("M1 real PostgreSQL and local WebSocket integration", () => {
           ...config,
           DATABASE_URL: url!,
           DEPLOYMENT_SESSION_MAX_SECONDS: cap,
+          VOICE_SILENCE_SECONDS: silenceSeconds,
           VOICE_ELIGIBILITY_CHECK_MS: 100,
           OPENAI_TIMEOUT_MS: modelTimeout,
           ...(maxModelRequests === undefined
@@ -669,6 +671,68 @@ run("M1 real PostgreSQL and local WebSocket integration", () => {
       await app.close();
     }
   });
+
+  it.each([false, true])(
+    "closes at the configured silence interval with prior meaningful response %s",
+    async (responded) => {
+      const { call, admission, invite } = await inviteAndAdmit();
+      await repository.consent(call, admission.step, true);
+      const model = vi.fn<VoiceModel>().mockResolvedValue(goodResponse);
+      const silenceSeconds = 1;
+      const { app, ws } = await application(
+        model,
+        30,
+        config.OPENAI_TIMEOUT_MS,
+        undefined,
+        undefined,
+        silenceSeconds,
+      );
+      let socket: WebSocket | undefined;
+      const evidence = "Finance verifies supplier records.";
+      try {
+        let started = performance.now();
+        socket = await verifiedSetup(ws, call, admission.step);
+        speak(socket, "This partial is not evidence.", false);
+        if (responded) {
+          const reply = nextFrame(socket);
+          started = performance.now();
+          speak(socket, evidence);
+          expect(await reply).toMatchObject({
+            type: "text",
+            token: goodResponse.speech,
+          });
+        }
+        expect(await nextFrame(socket)).toMatchObject({
+          type: "end",
+          handoffData: JSON.stringify({ reasonCode: "silence" }),
+        });
+        expect(performance.now() - started).toBeGreaterThanOrEqual(
+          silenceSeconds * 1000 - 10,
+        );
+        speak(socket, "This final prompt arrived after closure.");
+        const settled = await state(call);
+        expect(settled?.state).toMatchObject({
+          status: "completed",
+          terminationReason: "completed",
+          consentStatus: "granted",
+        });
+        expect((await sendTerminal(app, call)).statusCode).toBe(204);
+        expect((await state(call))?.revision).toBe(settled?.revision);
+        expect(
+          (
+            await pool.query(
+              "SELECT body FROM handovr_m1.turns WHERE interview_id=$1 AND role='user'",
+              [invite.interviewId],
+            )
+          ).rows,
+        ).toEqual(responded ? [{ body: evidence }] : []);
+        expect(model).toHaveBeenCalledTimes(responded ? 1 : 0);
+      } finally {
+        socket?.terminate();
+        await app.close();
+      }
+    },
+  );
 
   function localDiscoveryFor(analyze: DiscoveryAnalysisModel["analyzeTurn"]) {
     const simulated = new SimulatedDiscoveryRepository();

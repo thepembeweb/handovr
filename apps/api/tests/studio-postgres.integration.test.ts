@@ -7,6 +7,7 @@ import {
   studioArtifactsSchema,
   studioClaimsSchema,
   studioDashboardSchema,
+  studioDiscoverySchema,
   studioEvidenceSchema,
   studioInterviewSchema,
   studioInvitationSchema,
@@ -27,8 +28,10 @@ import {
 import { VoiceStore } from "../src/voice/store.js";
 import { config, sid } from "./voice-fixtures.js";
 import {
+  competingText,
   dispatchArtifacts,
   exceptionText,
+  processText,
   scratchStudioDatabase,
   signedInterview,
   studioFixture,
@@ -369,13 +372,53 @@ run("M5 Studio on disposable PostgreSQL", () => {
       (await send("GET", base + "/artifacts")).json(),
     );
     expect(outputs.items).toHaveLength(6);
+    expect(outputs.items.map((item) => item.type).sort()).toEqual([
+      "business_rules",
+      "interview_summary",
+      "knowledge_document",
+      "knowledge_gap_report",
+      "knowledge_graph",
+      "process_workflow",
+    ]);
     const claims = studioClaimsSchema.parse(
       (await send("GET", base + "/claims")).json(),
     );
     expect(claims.items).toHaveLength(5);
-    expect(
-      (await send("GET", base + "/discovery")).json().contradictions,
-    ).toHaveLength(1);
+    const discovery = studioDiscoverySchema.parse(
+      (await send("GET", base + "/discovery")).json(),
+    );
+    expect(discovery.contradictions).toHaveLength(1);
+    expect(discovery.gaps).toContainEqual(
+      expect.objectContaining({
+        dimensionId: "ownership",
+        description: "Expiry enforcement ownership is unknown.",
+        status: "open",
+      }),
+    );
+    const supplierSources = new Map([
+      ["Procurement checks SAP for duplicates.", processText],
+      ["Finance verifies supplier banking details.", processText],
+      [
+        "Emergency supplier activation requires both Finance and Procurement approval.",
+        exceptionText,
+      ],
+      ["Emergency supplier approval expires after 30 days.", exceptionText],
+      [competingText, competingText],
+    ]);
+    expect(claims.items.map(({ claim }) => claim.statement).sort()).toEqual(
+      [...supplierSources.keys()].sort(),
+    );
+    for (const { claim } of claims.items) {
+      const evidence = studioEvidenceSchema.parse(
+        (await send("GET", "/api/claims/" + claim.id + "?revision=0")).json(),
+      );
+      expect(evidence.turns.map((turn) => turn.text)).toEqual([
+        supplierSources.get(claim.statement),
+      ]);
+      expect(evidence.turns.map((turn) => turn.id)).toEqual(
+        claim.sourceTurnIds,
+      );
+    }
     const claim = claims.items.find((item) =>
       item.claim.statement.includes("30 days"),
     )!.claim;
