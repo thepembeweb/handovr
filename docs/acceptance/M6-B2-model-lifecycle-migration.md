@@ -75,3 +75,7 @@ Frozen install, formatting, lint, typecheck and build passed. Credential-free lo
 The accepted standalone LA01 response took 15,028.007 ms, of which 14,991.822 ms elapsed before headers. It recorded HTTP 200 and a schema-valid proposal with 1,220 input and 509 output tokens. The 7,849-byte request used one adapter entry and no retries, with a $0.0013024 estimate. The 99.76% interval before headers includes unknown contributions from transport, admission, processing and buffering. M6-LIVE-001's 6,503.3 ms timeout still has no upstream cause or usage receipt. [LA01 evidence](M6-B-LA01-openai-discovery-diagnostic.md) · [Incident evidence](M6-B-discovery-timeout-investigation.md)
 
 The [model evaluation runbook](../runbooks/m6-model-profile-evaluation.md) records the screening envelope, cost planning, adjudication and evaluation limits. Owner approval, project access, fresh expenditure reconciliation, separate discovery and artifact selections, deployed integrated call acceptance and the remaining release gates are pending. M6-B2 used zero paid inference and zero telephone calls.
+
+## M6-B2-LA01 screening
+
+The controlled Luna request returned an exact model ID, a valid usage receipt and a valid strict-schema proposal. It completed in 11.768 seconds, beyond the 6.5-second production discovery reference. Pricing attribution remained unresolved. The candidate remains evaluation-only. [Screening evidence](M6-B2-LA01-luna-discovery-screening.md)

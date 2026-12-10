@@ -92,3 +92,7 @@ Estimates use $0.10 uncached input, $0.01 cached input and $0.50 output per mill
 | Fast conversation plus deeper extraction | May decouple response time from structured extraction. Requires explicit approval for additional mandatory invocations and bounded background work with scoped consent, interruption and durable authority. |
 
 Use measured compatibility before opening a separate architecture decision. The staging rehearsal must rerun credential-free startup, both packages, Studio anti-framing and protected durable smoke before separately authorized live acceptance. Preserve the voice-only limits and original callback restoration procedure. [Deployment procedure](m6-deployment.md) · [Release freeze](m6-release-freeze.md)
+
+## M6-B2-LA01 outcome
+
+The initial Luna screening ran once. The exact model matched and its strict proposal and receipt were valid. Complete latency was 11.768 seconds and exceeded the 6.5-second production reference. Review the timing and the unresolved pricing attribution before deciding on a focused latency investigation. Any additional inference requires a new expenditure decision and owner authorization. [Screening evidence](../acceptance/M6-B2-LA01-luna-discovery-screening.md)
