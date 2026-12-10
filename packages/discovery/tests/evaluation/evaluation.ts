@@ -142,9 +142,9 @@ const goldSchema = z
   })
   .strict();
 
-export function readGold(expectedRevision?: string) {
+function readFixture(file: string, expectedRevision?: string) {
   const path = new URL(
-    "../../../../evaluations/fixtures/eight-scenarios.json",
+    "../../../../evaluations/fixtures/" + file + ".json",
     import.meta.url,
   );
   const text = readFileSync(path, "utf8");
@@ -159,13 +159,15 @@ export function readGold(expectedRevision?: string) {
   return goldSchema.parse(raw);
 }
 
-export function readRemediationGold(version: "m2-r01" | "m2-r02" = "m2-r01") {
-  const path = new URL(
-    "../../../../evaluations/fixtures/" + version + ".json",
-    import.meta.url,
-  );
-  const raw: unknown = JSON.parse(readFileSync(path, "utf8"));
-  return goldSchema.parse(raw);
+export function readGold(expectedRevision?: string) {
+  return readFixture("eight-scenarios", expectedRevision);
+}
+
+export function readRemediationGold(
+  version: "m2-r01" | "m2-r02" = "m2-r01",
+  expectedRevision?: string,
+) {
+  return readFixture(version, expectedRevision);
 }
 
 type Scenario = ReturnType<typeof readGold>["scenarios"][number];

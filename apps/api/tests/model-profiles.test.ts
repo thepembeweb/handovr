@@ -124,8 +124,81 @@ describe("offline release readiness", () => {
     });
   });
 
+  it.each([
+    ["discovery", legacyDiscoveryProfile, lunaDiscoveryProfile],
+    ["artifact", legacyArtifactProfile, lunaArtifactProfile],
+  ] as const)(
+    "checks refreshed lifecycle evidence for %s",
+    (workload, legacyId, candidateId) => {
+      const refreshed = {
+        ...dates,
+        today: "2026-12-10",
+        verifiedSince: "2026-12-10",
+      };
+      expect(
+        openAiReleaseReadiness(
+          resolveOpenAiProfile(workload, legacyId),
+          refreshed,
+        ),
+      ).toMatchObject({
+        lifecycleCurrent: true,
+        conflictsWithHorizon: true,
+        ready: false,
+      });
+      expect(
+        openAiReleaseReadiness(
+          resolveOpenAiProfile(workload, candidateId),
+          refreshed,
+        ),
+      ).toMatchObject({
+        lifecycleCurrent: true,
+        availability: "active",
+        acceptance: "evaluation_only",
+        ready: false,
+      });
+    },
+  );
+
+  it("rejects an incomplete deprecation and shutdown on the horizon itself", () => {
+    const approved = {
+      acceptance: "approved",
+      model: {
+        lifecycle: { status: "deprecated", verifiedOn: dates.today },
+      },
+    } as const;
+    expect(openAiReleaseReadiness(approved, dates)).toMatchObject({
+      availability: "incomplete",
+      ready: false,
+    });
+    expect(
+      openAiReleaseReadiness(
+        {
+          ...approved,
+          model: {
+            lifecycle: {
+              ...approved.model.lifecycle,
+              shutdownDate: dates.supportThrough,
+            },
+          },
+        },
+        dates,
+      ),
+    ).toMatchObject({
+      availability: "deprecated",
+      conflictsWithHorizon: true,
+      ready: false,
+    });
+  });
+
   it("requires complete metadata and a current lifecycle observation", () => {
-    const approved = { ...candidate, acceptance: "approved" as const };
+    const approved = {
+      ...candidate,
+      acceptance: "approved" as const,
+      model: {
+        ...candidate.model,
+        lifecycle: { ...candidate.model.lifecycle, verifiedOn: dates.today },
+      },
+    };
     expect(openAiReleaseReadiness(approved, dates).ready).toBe(true);
     expect(
       openAiReleaseReadiness({ ...approved, model: {} }, dates),
