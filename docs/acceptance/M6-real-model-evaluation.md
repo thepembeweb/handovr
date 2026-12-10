@@ -33,3 +33,7 @@ M6-B2 prepared the Luna discovery profile for one separately authorized comparis
 ## M6-B2-LA01 screening outcome
 
 The one Luna supplier-onboarding request established exact model identity and strict-schema compatibility for that fixture. Its 11.768-second response exceeded the 6.5-second production reference. The proposed next decision is a focused latency investigation. The eight-request quality evaluation still requires separate authorization and human adjudication. [Screening evidence](M6-B2-LA01-luna-discovery-screening.md)
+
+## M6-B3-LA01 streaming diagnostic
+
+The single streaming run confirmed exact Luna identity, a valid strict proposal, clean stream closure and a valid usage receipt on the first synthetic supplier-onboarding turn. It completed in 7.257 seconds. Pricing attribution, repeatability and human-adjudicated quality remain open. [Controlled streaming probe](M6-B3-LA01-luna-streaming-probe.md)

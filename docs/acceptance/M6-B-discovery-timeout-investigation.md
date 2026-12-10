@@ -130,3 +130,7 @@ The R01 remediation addresses two local execution-boundary findings. Run 3 evide
 ## M6-B-LA01 controlled follow-up
 
 One separately authorized standalone request returned a valid proposal in 15,028.007 ms, beyond the 6.5-second production reference. The submission-to-headers interval was 14,991.822 ms. The result localizes the delay for this sample to the interval before response headers. The upstream cause and billing of M6-LIVE-001 remain unresolved. [LA01 evidence](M6-B-LA01-openai-discovery-diagnostic.md)
+
+## M6-B3-LA01 streaming follow-up
+
+The standalone Luna stream produced first text in 3,063.517 ms and a valid proposal in 7,256.751 ms. First-to-final text accounted for 4,100.784 ms. This trace characterizes the synthetic request only. The upstream cause and billing of M6-LIVE-001 remain unresolved. [Streaming timing and decision](M6-B3-LA01-luna-streaming-probe.md#interpretation-and-next-decision)
