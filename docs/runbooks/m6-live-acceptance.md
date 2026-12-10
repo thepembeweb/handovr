@@ -44,3 +44,7 @@ The standalone diagnostic returned a valid proposal after 15.028 s, with most of
 ## M6-B2-LA01 follow-up
 
 Use the Luna screening timing in the next latency decision. The request completed in 11.768 seconds, beyond the production discovery reference. Its exact model and strict proposal passed for the synthetic fixture. Keep the deployed two-call window gated on the latency decision and its separate approval. [Screening evidence](../acceptance/M6-B2-LA01-luna-discovery-screening.md)
+
+## M6-B3-LA01 follow-up
+
+The standalone Luna streaming result confirmed strict proposal compatibility for one synthetic request and exceeded the production model latency reference. The next decision is a separately authorized schema-preserving compactness comparison. The deployed overlap, audible meaningful reply, silence closure and integrated Studio gates remain open. [Controlled streaming probe](../acceptance/M6-B3-LA01-luna-streaming-probe.md)

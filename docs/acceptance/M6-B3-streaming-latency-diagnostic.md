@@ -66,8 +66,12 @@ Local `tiktoken` 0.12.0 with the cached `o200k_base` vocabulary reproduced the h
 
 The local repository suite passed all 756 tests, including 63 new synthetic streaming cases and all 184 disposable PostgreSQL integrations, with zero skips. The initial parallel Windows run hit process and database lock timeouts; a full rerun with one Vitest worker per package passed with the repository's existing timeouts. All four Chromium scenarios, 24 historical discovery scenarios and 11 artifact scenarios (three positive and eight adverse) passed. Formatting, lint, typecheck and build passed. The standard and voice-only Vercel package smoke passed, including credential-free startup and Studio anti-framing. The protected durable smoke passed for legacy and Luna using disposable databases and scripted Responses. The offline envelope and compaction commands used zero live provider submissions. The staged changes passed a targeted credential scan.
 
-Exact-head hosted evidence belongs to the draft PR checks so updating this record does not replace the checked commit. The streaming probe remains pending separate authorization.
+Exact-head hosted evidence belongs to the draft PR checks so updating this record does not replace the checked commit. The streaming probe required separate owner authorization.
 
 ## Future one-request probe
 
 The prepared command and interpretation procedure are in the operator runbook. The conservative Standard-tier estimate with 30-minute cache writes and a 10,000-token padded input allowance is USD 0.00235. The proposed USD 0.003 planning reserve is separate from provider billing. Refresh project-only expenditure and outstanding reserves, model access, service tier, cache-write rates, input allowance and the incremental estimate before seeking separate owner authorization. Historical screening figures were USD 0.001 posted, USD 0.051 in unresolved reserves and USD 0.198 provisionally remaining. The cumulative ceilings remain USD 0.25 for OpenAI and USD 2 for Twilio. [Operator procedure](../runbooks/m6-discovery-latency-diagnostics.md#future-luna-streaming-probe) · [Historical ledger](M6-B2-LA01-luna-discovery-screening.md#post-run-expenditure)
+
+## LA01 execution
+
+The separately authorized standalone probe produced a valid proposal with exact Luna identity and clean stream closure in 7,256.751 ms. First text arrived at 3,063.517 ms. The valid usage receipt retained known counts with unresolved pricing. The evidence supports preparing a separately authorized schema-preserving compactness comparison. [Controlled streaming probe](M6-B3-LA01-luna-streaming-probe.md)
