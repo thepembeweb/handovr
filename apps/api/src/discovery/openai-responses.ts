@@ -36,24 +36,69 @@ const serviceTierSchema = z.enum([
   "fast",
   "ultrafast",
 ]);
+const reportedTierSchema = serviceTierSchema
+  .or(z.literal("unrecognized"))
+  .nullable();
+const tierEvidenceSchema = z.enum([
+  "reported_compatible",
+  "missing",
+  "null",
+  "reported_unverified",
+  "reported_unsupported",
+  "unrecognized",
+]);
+const pricingConfidenceSchema = z.enum([
+  "reported_compatible_rates",
+  "assumed_default_rates",
+  "unresolved",
+]);
+
+function classifyTier(
+  reported: z.infer<typeof reportedTierSchema>,
+  present: boolean,
+) {
+  if (reported === null) return present ? "null" : "missing";
+  if (reported === "default") return "reported_compatible";
+  if (reported === "auto") return "reported_unverified";
+  if (reported === "unrecognized") return "unrecognized";
+  return "reported_unsupported";
+}
+
+function pricingConfidence(
+  attribution: OpenAiResponseAccounting["pricingAttribution"],
+  tier: z.infer<typeof tierEvidenceSchema>,
+) {
+  if (attribution === "unresolved") return "unresolved";
+  if (tier === "reported_compatible") return "reported_compatible_rates";
+  if (tier === "missing" || tier === "null") return "assumed_default_rates";
+  return "unresolved";
+}
+
+const tierReasons = {
+  missing: "service_tier_missing",
+  null: "service_tier_null",
+  reported_unverified: "service_tier_unverified",
+  reported_unsupported: "service_tier_not_supported",
+  unrecognized: "service_tier_unrecognized",
+} as const;
 const pricingReasonSchema = z.enum([
-  "verified_profile_rates",
+  "reported_compatible_profile_rates",
+  "assumed_default_rates",
+  ...Object.values(tierReasons),
   "identity_unverified",
   "usage_absent",
   "usage_invalid",
-  "service_tier_unverified",
-  "service_tier_not_supported",
   "cache_write_pricing_unresolved",
   "context_pricing_range_exceeded",
 ]);
 export const openAiPricingEvidenceSchema = z
   .object({
     attribution: z.enum(["profile_rates", "unresolved"]),
+    confidence: pricingConfidenceSchema,
     reasons: z.array(pricingReasonSchema).min(1).max(6),
     serviceTierFieldPresent: z.boolean(),
-    reportedServiceTier: serviceTierSchema
-      .or(z.literal("unrecognized"))
-      .nullable(),
+    reportedServiceTier: reportedTierSchema,
+    serviceTierEvidence: tierEvidenceSchema,
     cacheWriteTokens: count.nullable(),
     cacheWriteLifetimes: z
       .object({ minutes30: count, hours12: count })
@@ -61,7 +106,25 @@ export const openAiPricingEvidenceSchema = z
       .nullable(),
     pricingBand: z.enum(["profile_range", "above_profile_range"]).nullable(),
   })
-  .strict();
+  .strict()
+  .refine(
+    (evidence) =>
+      (evidence.serviceTierFieldPresent ||
+        evidence.reportedServiceTier === null) &&
+      evidence.serviceTierEvidence ===
+        classifyTier(
+          evidence.reportedServiceTier,
+          evidence.serviceTierFieldPresent,
+        ) &&
+      evidence.confidence ===
+        pricingConfidence(evidence.attribution, evidence.serviceTierEvidence) &&
+      (evidence.confidence === "unresolved") ===
+        (evidence.attribution === "unresolved") &&
+      evidence.reasons.includes("reported_compatible_profile_rates") ===
+        (evidence.confidence === "reported_compatible_rates") &&
+      evidence.reasons.includes("assumed_default_rates") ===
+        (evidence.confidence === "assumed_default_rates"),
+  );
 export type OpenAiPricingObserver = (
   evidence: z.infer<typeof openAiPricingEvidenceSchema>,
 ) => void;
@@ -188,18 +251,25 @@ export function readOpenAiResponseAccounting(
       rawTier == null
         ? null
         : (serviceTierSchema.safeParse(rawTier).data ?? "unrecognized");
+    const serviceTierFieldPresent = rawTier !== undefined;
+    const serviceTierEvidence = classifyTier(
+      reportedServiceTier,
+      serviceTierFieldPresent,
+    );
+    const confidence = pricingConfidence(
+      pricingAttribution,
+      serviceTierEvidence,
+    );
     const reasons: z.infer<typeof pricingReasonSchema>[] = [];
-    if (pricingAttribution === "profile_rates")
-      reasons.push("verified_profile_rates");
+    if (confidence === "reported_compatible_rates")
+      reasons.push("reported_compatible_profile_rates");
+    if (confidence === "assumed_default_rates")
+      reasons.push("assumed_default_rates");
     if (modelIdentity !== "exact_match") reasons.push("identity_unverified");
     if (receipt.state === "absent") reasons.push("usage_absent");
     if (receipt.state === "invalid") reasons.push("usage_invalid");
-    if (!standardTier)
-      reasons.push(
-        reportedServiceTier === "auto" || reportedServiceTier === "unrecognized"
-          ? "service_tier_unverified"
-          : "service_tier_not_supported",
-      );
+    if (serviceTierEvidence !== "reported_compatible")
+      reasons.push(tierReasons[serviceTierEvidence]);
     if (hasCacheWrites) reasons.push("cache_write_pricing_unresolved");
     if (pricedReceipt && !inPricingRange)
       reasons.push("context_pricing_range_exceeded");
@@ -207,9 +277,11 @@ export function readOpenAiResponseAccounting(
     try {
       observePricing({
         attribution: pricingAttribution,
+        confidence,
         reasons,
-        serviceTierFieldPresent: rawTier !== undefined,
+        serviceTierFieldPresent,
         reportedServiceTier,
+        serviceTierEvidence,
         cacheWriteTokens: pricedReceipt?.cacheWrites ?? null,
         cacheWriteLifetimes: writes
           ? { minutes30: writes.ttl_30m_tokens, hours12: writes.ttl_12h_tokens }

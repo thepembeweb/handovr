@@ -36,18 +36,41 @@ describe("operator Responses pricing evidence", () => {
   }
 
   it.each([
-    [undefined, false, null],
-    [null, true, null],
-    ["default", true, "default"],
+    [
+      undefined,
+      false,
+      null,
+      "missing",
+      "assumed_default_rates",
+      ["assumed_default_rates", "service_tier_missing"],
+    ],
+    [
+      null,
+      true,
+      null,
+      "null",
+      "assumed_default_rates",
+      ["assumed_default_rates", "service_tier_null"],
+    ],
+    [
+      "default",
+      true,
+      "default",
+      "reported_compatible",
+      "reported_compatible_rates",
+      ["reported_compatible_profile_rates"],
+    ],
   ])(
     "keeps the existing Standard profile policy for service tier %s",
-    (tier, present, reported) => {
+    (tier, present, reported, serviceTierEvidence, confidence, reasons) => {
       const result = inspect(tier === undefined ? {} : { service_tier: tier });
       expect(result.evidence).toEqual({
         attribution: "profile_rates",
-        reasons: ["verified_profile_rates"],
+        confidence,
+        reasons,
         serviceTierFieldPresent: present,
         reportedServiceTier: reported,
+        serviceTierEvidence,
         cacheWriteTokens: null,
         cacheWriteLifetimes: null,
         pricingBand: "profile_range",
@@ -67,15 +90,17 @@ describe("operator Responses pricing evidence", () => {
       { usage: { ...counts, input_tokens: 272_001 } },
       "context_pricing_range_exceeded",
     ],
-  ] as const)("reports the exact reason for %o", (fields, reason) => {
-    const result = inspect(fields);
+  ] as const)("reports the exact blocker for %o", (fields, reason) => {
+    const result = inspect({ service_tier: "default", ...fields });
     expect(result.evidence.reasons).toEqual([reason]);
+    expect(result.evidence.confidence).toBe("unresolved");
     expect(result.evidence.attribution).toBe("unresolved");
     expect(result.usage?.estimatedMicroUsd).toBeUndefined();
   });
 
   it("reports verified cache-write counts and lifetimes without a price", () => {
     const result = inspect({
+      service_tier: "default",
       usage: {
         ...counts,
         input_tokens_details: {
@@ -114,7 +139,7 @@ describe("operator Responses pricing evidence", () => {
     expect(result.evidence).toMatchObject({
       reasons: [
         "identity_unverified",
-        "service_tier_unverified",
+        "service_tier_unrecognized",
         "cache_write_pricing_unresolved",
         "context_pricing_range_exceeded",
       ],
@@ -125,6 +150,81 @@ describe("operator Responses pricing evidence", () => {
     });
     expect(JSON.stringify(result)).not.toMatch(/private-|custom-model-marker/u);
     expect(result.usage?.estimatedMicroUsd).toBeUndefined();
+  });
+
+  it.each(["unknown-tier-marker", "x".repeat(400), { unsafe: "sensitive" }, 5])(
+    "redacts unknown or malformed tier metadata without losing valid token counts",
+    (service_tier) => {
+      const result = inspect({ service_tier });
+      expect(result.usage).toEqual({ inputTokens: 100, outputTokens: 50 });
+      expect(result.evidence).toMatchObject({
+        confidence: "unresolved",
+        reportedServiceTier: "unrecognized",
+        serviceTierFieldPresent: true,
+        serviceTierEvidence: "unrecognized",
+        reasons: ["service_tier_unrecognized"],
+      });
+      expect(JSON.stringify(result)).not.toMatch(
+        /unknown-tier-marker|xxxxx|sensitive/u,
+      );
+    },
+  );
+
+  it.each([
+    ["auto", "reported_unverified"],
+    ...["flex", "scale", "priority", "fast", "ultrafast"].map((tier) => [
+      tier,
+      "reported_unsupported",
+    ]),
+  ])(
+    "distinguishes provider-reported %s and preserves valid usage",
+    (tier, serviceTierEvidence) => {
+      const result = inspect({ service_tier: tier });
+      expect(result.evidence).toMatchObject({
+        serviceTierEvidence,
+        reportedServiceTier: tier,
+        confidence: "unresolved",
+        attribution: "unresolved",
+      });
+      expect(result.usage).toEqual({ inputTokens: 100, outputTokens: 50 });
+    },
+  );
+
+  it("preserves missing-tier evidence alongside all blockers and does not price them", () => {
+    const result = inspect({
+      model: legacyOpenAiModel,
+      usage: {
+        input_tokens: 272_001,
+        output_tokens: 50,
+        input_tokens_details: { cached_tokens: 0, cache_write_tokens: 1 },
+      },
+    });
+    expect(result.evidence).toMatchObject({
+      serviceTierEvidence: "missing",
+      confidence: "unresolved",
+      reasons: [
+        "identity_unverified",
+        "service_tier_missing",
+        "cache_write_pricing_unresolved",
+        "context_pricing_range_exceeded",
+      ],
+    });
+    expect(result.usage).toEqual({
+      inputTokens: 272_001,
+      outputTokens: 50,
+      cachedInputTokens: 0,
+    });
+  });
+
+  it("rejects serialized claims of reported compatible rates without reported tier evidence", () => {
+    const { evidence } = inspect({});
+    expect(
+      openAiPricingEvidenceSchema.safeParse({
+        ...evidence,
+        confidence: "reported_compatible_rates",
+        reasons: ["reported_compatible_profile_rates"],
+      }).success,
+    ).toBe(false);
   });
 
   it("keeps the durable artifact accounting and usage shape when an observer is attached", () => {

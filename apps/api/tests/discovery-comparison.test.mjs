@@ -1,8 +1,8 @@
 import { Buffer } from "node:buffer";
 import { createHash } from "node:crypto";
-import { mkdtemp, readFile, readdir, rm } from "node:fs/promises";
+import { mkdtemp, readFile, readdir, realpath, rm } from "node:fs/promises";
 import { tmpdir } from "node:os";
-import { join } from "node:path";
+import { dirname, join, relative } from "node:path";
 import {
   legacyDiscoveryProfile,
   lunaDiscoveryProfile,
@@ -21,9 +21,9 @@ import {
   applyComparisonProposal,
   buildQualityRecord,
   prepareComparisonFixture,
-  prepareQualityDirectory,
-  writeQualityRecord,
+  runComparisonDiagnostic,
 } from "../scripts/discovery-evaluation.mjs";
+import { qualityRecordStorage } from "../scripts/discovery-quality-storage.mjs";
 import {
   compactnessInstruction,
   compactPromptVersion,
@@ -339,6 +339,149 @@ describe("M6-B4 request parity", () => {
   );
 });
 
+describe("R01 comparison preflight and continuation", () => {
+  async function execute({
+    retainQualityRecord = false,
+    override = {},
+    storage,
+  } = {}) {
+    const comparison = selection();
+    const fixture = await prepareComparisonFixture(comparison);
+    const wire = wireProposal(await proposed(fixture));
+    const transport = vi.fn(async () => syntheticStream(wire, override));
+    const result = await runComparisonDiagnostic(
+      {
+        retainQualityRecord,
+        comparison,
+        transport,
+        sourceSha: proofSha,
+        signal: signal(),
+        profile: lunaDiscoveryProfile,
+        observationMode: "streaming",
+        apiKey: "synthetic-only",
+      },
+      storage,
+    );
+    return { ...result, transport };
+  }
+
+  it("fails retention preparation before actual transport entry and redacts its failure", async () => {
+    const storage = {
+      prepare: vi.fn().mockRejectedValue(new Error("private-path-marker")),
+      write: vi.fn(),
+    };
+    const { report, exitCode, transport } = await execute({
+      retainQualityRecord: true,
+      storage,
+    });
+    expect(report).toMatchObject({
+      outcome: "preparation_failure",
+      transportSubmissions: 0,
+      adapterEntries: 0,
+      responseAccounting: null,
+      usage: { state: "unknown" },
+      retention: {
+        status: "preflight_failed",
+        code: "verification_unavailable",
+      },
+    });
+    expect(transport).not.toHaveBeenCalled();
+    expect(storage.write).not.toHaveBeenCalled();
+    expect(exitCode).toBe(1);
+    expect(JSON.stringify(report)).not.toContain("private-path-marker");
+  });
+
+  it("retains the redacted receipt after a local write failure without another submission", async () => {
+    const storage = {
+      prepare: vi.fn(),
+      write: vi.fn().mockRejectedValue(new Error("private-write-marker")),
+    };
+    const { report, exitCode, transport } = await execute({
+      retainQualityRecord: true,
+      storage,
+    });
+    expect(report).toMatchObject({
+      outcome: "ok",
+      transportSubmissions: 1,
+      usage: { state: "known", outputTokens: 10 },
+      pricing: { confidence: "reported_compatible_rates" },
+      retention: { status: "write_failed", code: "record_write_failed" },
+      evaluation: {
+        qualityRecordRetained: false,
+        applicationOutcome: "continue",
+      },
+    });
+    expect(transport).toHaveBeenCalledTimes(1);
+    expect(storage.write).toHaveBeenCalledTimes(1);
+    expect(exitCode).toBe(1);
+    expect(JSON.stringify(report)).not.toContain("private-write-marker");
+  });
+
+  it.each([
+    ["default", "reported_compatible_rates", 0],
+    [undefined, "assumed_default_rates", 1],
+    [null, "assumed_default_rates", 1],
+    ["auto", "unresolved", 1],
+    ["flex", "unresolved", 1],
+  ])(
+    "uses only reported compatible pricing for continuation with %s",
+    async (tier, confidence, expectedExit) => {
+      const storage = { prepare: vi.fn(), write: vi.fn() };
+      const { report, transport, exitCode } = await execute({
+        override: { service_tier: tier },
+        storage,
+      });
+      expect(report).toMatchObject({
+        outcome: "ok",
+        transportSubmissions: 1,
+        usage: { state: "known", inputTokens: 20 },
+        pricing: { confidence },
+      });
+      expect(exitCode).toBe(expectedExit);
+      expect(transport).toHaveBeenCalledTimes(1);
+      expect(storage.prepare).not.toHaveBeenCalled();
+      expect(storage.write).not.toHaveBeenCalled();
+    },
+  );
+
+  it.each([
+    [undefined, "missing"],
+    [null, "null"],
+  ])(
+    "qualifies the non-streaming diagnostic estimate for tier %s",
+    async (service_tier, serviceTierEvidence) => {
+      const fixture = await prepareComparisonFixture(selection());
+      const wire = wireProposal(await proposed(fixture));
+      const result = await runDiscoveryDiagnostic({
+        profile: lunaDiscoveryProfile,
+        apiKey: "synthetic-only",
+        signal: signal(),
+        prepare: () => fixture.context,
+        transport: async () =>
+          Response.json({
+            status: "completed",
+            model: "gpt-6-luna",
+            service_tier,
+            usage: { input_tokens: 100, output_tokens: 50 },
+            output: [
+              {
+                type: "message",
+                role: "assistant",
+                content: [{ type: "output_text", text: JSON.stringify(wire) }],
+              },
+            ],
+          }),
+      });
+      expect(result).toMatchObject({
+        outcome: "ok",
+        usage: { state: "known", estimatedMicroUsd: 35 },
+        responseAccounting: { pricingAttribution: "profile_rates" },
+        pricing: { confidence: "assumed_default_rates", serviceTierEvidence },
+      });
+    },
+  );
+});
+
 describe("M6-B4 synthetic adjudication", () => {
   it.each(scenarios)(
     "retains only the validated %s proposal and scoped application",
@@ -389,11 +532,13 @@ describe("M6-B4 synthetic adjudication", () => {
         },
         reviewer: { verdict: null },
       });
-      const dir = await mkdtemp(join(tmpdir(), "handovr-comparison-test-"));
+      const temp = await realpath(tmpdir());
+      const dir = await mkdtemp(join(temp, "handovr-comparison-test-"));
+      const storage = qualityRecordStorage({ root: dir });
       try {
-        const output = await prepareQualityDirectory(dir);
+        const output = await storage.prepare();
         expect(await readdir(output)).toEqual([]);
-        await writeQualityRecord(output, record);
+        await storage.write(record);
         const filename = join(output, result.runId + ".json");
         const contents = await readFile(filename, "utf8");
         expect(contents).toBe(JSON.stringify(record, null, 2) + "\n");
@@ -403,13 +548,17 @@ describe("M6-B4 synthetic adjudication", () => {
         expect(JSON.stringify(result)).not.toContain(
           proposal.newClaims[0].statement,
         );
-        await expect(writeQualityRecord(output, record)).rejects.toMatchObject({
-          code: "EEXIST",
+        await expect(storage.write(record)).rejects.toMatchObject({
+          code: "record_exists",
         });
       } finally {
+        const actual = await realpath(dir);
+        expect(relative(temp, dirname(actual))).toBe("");
+        expect(relative(dir, actual)).toBe("");
         await rm(dir, { recursive: true, force: true });
       }
     },
+    15_000,
   );
 
   it("retains deterministic rejection without committing unsupported source references", async () => {
@@ -490,8 +639,9 @@ describe("M6-B4 synthetic adjudication", () => {
       },
     );
     expect(result.pricing).toMatchObject({
-      reasons: ["service_tier_unverified"],
+      reasons: ["service_tier_unrecognized"],
       reportedServiceTier: "unrecognized",
+      confidence: "unresolved",
     });
     expect(result.usage).toEqual({
       state: "known",

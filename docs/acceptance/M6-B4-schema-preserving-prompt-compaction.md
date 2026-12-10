@@ -33,13 +33,15 @@ All four executions made zero provider submissions. The installed `tiktoken` 0.1
 
 The compaction replay preserved eight eligible synthetic turns, two zero-invocation controls, expected failures, gold outcomes and full simulated snapshots. Indented JSON measured 8,755 bytes / 2,403 local tokens, compact JSON 6,328 / 1,571, and compact with shorter proposal-local references 6,223 / 1,564. The 34.6% token saving from whitespace applies to scripted serialization. The replay made zero provider submissions.
 
+For the revised storage and pricing controls, see the [R01 remediation evidence](M6-B4-R01-restricted-evaluation-records-and-pricing-attribution-integrity.md).
+
 ## Human review
 
 The fixtures retain the original `m2-discovery-fixtures-v1` rubric. The restricted local record includes the exact SHA, fixture revision, validated proposal, synthetic evidence references, deterministic result, selected question and blank human assessments. The accepted transport terminal policy, exact model identity, usage admission and strict schema precede the review. The isolated executor still qualifies references and source evidence and enforces caller control and question authority. A schema-valid proposal can be rejected by the domain. The tests cover clean positive applications on both fixtures and a rejected out-of-scope source with no applied claims. [Rubric, retention and redaction](../runbooks/m6-prompt-compaction-evaluation.md#restricted-quality-evidence)
 
 ## Pricing attribution
 
-The report emits `verified_profile_rates`, `identity_unverified`, `usage_absent`, `usage_invalid`, `service_tier_unverified`, `service_tier_not_supported`, `cache_write_pricing_unresolved` and `context_pricing_range_exceeded`. It includes all applicable unresolved conditions, recognized tier or `unrecognized`, field presence, validated cache-write counts and 30-minute/12-hour breakdowns when provided, and the profile range. Under the existing estimator, missing or null tier remains eligible for profile rates with otherwise supported terms. This supplies no billed-tier evidence. Valid usage is retained even when cost is unknown. Artifact accounting, durable trace shape and historical unresolved costs keep their original interpretation. [Accepted accounting policy](M6-B2-R01-provider-identity-and-usage-accounting-integrity.md) · [Responses reference](https://developers.openai.com/api/reference/resources/responses/methods/create)
+R01 reports whether the returned tier supports the profile-rate estimate, the estimate assumes default pricing, or pricing is unresolved. A missing or null tier can still produce the historical arithmetic estimate under otherwise eligible terms. It leaves the effective tier unknown and stops the comparison. Bounded reasons, validated token counts and cache-write details remain available. Artifact accounting, durable trace shape and historical unresolved costs keep their original interpretation. [R01 confidence policy](M6-B4-R01-restricted-evaluation-records-and-pricing-attribution-integrity.md#pricing-evidence) · [Accepted accounting policy](M6-B2-R01-provider-identity-and-usage-accounting-integrity.md)
 
 ## Expenditure
 

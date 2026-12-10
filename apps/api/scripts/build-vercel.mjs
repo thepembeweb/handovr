@@ -42,7 +42,7 @@ const {
 for (const path of Object.keys(metafile.inputs)) {
   assert.doesNotMatch(
     path.replaceAll("\\", "/"),
-    /(?:^|\/)(?:discovery\/diagnostic(?:-sse|-stream|-comparison)?\.ts|scripts\/discovery-(?:envelope|compaction|evaluation|tokenizer)\.mjs|tests\/evaluation\/|evaluations\/fixtures\/)/u,
+    /(?:^|\/)(?:discovery\/diagnostic(?:-sse|-stream|-comparison)?\.ts|scripts\/discovery-(?:envelope|compaction|evaluation|tokenizer|quality-storage)\.mjs|tests\/evaluation\/|evaluations\/fixtures\/)/u,
     "Operator diagnostics and offline fixtures belong outside Vercel bundles",
   );
 }

@@ -339,7 +339,7 @@ export function discoveryDiagnosticIdentity(
 export async function runDiscoveryDiagnostic(options: {
   apiKey: string;
   signal: AbortSignal;
-  prepare: () => AnalysisContext | Promise<AnalysisContext>;
+  prepare: (signal: AbortSignal) => AnalysisContext | Promise<AnalysisContext>;
   sourceSha?: string;
   profile?: DiscoveryProfile;
   liveArguments?: string[];
@@ -456,7 +456,7 @@ export async function runDiscoveryDiagnostic(options: {
   };
   const execute = async () => {
     if (!deadline.isActive()) return;
-    const context = await options.prepare();
+    const context = await options.prepare(deadline.signal);
     if (!deadline.isActive()) return;
     if (comparison) assertComparisonContext(context, comparison);
     const request = applyDiagnosticPrompt(

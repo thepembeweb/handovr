@@ -1,7 +1,4 @@
 import assert from "node:assert/strict";
-import { lstat, mkdir, writeFile } from "node:fs/promises";
-import { join } from "node:path";
-import { fileURLToPath } from "node:url";
 import { analyzeTurnResultSchema } from "@handovr/contracts";
 import {
   buildAnalysisContext,
@@ -18,6 +15,11 @@ import {
   diagnosticComparisonSchema,
 } from "../src/discovery/diagnostic-comparison.ts";
 import { discoveryStreamingRequestBody } from "../src/discovery/diagnostic-stream.ts";
+import { runDiscoveryDiagnostic } from "../src/discovery/diagnostic.ts";
+import {
+  qualityRecordStorage,
+  qualityStorageFailure,
+} from "./discovery-quality-storage.mjs";
 import { discoveryRequestBody } from "../src/discovery/model-adapter.ts";
 import { countLocalTokens } from "./discovery-tokenizer.mjs";
 
@@ -209,33 +211,82 @@ export function buildQualityRecord(identity, fixture, proposal, evaluated) {
   };
 }
 
-const repoRoot = fileURLToPath(new URL("../../../", import.meta.url));
-
-export async function prepareQualityDirectory(root = repoRoot) {
-  const destination = join(root, ".m6-evaluation-records");
-  try {
-    await mkdir(destination, { mode: 0o700 });
-  } catch (error) {
-    if (error?.code !== "EEXIST")
-      throw new Error("Cannot create restricted quality directory.");
-  }
-  const info = await lstat(destination);
-  if (
-    !info.isDirectory() ||
-    (process.platform !== "win32" && info.mode & 0o077)
-  )
-    throw new Error("Quality directory must be a private local directory.");
-  return destination;
-}
-
-export async function writeQualityRecord(destination, record) {
-  assert.match(record.runId, /^[a-f0-9]{8}(?:-[a-f0-9]{4}){3}-[a-f0-9]{12}$/u);
-  await writeFile(
-    join(destination, record.runId + ".json"),
-    JSON.stringify(record, null, 2) + "\n",
-    {
-      flag: "wx",
-      mode: 0o600,
+export async function runComparisonDiagnostic(
+  { retainQualityRecord, ...options },
+  storage = qualityRecordStorage(),
+) {
+  let fixture;
+  let proposal;
+  let retention;
+  const result = await runDiscoveryDiagnostic({
+    ...options,
+    async prepare(signal) {
+      if (retainQualityRecord) {
+        try {
+          await storage.prepare(signal);
+        } catch (error) {
+          retention = {
+            status: "preflight_failed",
+            ...qualityStorageFailure(error, "verification_unavailable"),
+          };
+          throw error;
+        }
+      }
+      fixture = await prepareComparisonFixture(options.comparison);
+      return fixture.context;
     },
-  );
+    observeValidatedProposal(value) {
+      proposal = value;
+    },
+  });
+  let evaluation;
+  if (fixture && proposal && !options.signal.aborted) {
+    const evaluated = await applyComparisonProposal(
+      fixture,
+      proposal,
+      result.model,
+      options.signal,
+    ).catch(() => undefined);
+    if (evaluated) {
+      if (retainQualityRecord && !options.signal.aborted) {
+        try {
+          const record = buildQualityRecord(
+            result,
+            fixture,
+            proposal,
+            evaluated,
+          );
+          await storage.write(record, options.signal);
+          retention = { status: "retained" };
+        } catch (error) {
+          retention = {
+            status: "write_failed",
+            ...qualityStorageFailure(error, "record_write_failed"),
+          };
+        }
+      }
+      evaluation = {
+        ...evaluated.metrics,
+        applicationOutcome: evaluated.application.outcome,
+        applicationReason: evaluated.application.reason,
+        questionIntent: evaluated.question?.intent ?? null,
+        qualityRecordRetained: retention?.status === "retained",
+      };
+    }
+  }
+  const ok =
+    result.outcome === "ok" &&
+    result.responseAccounting?.modelIdentity === "exact_match" &&
+    result.pricing?.confidence === "reported_compatible_rates" &&
+    evaluation &&
+    !["failure", "cancelled"].includes(evaluation.applicationOutcome) &&
+    (!retainQualityRecord || evaluation.qualityRecordRetained);
+  return {
+    exitCode: ok ? 0 : 1,
+    report: {
+      ...result,
+      ...(evaluation && { evaluation }),
+      ...(retention && { retention }),
+    },
+  };
 }

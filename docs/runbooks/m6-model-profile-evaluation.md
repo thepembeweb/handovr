@@ -4,6 +4,8 @@
 
 The M6-B4 Luna comparison uses the same profile with an operator-only prompt variant. Its comparison and restricted review have separate authorization from model release and deployment. [M6-B4 procedure](m6-prompt-compaction-evaluation.md)
 
+Use the R01 confidence field to distinguish a compatible provider-reported tier from a default-rate assumption. The comparative plan stops on assumed or unresolved confidence while retaining valid token counts and existing estimates. [Pricing evidence policy](../acceptance/M6-B4-R01-restricted-evaluation-records-and-pricing-attribution-integrity.md#pricing-evidence)
+
 Run the legacy and candidate envelopes from the worktree under review.
 
 ```powershell
