@@ -22,9 +22,17 @@ import {
   wireProposal,
 } from "../../../packages/discovery/tests/evaluation/scripted-model.ts";
 import { simulation } from "../../../packages/discovery/tests/evaluation/simulation.ts";
+import {
+  applyComparisonProposal,
+  buildQualityRecord,
+  measureComparisonEnvelope,
+  prepareComparisonFixture,
+  prepareQualityDirectory,
+  writeQualityRecord,
+} from "./discovery-evaluation.mjs";
 
 const liveArguments = process.argv.slice(2);
-const { mode, profile, observationMode } =
+const { mode, profile, observationMode, comparison, retainQualityRecord } =
   selectDiscoveryDiagnostic(liveArguments);
 let sourceSha;
 try {
@@ -66,19 +74,72 @@ if (mode === "authorized_live_provider") {
   process.once("SIGINT", interrupt);
   process.once("SIGTERM", interrupt);
   try {
+    let destination;
+    let fixture;
+    let proposal;
     const result = await runDiscoveryDiagnostic({
       apiKey: process.env.OPENAI_API_KEY ?? "",
       signal: cancellation.signal,
-      prepare: prepareSupplierContext,
+      prepare: comparison
+        ? async () => {
+            if (retainQualityRecord)
+              destination = await prepareQualityDirectory();
+            fixture = await prepareComparisonFixture(comparison);
+            return fixture.context;
+          }
+        : prepareSupplierContext,
       sourceSha,
+      comparison,
+      ...(comparison && {
+        observeValidatedProposal: (value) => {
+          proposal = value;
+        },
+      }),
       profile,
       observationMode,
       liveArguments,
     });
-    console.log(JSON.stringify(result, null, 2));
+    let evaluation;
+    if (fixture && proposal && !cancellation.signal.aborted) {
+      const evaluated = await applyComparisonProposal(
+        fixture,
+        proposal,
+        result.model,
+        cancellation.signal,
+      ).catch(() => undefined);
+      let qualityRecordRetained = false;
+      if (evaluated && destination && !cancellation.signal.aborted) {
+        try {
+          await writeQualityRecord(
+            destination,
+            buildQualityRecord(result, fixture, proposal, evaluated),
+          );
+          qualityRecordRetained = true;
+        } catch {
+          // Preserve the redacted receipt even if local quality retention fails.
+          process.exitCode = 1;
+        }
+      }
+      if (evaluated)
+        evaluation = {
+          ...evaluated.metrics,
+          applicationOutcome: evaluated.application.outcome,
+          applicationReason: evaluated.application.reason,
+          questionIntent: evaluated.question?.intent ?? null,
+          qualityRecordRetained,
+        };
+    }
+    console.log(
+      JSON.stringify({ ...result, ...(evaluation && { evaluation }) }, null, 2),
+    );
     if (
       result.outcome !== "ok" ||
-      result.responseAccounting?.modelIdentity !== "exact_match"
+      result.responseAccounting?.modelIdentity !== "exact_match" ||
+      (comparison &&
+        (!evaluation ||
+          ["failure", "cancelled"].includes(evaluation.applicationOutcome) ||
+          result.responseAccounting.pricingAttribution !== "profile_rates" ||
+          (retainQualityRecord && !evaluation.qualityRecordRetained)))
     )
       process.exitCode = 1;
   } finally {
@@ -86,7 +147,31 @@ if (mode === "authorized_live_provider") {
     process.off("SIGTERM", interrupt);
   }
 } else {
-  await dryRun();
+  if (comparison) {
+    const { context } = await prepareComparisonFixture(comparison);
+    console.log(
+      JSON.stringify(
+        {
+          ...discoveryDiagnosticIdentity(
+            sourceSha,
+            profile,
+            observationMode,
+            comparison,
+          ),
+          ...measureComparisonEnvelope(context, profile, comparison),
+          mode,
+          adapterEntries: 0,
+          transportSubmissions: 0,
+          transportEntered: false,
+          usage: { state: "not_requested" },
+        },
+        null,
+        2,
+      ),
+    );
+  } else {
+    await dryRun();
+  }
 }
 
 async function dryRun() {

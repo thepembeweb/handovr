@@ -2,6 +2,8 @@
 
 ## Offline verification
 
+The M6-B4 Luna comparison uses the same profile with an operator-only prompt variant. Its comparison and restricted review have separate authorization from model release and deployment. [M6-B4 procedure](m6-prompt-compaction-evaluation.md)
+
 Run the legacy and candidate envelopes from the worktree under review.
 
 ```powershell

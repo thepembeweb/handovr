@@ -60,3 +60,5 @@ The initial streaming probe would use one request, zero retries and a 20 s obser
 ## LA01 streaming observation
 
 First text arrived in 3.064 s, first-to-final text took 4.101 s and the valid proposal settled in 7.257 s, about 0.757 s beyond the 6.5 s production reference. Prepare a schema-preserving compactness comparison with separate budget and owner authorization. Reconcile the retained USD 0.003 probe reserve before any further provider decision. [Timing, expenditure and architecture assessment](../acceptance/M6-B3-LA01-luna-streaming-probe.md)
+
+M6-B4 prepares two pinned fixtures and four ordered requests with separate criteria for deadline feasibility and audible conversational suitability. [Prompt comparison procedure](m6-prompt-compaction-evaluation.md)

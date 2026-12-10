@@ -14,7 +14,10 @@ import {
   parseDiscoveryProposal,
   readDiscoveryProposalText,
 } from "./model-adapter.js";
-import { readOpenAiResponseAccounting } from "./openai-responses.js";
+import {
+  readOpenAiResponseAccounting,
+  type OpenAiPricingObserver,
+} from "./openai-responses.js";
 
 export const streamStageSchema = z.enum([
   "first_sse_event",
@@ -345,6 +348,7 @@ export async function observeDiscoveryStream(options: {
   isActive: () => boolean;
   submission: { at: number | null };
   observe: Observe;
+  rememberPricing?: OpenAiPricingObserver;
   rememberAccounting: (
     accounting: Accounting["accounting"],
     usage: DiscoveryUsage | undefined,
@@ -453,6 +457,7 @@ export async function observeDiscoveryStream(options: {
             stream.terminal.payload,
             options.profile,
             discoveryContextLimits.outputTokens,
+            options.rememberPricing,
           );
           if (!isActive()) return failure("cancelled");
           options.rememberAccounting(metadata.accounting, metadata.usage);
@@ -489,7 +494,7 @@ export async function observeDiscoveryStream(options: {
     });
     if (!isActive()) return failure("cancelled");
     return proposal
-      ? { ok: true as const }
+      ? { ok: true as const, value: proposal }
       : failure("invalid_output", "invalid_proposal");
   } catch (error) {
     if (!isActive()) return failure("cancelled");

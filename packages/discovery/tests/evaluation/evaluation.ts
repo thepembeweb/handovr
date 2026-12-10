@@ -1,4 +1,4 @@
-import { randomUUID } from "node:crypto";
+import { createHash, randomUUID } from "node:crypto";
 import { readFileSync } from "node:fs";
 import {
   claimTypeSchema,
@@ -142,12 +142,20 @@ const goldSchema = z
   })
   .strict();
 
-export function readGold() {
+export function readGold(expectedRevision?: string) {
   const path = new URL(
     "../../../../evaluations/fixtures/eight-scenarios.json",
     import.meta.url,
   );
-  const raw: unknown = JSON.parse(readFileSync(path, "utf8"));
+  const text = readFileSync(path, "utf8");
+  if (expectedRevision !== undefined) {
+    const hash = createHash("sha256")
+      .update(text.replaceAll("\r\n", "\n"))
+      .digest("hex");
+    if (expectedRevision !== "sha256:" + hash)
+      throw new Error("Unexpected historical gold fixture revision.");
+  }
+  const raw: unknown = JSON.parse(text);
   return goldSchema.parse(raw);
 }
 

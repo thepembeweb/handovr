@@ -2,6 +2,7 @@ import { randomUUID } from "node:crypto";
 import { parseArgs } from "node:util";
 import {
   discoveryModelProfileIdSchema,
+  type AnalyzeTurnResult,
   estimateOpenAiMicroUsd,
   legacyDiscoveryProfile,
   lunaDiscoveryProfile,
@@ -15,10 +16,17 @@ import {
   discoveryDiagnosticSchema,
   discoveryFailureSchema,
   discoveryModelStageSchema,
-  discoveryPromptVersion,
   type AnalysisContext,
 } from "@handovr/discovery/runtime";
 import { z } from "zod";
+import {
+  applyDiagnosticPrompt,
+  assertComparisonContext,
+  comparisonFixtureRevision,
+  diagnosticComparisonSchema,
+  diagnosticPromptVersion,
+  type DiagnosticComparison,
+} from "./diagnostic-comparison.js";
 import { streamingLimits } from "./diagnostic-sse.js";
 import {
   discoveryStreamingRequestBody,
@@ -28,6 +36,10 @@ import {
   streamStageSchema,
 } from "./diagnostic-stream.js";
 import { discoveryRequestBody, openAiDiscoveryModel } from "./model-adapter.js";
+import {
+  openAiPricingEvidenceSchema,
+  type OpenAiPricingObserver,
+} from "./openai-responses.js";
 
 export const diagnosticDeadlineMs = 20_000;
 export const diagnosticScenario = "complete-process";
@@ -121,6 +133,7 @@ export const discoveryDiagnosticMeasurementsSchema = z
     providerCompleted: z.boolean().nullable(),
     proposalSchemaValid: z.boolean().nullable(),
     responseAccounting: openAiResponseAccountingSchema.nullable(),
+    pricing: openAiPricingEvidenceSchema.nullable().optional(),
     streaming: z
       .object({
         providerStatus: streamProviderStatusSchema.nullable(),
@@ -171,6 +184,10 @@ const diagnosticOptions = {
   "dry-run": { type: "boolean" },
   profile: { type: "string" },
   stream: { type: "boolean" },
+  prompt: { type: "string" },
+  scenario: { type: "string" },
+  turn: { type: "string" },
+  "retain-quality-record": { type: "boolean" },
   "execute-live": { type: "boolean" },
   "confirm-owner-approval": { type: "boolean" },
   "confirm-usage-reconciled": { type: "boolean" },
@@ -214,8 +231,35 @@ export function selectDiscoveryDiagnostic(args: string[]) {
     values["confirm-usage-reconciled"] ||
     values["remaining-usd"] !== undefined ||
     values["verified-estimate-usd"] !== undefined;
+  const explicitComparison = [values.prompt, values.scenario, values.turn].some(
+    (value) => value !== undefined,
+  );
+  let comparison: DiagnosticComparison | undefined;
+  if (explicitComparison) {
+    const checked = diagnosticComparisonSchema.safeParse({
+      prompt: values.prompt,
+      scenario: values.scenario,
+      turn: values.turn === "1" ? 1 : undefined,
+    });
+    if (!checked.success || observationMode !== "streaming")
+      throw new Error(
+        "Comparison requires streaming Luna, an approved prompt and fixture, and turn 1.",
+      );
+    comparison = checked.data;
+  }
+  const retainQualityRecord = values["retain-quality-record"] === true;
+  if (retainQualityRecord && (!comparison || !values["execute-live"]))
+    throw new Error(
+      "Quality retention requires an authorized live comparison.",
+    );
+  const evaluation = { comparison, retainQualityRecord };
   if (!values["execute-live"] && !requestedPreflight)
-    return { mode: "offline_dry_run", profile, observationMode } as const;
+    return {
+      mode: "offline_dry_run",
+      profile,
+      observationMode,
+      ...evaluation,
+    } as const;
   const plan = diagnosticCostPlan(
     resolveOpenAiProfile("discovery", profile),
     observationMode,
@@ -246,6 +290,7 @@ export function selectDiscoveryDiagnostic(args: string[]) {
     mode: "authorized_live_provider",
     profile,
     observationMode,
+    ...evaluation,
   } as const;
 }
 
@@ -258,6 +303,7 @@ export function discoveryDiagnosticIdentity(
   sourceSha?: string,
   profileId: DiscoveryProfile = legacyDiscoveryProfile,
   observationMode: ObservationMode = "non_streaming",
+  comparison?: DiagnosticComparison,
 ) {
   const profile = resolveOpenAiProfile("discovery", profileId);
   return {
@@ -270,8 +316,12 @@ export function discoveryDiagnosticIdentity(
     modelProfileId: profile.id,
     requestedProfileId: profile.id,
     modelProfileVersion: profile.version,
-    promptVersion: discoveryPromptVersion,
-    scenario: diagnosticScenario,
+    promptVersion: diagnosticPromptVersion(comparison),
+    scenario: comparison?.scenario ?? diagnosticScenario,
+    ...(comparison && {
+      turn: comparison.turn,
+      fixtureRevision: comparisonFixtureRevision,
+    }),
     deadlineMs: diagnosticDeadlineMs,
     maximumRequests: 1,
     retryCount: 0,
@@ -294,6 +344,8 @@ export async function runDiscoveryDiagnostic(options: {
   profile?: DiscoveryProfile;
   liveArguments?: string[];
   observationMode?: ObservationMode;
+  comparison?: DiagnosticComparison | undefined;
+  observeValidatedProposal?: (proposal: AnalyzeTurnResult) => void;
   transport?: typeof fetch | undefined;
 }) {
   const startedAt = performance.now();
@@ -302,12 +354,19 @@ export async function runDiscoveryDiagnostic(options: {
     options.observationMode ?? "non_streaming",
   );
   const streaming = observationMode === "streaming";
+  const comparison =
+    options.comparison && diagnosticComparisonSchema.parse(options.comparison);
+  if (comparison && !streaming)
+    throw new Error("Comparison requires streaming Luna.");
+  if (options.observeValidatedProposal && !comparison)
+    throw new Error("Proposal observation requires an explicit comparison.");
   if (streaming && profile !== lunaDiscoveryProfile)
     throw new Error("Streaming requires the Luna discovery profile.");
   const identity = discoveryDiagnosticIdentity(
     options.sourceSha,
     profile,
     observationMode,
+    comparison,
   );
   if (options.transport === undefined) {
     const selection = selectDiscoveryDiagnostic(options.liveArguments ?? []);
@@ -317,6 +376,9 @@ export async function runDiscoveryDiagnostic(options: {
       selection.mode !== "authorized_live_provider" ||
       selection.profile !== profile ||
       selection.observationMode !== observationMode ||
+      selection.comparison?.prompt !== comparison?.prompt ||
+      selection.comparison?.scenario !== comparison?.scenario ||
+      selection.comparison?.turn !== comparison?.turn ||
       identity.sourceSha === null
     )
       throw new Error(
@@ -342,15 +404,21 @@ export async function runDiscoveryDiagnostic(options: {
   const mode = options.transport
     ? "scripted_transport"
     : "authorized_live_provider";
+  let collecting = true;
+  let pricing: z.input<typeof openAiPricingEvidenceSchema> | undefined;
+  const rememberPricing: OpenAiPricingObserver = (evidence) => {
+    if (collecting && deadline.isActive()) pricing = evidence;
+  };
   const model = openAiDiscoveryModel(
     { apiKey: options.apiKey, profile },
     options.transport,
+    rememberPricing,
   );
   const observations: z.infer<typeof observationSchema>[] = [];
-  let collecting = true;
   let adapterEntries = 0;
   const streamSubmission = { at: null as number | null };
   let requestBytes: number | null = null;
+  let promptBytes: number | null = null;
   let lastStage: z.infer<typeof stageSchema> | null = null;
   let httpStatus: number | null = null;
   let failure = "preparation_failure";
@@ -390,7 +458,13 @@ export async function runDiscoveryDiagnostic(options: {
     if (!deadline.isActive()) return;
     const context = await options.prepare();
     if (!deadline.isActive()) return;
-    const request = discoveryRequestBody(context, profile);
+    if (comparison) assertComparisonContext(context, comparison);
+    const request = applyDiagnosticPrompt(
+      discoveryRequestBody(context, profile),
+      comparison,
+    );
+    const { instructions } = JSON.parse(request) as { instructions: string };
+    promptBytes = Buffer.byteLength(instructions, "utf8");
     const body = streaming ? discoveryStreamingRequestBody(request) : request;
     requestBytes = Buffer.byteLength(body, "utf8");
     if (!deadline.isActive()) return;
@@ -409,6 +483,7 @@ export async function runDiscoveryDiagnostic(options: {
         isActive: deadline.isActive,
         submission: streamSubmission,
         observe: recordStream,
+        rememberPricing,
         rememberAccounting: (accounting, usage) => {
           if (!collecting || deadline.signal.aborted) return;
           finalAccounting = accounting;
@@ -517,6 +592,7 @@ export async function runDiscoveryDiagnostic(options: {
             ? true
             : null,
     responseAccounting: finalAccounting ?? null,
+    ...(pricing && { pricing }),
     ...(streaming && {
       streaming: {
         providerStatus:
@@ -572,5 +648,12 @@ export async function runDiscoveryDiagnostic(options: {
         },
     observations,
   });
-  return { ...identity, ...measurements };
+  if (comparison && result?.ok && outcome === "ok") {
+    try {
+      options.observeValidatedProposal?.(result.value);
+    } catch {
+      // A local quality observation cannot change the provider receipt.
+    }
+  }
+  return { ...identity, ...measurements, promptBytes };
 }
