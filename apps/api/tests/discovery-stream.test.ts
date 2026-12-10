@@ -3,9 +3,14 @@ import { fileURLToPath } from "node:url";
 import {
   analyzeTurnResultSchema,
   lunaDiscoveryProfile,
+  resolveOpenAiProfile,
 } from "@handovr/contracts";
 import { businessProcessDiscoveryProfile } from "@handovr/discovery";
-import type { AnalysisContext } from "@handovr/discovery/runtime";
+import {
+  createDiscoveryModelDeadline,
+  discoveryAbort,
+  type AnalysisContext,
+} from "@handovr/discovery/runtime";
 import { afterEach, describe, expect, it, vi } from "vitest";
 import {
   diagnosticDeadlineMs,
@@ -14,6 +19,7 @@ import {
   selectDiscoveryDiagnostic,
 } from "../src/discovery/diagnostic.js";
 import { streamingLimits } from "../src/discovery/diagnostic-sse.js";
+import { observeDiscoveryStream } from "../src/discovery/diagnostic-stream.js";
 import {
   discoveryRequestBody,
   maxDiscoveryProposalBytes,
@@ -812,6 +818,244 @@ describe("terminal authority and accounting", () => {
   });
 });
 
+describe("terminal application-event boundary", () => {
+  const next = event("response.future", 13, {
+    model: "private fixture identity",
+    delta: "Private trailing text",
+    usage: { input_tokens: 999, output_tokens: 100 },
+  });
+  const marker = "data: [DONE]\n\n";
+  it.each([
+    ["completed, same chunk", "completed", [terminal() + next]],
+    ["completed, separate chunks", "completed", [terminal(), next]],
+    [
+      "failed, fragmented",
+      "failed",
+      [
+        terminal({}, "failed").slice(0, -1),
+        "\n" + next.slice(0, 31),
+        next.slice(31),
+      ],
+    ],
+    [
+      "incomplete, separate chunks",
+      "incomplete",
+      [terminal({}, "incomplete"), next],
+    ],
+  ] as const)(
+    "rejects unknown application data after %s and keeps the original receipt",
+    async (_label, status, parts) => {
+      const cancel = vi.fn();
+      const transport = vi
+        .fn<typeof fetch>()
+        .mockResolvedValue(response([...parts], true, cancel));
+      const result = await run(transport);
+      expect(result).toMatchObject({
+        outcome: "invalid_output",
+        diagnostic: "stream_after_terminal",
+        httpStatus: 200,
+        responseConfirmed: true,
+        providerCompleted: status === "completed",
+        proposalSchemaValid: null,
+        responseValidity: "unknown",
+        transportSubmissions: 1,
+        retryCount: 0,
+        streaming: { providerStatus: status, streamClosed: null },
+        responseAccounting: {
+          returnedModelId: "gpt-6-luna",
+          modelIdentity: "exact_match",
+          usageReceipt: "valid",
+          pricingAttribution: "profile_rates",
+        },
+        usage: {
+          state: "known",
+          inputTokens: 10,
+          outputTokens: 3,
+          cachedInputTokens: 2,
+          reasoningTokens: 1,
+        },
+      });
+      expect(
+        result.observations.filter(
+          ({ event }) => event === "terminal_response",
+        ),
+      ).toHaveLength(1);
+      expect(
+        result.observations.some(
+          ({ event }) => event === "proposal_schema_checked",
+        ),
+      ).toBe(false);
+      expect(JSON.stringify(result)).not.toContain("Private trailing text");
+      expect(cancel).toHaveBeenCalledOnce();
+      expect(transport).toHaveBeenCalledOnce();
+    },
+  );
+
+  it.each([
+    ["metadata", progress],
+    [
+      "reasoning",
+      event("response.reasoning_summary_text.delta", 13, {
+        item_id: "rs_test",
+        output_index: 0,
+        summary_index: 0,
+        delta: "Private trailing reasoning",
+      }),
+    ],
+    [
+      "provider error",
+      event("error", 13, {
+        code: "server_error",
+        message: "Private trailing error",
+        param: null,
+      }),
+    ],
+    [
+      "output item",
+      event("response.output_item.done", 13, {
+        output_index: 1,
+        item: message,
+      }),
+    ],
+  ] as const)(
+    "rejects trailing %s at the same boundary, regardless of sequence",
+    async (_label, trailing) => {
+      expect(await scripted([terminal(), trailing])).toMatchObject({
+        diagnostic: "stream_after_terminal",
+        providerCompleted: true,
+        proposalSchemaValid: null,
+      });
+    },
+  );
+
+  it.each([
+    ["completed", "completed"],
+    ["failed", "failed"],
+    ["incomplete", "incomplete"],
+    ["completed", "failed"],
+    ["failed", "completed"],
+    ["incomplete", "completed"],
+  ] as const)(
+    "keeps terminal %s authoritative after trailing terminal %s",
+    async (first, second) => {
+      const later = terminal(
+        {
+          model: "gpt-4.1-mini-2025-04-14",
+          usage: { input_tokens: 99, output_tokens: 2 },
+        },
+        second,
+        13,
+      );
+      const result = await scripted([
+        terminal({ service_tier: "priority" }, first) + later,
+      ]);
+      expect(result).toMatchObject({
+        outcome: "invalid_output",
+        diagnostic: "stream_after_terminal",
+        proposalSchemaValid: null,
+        streaming: { providerStatus: first },
+        responseAccounting: {
+          returnedModelId: "gpt-6-luna",
+          usageReceipt: "valid",
+          pricingAttribution: "unresolved",
+        },
+        usage: { inputTokens: 10, outputTokens: 3 },
+      });
+      expect(result.usage).not.toHaveProperty("estimatedMicroUsd");
+      expect(
+        result.observations.filter(
+          ({ event }) => event === "terminal_response",
+        ),
+      ).toHaveLength(1);
+    },
+  );
+
+  it.each([
+    ["clean EOF", ""],
+    ["non-dispatched comments", ": keep-alive\r\n\r\n"],
+    ["optional marker with comments", ": before\n\n" + marker + ": after\n\n"],
+  ] as const)(
+    "accepts %s after one completed terminal",
+    async (_label, framing) => {
+      expect(await scripted([terminal(), framing])).toMatchObject({
+        outcome: "ok",
+        providerCompleted: true,
+        proposalSchemaValid: true,
+        streaming: { providerStatus: "completed", streamClosed: true },
+      });
+    },
+  );
+
+  it.each([
+    ["premature marker", [marker, terminal()], "stream_framing"],
+    [
+      "misnamed marker",
+      [terminal(), "event: response.future\n" + marker],
+      "stream_framing",
+    ],
+    [
+      "repeated marker",
+      [terminal() + marker + marker],
+      "stream_after_terminal",
+    ],
+    [
+      "application event after marker",
+      [terminal() + marker, next],
+      "stream_after_terminal",
+    ],
+  ] as const)("rejects %s", async (_label, parts, diagnostic) => {
+    expect(await scripted([...parts])).toMatchObject({
+      outcome: "invalid_output",
+      diagnostic,
+      proposalSchemaValid: null,
+    });
+  });
+
+  it("keeps a terminal provider error bounded even with a completed response queued", async () => {
+    const error = event("error", 0, {
+      code: "server_error",
+      message: "Private provider error",
+      param: null,
+    });
+    const cancel = vi.fn();
+    const result = await run(async () =>
+      response([error + terminal()], true, cancel),
+    );
+    expect(result).toMatchObject({
+      outcome: "provider_unavailable",
+      diagnostic: "stream_provider_error",
+      proposalSchemaValid: null,
+      streaming: { providerStatus: "error", streamClosed: null },
+      usage: { state: "unknown" },
+    });
+    expect(JSON.stringify(result)).not.toContain("Private provider error");
+    expect(cancel).toHaveBeenCalledOnce();
+  });
+
+  it("ignores additive pre-terminal fields and still rejects an invalid terminal proposal", async () => {
+    const future = event("response.future", 0, {
+      type_hint: "function_call",
+      delta: proposal,
+      usage: receipt,
+    });
+    const result = await scripted([
+      future,
+      terminal({
+        output: [
+          { ...message, content: [{ type: "output_text", text: "{}" }] },
+        ],
+      }),
+    ]);
+    expect(result).toMatchObject({
+      outcome: "invalid_output",
+      diagnostic: "invalid_proposal",
+      proposalSchemaValid: false,
+      providerCompleted: true,
+      usage: { inputTokens: 10 },
+    });
+  });
+});
+
 function deferred<T>() {
   let resolve!: (value: T) => void;
   const promise = new Promise<T>((done) => {
@@ -855,10 +1099,200 @@ describe("standalone streaming deadline", () => {
     });
     expect(result).toMatchObject({
       outcome: "timeout",
+      diagnostic: "model_deadline",
       adapterEntries: 1,
+      lastStage: "adapter_entered",
       transportSubmissions: 0,
+      transportEntered: false,
+      responseConfirmed: false,
+      usage: { state: "unknown" },
+      retryCount: 0,
     });
+    expect(
+      result.observations.some(({ event }) => event === "http_submitted"),
+    ).toBe(false);
     expect(transport).not.toHaveBeenCalled();
+  });
+
+  it.each(["deadline", "cancellation"] as const)(
+    "fences submission when %s occurs while preparing context",
+    async (stop) => {
+      const clock = vi.spyOn(performance, "now").mockReturnValue(0);
+      const controller = new AbortController();
+      const transport = vi.fn<typeof fetch>();
+      const result = await run(transport, {
+        signal: controller.signal,
+        prepare() {
+          if (stop === "deadline") clock.mockReturnValue(diagnosticDeadlineMs);
+          else controller.abort();
+          return context;
+        },
+      });
+      expect(result).toMatchObject({
+        outcome: stop === "deadline" ? "timeout" : "cancelled",
+        diagnostic:
+          stop === "deadline" ? "model_deadline" : "external_cancellation",
+        adapterEntries: 0,
+        transportSubmissions: 0,
+        transportEntered: false,
+        responseConfirmed: false,
+        usage: { state: "unknown" },
+        retryCount: 0,
+      });
+      expect(
+        result.observations.some(({ event }) => event === "http_submitted"),
+      ).toBe(false);
+      expect(transport).not.toHaveBeenCalled();
+    },
+  );
+
+  it.each(["deadline", "cancellation"] as const)(
+    "fences submission when %s occurs during the adapter-entry observation",
+    async (stop) => {
+      const clock = vi.spyOn(performance, "now").mockReturnValue(0);
+      const controller = new AbortController();
+      const observations =
+        discoveryDiagnosticMeasurementsSchema.shape.observations.element;
+      const parse = observations.safeParse.bind(observations);
+      vi.spyOn(observations, "safeParse").mockImplementation((input) => {
+        const parsed = parse(input);
+        if (parsed.success && parsed.data.event === "adapter_entered") {
+          if (stop === "deadline") clock.mockReturnValue(diagnosticDeadlineMs);
+          else controller.abort();
+        }
+        return parsed;
+      });
+      const transport = vi.fn<typeof fetch>();
+      const result = await run(transport, { signal: controller.signal });
+      expect(result).toMatchObject({
+        outcome: stop === "deadline" ? "timeout" : "cancelled",
+        diagnostic:
+          stop === "deadline" ? "model_deadline" : "external_cancellation",
+        adapterEntries: 1,
+        lastStage: "adapter_entered",
+        transportSubmissions: 0,
+        transportEntered: false,
+        responseConfirmed: false,
+        usage: { state: "unknown" },
+        retryCount: 0,
+      });
+      expect(
+        result.observations.some(({ event }) => event === "http_submitted"),
+      ).toBe(false);
+      expect(transport).not.toHaveBeenCalled();
+    },
+  );
+
+  it.each(["deadline", "cancellation"] as const)(
+    "enters transport before its observation can trigger %s",
+    async (stop) => {
+      const clock = vi.spyOn(performance, "now").mockReturnValue(1);
+      const controller = new AbortController();
+      const deadline = createDiscoveryModelDeadline(
+        controller.signal,
+        diagnosticDeadlineMs,
+        discoveryAbort.model_deadline,
+        0,
+      );
+      const submission = { at: null as number | null };
+      const entry = vi.fn(() => ({
+        now: performance.now(),
+        aborted: deadline.signal.aborted,
+      }));
+      const transport = vi.fn<typeof fetch>(async () => {
+        entry();
+        return response(frames);
+      });
+      const observed = vi.fn();
+      try {
+        const result = await observeDiscoveryStream({
+          apiKey: "synthetic-private-key",
+          profile: resolveOpenAiProfile("discovery", lunaDiscoveryProfile),
+          body: "{}",
+          signal: deadline.signal,
+          transport,
+          isActive: deadline.isActive,
+          submission,
+          observe(stage, _details, observedAt) {
+            if (stage !== "http_submitted") return;
+            observed(transport.mock.calls.length, observedAt);
+            if (stop === "deadline")
+              clock.mockReturnValue(diagnosticDeadlineMs);
+            else controller.abort();
+          },
+          rememberAccounting: vi.fn(),
+        });
+        expect(result).toMatchObject({ ok: false, category: "cancelled" });
+        expect(entry).toHaveReturnedWith({ now: 1, aborted: false });
+        expect(observed.mock.calls).toEqual([[1, 1]]);
+        expect(submission.at).toBe(1);
+        expect(transport).toHaveBeenCalledOnce();
+      } finally {
+        deadline.close();
+      }
+    },
+  );
+
+  it.each(["synchronous exception", "asynchronous rejection"] as const)(
+    "counts one actual transport entry on %s and preserves unknown usage",
+    async (kind) => {
+      const clock = vi.spyOn(performance, "now").mockReturnValue(10);
+      const transport = vi.fn<typeof fetch>(() => {
+        clock.mockReturnValue(35);
+        const failure = new Error("Private transport failure");
+        if (kind === "synchronous exception") throw failure;
+        return Promise.reject(failure);
+      });
+      const result = await run(transport);
+      expect(result).toMatchObject({
+        outcome: "provider_unavailable",
+        diagnostic: "transport_failure",
+        adapterEntries: 1,
+        transportSubmissions: 1,
+        transportEntered: true,
+        responseConfirmed: false,
+        httpStatus: null,
+        providerCompleted: null,
+        retryCount: 0,
+        usage: { state: "unknown" },
+        durationsMs: { submissionToHeaders: null },
+      });
+      expect(
+        result.observations.filter(({ event }) => event === "http_submitted"),
+      ).toEqual([{ event: "http_submitted", elapsedMs: 0 }]);
+      expect(transport).toHaveBeenCalledOnce();
+      expect(JSON.stringify(result)).not.toContain("Private transport failure");
+    },
+  );
+
+  it("counts actual entry and keeps header timing when submission observation fails", async () => {
+    const clock = vi.spyOn(performance, "now").mockReturnValue(20);
+    const observations =
+      discoveryDiagnosticMeasurementsSchema.shape.observations.element;
+    const parse = observations.safeParse.bind(observations);
+    vi.spyOn(observations, "safeParse").mockImplementation((input) => {
+      const parsed = parse(input);
+      if (parsed.success && parsed.data.event === "http_submitted")
+        throw new Error("Private observation failure");
+      return parsed;
+    });
+    const transport = vi.fn<typeof fetch>(async () => {
+      clock.mockReturnValue(47);
+      return response(frames);
+    });
+    const result = await run(transport);
+    expect(result).toMatchObject({
+      outcome: "ok",
+      transportSubmissions: 1,
+      transportEntered: true,
+      responseConfirmed: true,
+      durationsMs: { submissionToHeaders: 27 },
+      retryCount: 0,
+    });
+    expect(
+      result.observations.some(({ event }) => event === "http_submitted"),
+    ).toBe(false);
+    expect(transport).toHaveBeenCalledOnce();
   });
 
   it("bounds headers that ignore the signal and cancels a late body", async () => {

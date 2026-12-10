@@ -222,6 +222,9 @@ class ResponsesStream {
       this.endMarker = true;
       return;
     }
+    // Transport framing may finish after a terminal response. Application
+    // events, including additive types, may only precede that boundary.
+    if (this.terminal) reject("stream_after_terminal");
     const observedAt = performance.now();
     const event = readEvent(name, data);
     if (event.sequence_number <= this.sequence) reject("stream_event");
@@ -230,12 +233,10 @@ class ResponsesStream {
     switch (event.type) {
       case "response.created":
       case "response.in_progress":
-        if (this.terminal) reject("stream_after_terminal");
         this.intermediate(event);
         break;
       case "response.output_item.added":
       case "response.output_item.done": {
-        if (this.terminal) reject("stream_after_terminal");
         const { output_index, item } = read(itemEventSchema, event);
         const existing = this.items.get(output_index);
         if (
@@ -249,7 +250,6 @@ class ResponsesStream {
         break;
       }
       case "response.output_text.delta": {
-        if (this.terminal) reject("stream_after_terminal");
         if (this.doneText !== undefined) reject("stream_inconsistent_output");
         const delta = read(deltaSchema, event);
         this.associateText(delta);
@@ -260,7 +260,6 @@ class ResponsesStream {
         break;
       }
       case "response.output_text.done": {
-        if (this.terminal) reject("stream_after_terminal");
         const done = read(textDoneSchema, event);
         this.associateText(done);
         if (Buffer.byteLength(done.text) > maxDiscoveryProposalBytes)
@@ -277,14 +276,12 @@ class ResponsesStream {
       }
       case "response.refusal.delta":
       case "response.refusal.done":
-        if (this.terminal) reject("stream_after_terminal");
         read(locationSchema, event);
         this.refused = true;
         break;
       case "response.completed":
       case "response.failed":
       case "response.incomplete": {
-        if (this.terminal) reject("stream_after_terminal");
         const status =
           event.type === "response.completed"
             ? "completed"
@@ -295,7 +292,6 @@ class ResponsesStream {
         break;
       }
       case "error":
-        if (this.terminal) reject("stream_after_terminal");
         this.terminal = { status: "error" };
         this.observe(
           "terminal_response",
@@ -347,13 +343,21 @@ export async function observeDiscoveryStream(options: {
   signal: AbortSignal;
   transport: typeof fetch;
   isActive: () => boolean;
+  submission: { at: number | null };
   observe: Observe;
   rememberAccounting: (
     accounting: Accounting["accounting"],
     usage: DiscoveryUsage | undefined,
   ) => void;
 }) {
-  const { signal, isActive, observe } = options;
+  const { signal, isActive, submission, transport } = options;
+  const observe: Observe = (...args) => {
+    try {
+      options.observe(...args);
+    } catch {
+      // Supplementary diagnostics cannot settle or re-enter the transport.
+    }
+  };
   const failure = (
     category:
       | "invalid_output"
@@ -383,12 +387,17 @@ export async function observeDiscoveryStream(options: {
   let closed = false;
   const cancel = () => void reader?.cancel().catch(() => undefined);
   try {
+    let pending: ReturnType<typeof transport>;
+    const submittedAt = performance.now();
     if (!isActive()) return failure("cancelled");
-    observe("http_submitted");
-    const response = await options.transport(
-      "https://api.openai.com/v1/responses",
-      request,
-    );
+    try {
+      pending = transport("https://api.openai.com/v1/responses", request);
+    } finally {
+      // A synchronous exception still follows actual local transport entry.
+      submission.at = submittedAt;
+      observe("http_submitted", undefined, submittedAt);
+    }
+    const response = await pending;
     if (!isActive()) {
       void response.body?.cancel().catch(() => undefined);
       return failure("cancelled");

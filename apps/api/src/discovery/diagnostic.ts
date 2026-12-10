@@ -349,6 +349,7 @@ export async function runDiscoveryDiagnostic(options: {
   const observations: z.infer<typeof observationSchema>[] = [];
   let collecting = true;
   let adapterEntries = 0;
+  const streamSubmission = { at: null as number | null };
   let requestBytes: number | null = null;
   let lastStage: z.infer<typeof stageSchema> | null = null;
   let httpStatus: number | null = null;
@@ -363,17 +364,22 @@ export async function runDiscoveryDiagnostic(options: {
   const record = (event: z.input<typeof observationSchema>) => {
     if (
       !collecting ||
-      deadline.signal.aborted ||
+      (deadline.signal.aborted &&
+        !(streaming && event.event === "http_submitted")) ||
       observations.length >= (streaming ? streamingLimits.observations - 1 : 9)
     )
       return;
-    const checked = observationSchema.safeParse(event);
-    if (!checked.success) return;
-    observations.push(checked.data);
-    if (checked.data.event !== "model_diagnostic")
-      lastStage = checked.data.event;
-    if (checked.data.httpStatus !== undefined)
-      httpStatus = checked.data.httpStatus;
+    try {
+      const checked = observationSchema.safeParse(event);
+      if (!checked.success) return;
+      observations.push(checked.data);
+      if (checked.data.event !== "model_diagnostic")
+        lastStage = checked.data.event;
+      if (checked.data.httpStatus !== undefined)
+        httpStatus = checked.data.httpStatus;
+    } catch {
+      // Observation failures cannot change the result or submission count.
+    }
   };
   const recordStream: Parameters<
     typeof observeDiscoveryStream
@@ -401,6 +407,7 @@ export async function runDiscoveryDiagnostic(options: {
         signal: deadline.signal,
         transport: options.transport ?? fetch,
         isActive: deadline.isActive,
+        submission: streamSubmission,
         observe: recordStream,
         rememberAccounting: (accounting, usage) => {
           if (!collecting || deadline.signal.aborted) return;
@@ -453,13 +460,16 @@ export async function runDiscoveryDiagnostic(options: {
         ? reported
         : "unknown";
   const duration = (from: string, to: string) => {
-    const start = observations.find(({ event }) => event === from)?.elapsedMs;
+    const start =
+      streaming && from === "http_submitted" && streamSubmission.at !== null
+        ? streamSubmission.at - startedAt
+        : observations.find(({ event }) => event === from)?.elapsedMs;
     const end = observations.find(({ event }) => event === to)?.elapsedMs;
     return start === undefined || end === undefined ? null : end - start;
   };
-  const transportSubmissions = observations.filter(
-    ({ event }) => event === "http_submitted",
-  ).length;
+  const transportSubmissions = streaming
+    ? Number(streamSubmission.at !== null)
+    : observations.filter(({ event }) => event === "http_submitted").length;
   const observation = (event: z.infer<typeof stageSchema>) =>
     observations.find((item) => item.event === event);
   if (result && "accounting" in result) finalAccounting = result.accounting;
