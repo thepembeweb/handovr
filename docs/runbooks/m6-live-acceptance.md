@@ -40,3 +40,7 @@ Review the scoped run 3 decision and the deterministic timing results. If the ow
 Use the accepted LA01 result as the baseline for replacement-model screening. Reconcile the ledger before any paid operation and require separate approvals for model screening, artifact quality and the deployed two-call window. [Model-profile evaluation](m6-model-profile-evaluation.md)
 
 The standalone diagnostic returned a valid proposal after 15.028 s, with most of the elapsed time before response headers. The measurement exceeded the production 6.5 s reference. Review the timing and resolve the pending charge before requesting another paid operation. The proposed repeat requires its own approval. [LA01 evidence](../acceptance/M6-B-LA01-openai-discovery-diagnostic.md)
+
+## M6-B2-LA01 follow-up
+
+Use the Luna screening timing in the next latency decision. The request completed in 11.768 seconds, beyond the production discovery reference. Its exact model and strict proposal passed for the synthetic fixture. Keep the deployed two-call window gated on the latency decision and its separate approval. [Screening evidence](../acceptance/M6-B2-LA01-luna-discovery-screening.md)
