@@ -56,3 +56,7 @@ Existing financial gates and classified receipts continue to apply. Keep unresol
 ### M6-E release and submission preparation
 
 M6-E is the offline release-preparation package within **M6 Integrated QA & submission**, following the merged M6-D-R01 caller-stop remediation. It consolidates the release gates and produces the public documentation, audit, judge, demonstration and submission drafts. The accepted scope excludes live or paid acceptance, model promotion, deployment, publication and submission. The existing M6 acceptance gates and Phase 2 accounting deferral remain in force. [M6-E preparation report](../docs/acceptance/M6-E-release-submission-preparation.md)
+
+### Proposed M6-F release decision and public candidate preparation
+
+M6-F follows accepted M6-E within **M6 Integrated QA & submission**. It prepares owner decisions, package hygiene and a locally verified source export. The proposed M6-F-LA01 owner checkpoint precedes financial reconciliation and separately authorized discovery and artifact evaluations. Approved profiles and human results precede an authorized acceptance target and controlled live testing. Release deployment, judge access, demo recording, licensed source publication, submission and freeze each require their own evidence and approval. The Phase 2 accounting deferral and existing acceptance requirements stay in force. [M6-F preparation report](../docs/acceptance/M6-F-release-decision-public-candidate.md)

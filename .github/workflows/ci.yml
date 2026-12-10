@@ -62,7 +62,11 @@ jobs:
       - run: pnpm --filter @handovr/api discovery:quality-manifest
       - run: pnpm --silent artifacts:evaluate
       - run: pnpm build
-      - run: pnpm --filter @handovr/api voice:vercel
+      - name: Package Studio after refreshing compiler metadata
+        run: |
+          pnpm --filter @handovr/web typecheck
+          test -f apps/web/dist/tsconfig.tsbuildinfo
+          pnpm --filter @handovr/api voice:vercel
       - run: pnpm --filter @handovr/api voice:vercel --voice-only
       - run: node apps/api/scripts/smoke-vercel.mjs --voice-only
       - name: Exercise packaged durable discovery and generation
