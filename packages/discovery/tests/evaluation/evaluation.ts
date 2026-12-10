@@ -13,6 +13,7 @@ import {
   discoveryPromptVersion,
   questionHistoryEntries,
   unknownAnswer,
+  type DiscoveryAnalysisModel,
   type DiscoveryQuestion,
   type QuestionAnswerLink,
   type QuestionContext,
@@ -164,7 +165,12 @@ type ActualOutcome =
   | DiscoveryOutcome
   | { kind: "admission_rejected"; reason: string };
 
-export async function runScenario(scenario: Scenario) {
+export async function runScenario(
+  scenario: Scenario,
+  wrapModel: (model: DiscoveryAnalysisModel) => DiscoveryAnalysisModel = (
+    model,
+  ) => model,
+) {
   const consent = !scenario.security.includes("reject_preconsent");
   const sim = simulation(scenario.id, scenario.objective, consent);
   let invocations = 0;
@@ -176,9 +182,11 @@ export async function runScenario(scenario: Scenario) {
           applyTurnChanges: async () => ({ ok: false, code: scenario.fault! }),
         }
       : sim.repo,
-    model: scriptedModel(scenario.id, () => {
-      invocations++;
-    }),
+    model: wrapModel(
+      scriptedModel(scenario.id, () => {
+        invocations++;
+      }),
+    ),
     now: sim.now,
     generateId: sim.generateId,
     observe: (event) => {

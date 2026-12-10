@@ -13,6 +13,7 @@
     "voice:operator": "node --env-file-if-exists=../../.env --import tsx src/voice/operators.ts",
     "voice:vercel": "node --import tsx scripts/build-vercel.mjs",
     "discovery:envelope": "node --import tsx scripts/discovery-envelope.mjs",
+    "discovery:compaction": "node --import tsx scripts/discovery-compaction.mjs",
     "model:readiness": "node --import tsx scripts/model-readiness.mjs",
     "artifacts:evaluate": "node --import tsx tests/artifact-evaluation-cli.ts",
     "studio:provision": "node --env-file-if-exists=../../.env --import tsx src/studio/provision.ts",

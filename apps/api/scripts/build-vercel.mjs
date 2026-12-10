@@ -23,11 +23,13 @@ const voiceOnlyGuard = voiceOnly
 
 const {
   outputFiles: [bundle],
+  metafile,
 } = await build({
   absWorkingDir: root,
   entryPoints: ["apps/api/src/vercel.ts"],
   bundle: true,
   write: false,
+  metafile: true,
   platform: "node",
   target: "node22",
   format: "esm",
@@ -37,6 +39,13 @@ const {
       voiceOnlyGuard,
   },
 });
+for (const path of Object.keys(metafile.inputs)) {
+  assert.doesNotMatch(
+    path.replaceAll("\\", "/"),
+    /(?:^|\/)(?:discovery\/diagnostic(?:-sse|-stream)?\.ts|scripts\/discovery-(?:envelope|compaction)\.mjs|tests\/evaluation\/)/u,
+    "Operator diagnostics and offline fixtures belong outside Vercel bundles",
+  );
+}
 const voice = [
   "inbound",
   "admission",

@@ -51,6 +51,8 @@ jobs:
       - run: pnpm --silent discovery:evaluate
       - run: pnpm --filter @handovr/api discovery:envelope
       - run: pnpm --filter @handovr/api discovery:envelope --profile openai-6-luna-discovery-v1
+      - run: pnpm --filter @handovr/api discovery:envelope --profile openai-6-luna-discovery-v1 --stream
+      - run: pnpm --filter @handovr/api discovery:compaction
       - run: pnpm --silent artifacts:evaluate
       - run: pnpm build
       - run: pnpm --filter @handovr/api voice:vercel

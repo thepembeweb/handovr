@@ -28,8 +28,10 @@ const wireSchema = zodToJsonSchema(analyzeTurnResultSchema, {
 });
 delete wireSchema.$schema;
 
-const readProposalText = openAiStructuredEnvelope(
-  discoveryContextLimits.outputTokens * 12,
+export const maxDiscoveryProposalBytes =
+  discoveryContextLimits.outputTokens * 12;
+export const readDiscoveryProposalText = openAiStructuredEnvelope(
+  maxDiscoveryProposalBytes,
 );
 const recordSchema = z.record(z.unknown());
 
@@ -54,6 +56,21 @@ function canonicalProposal(value: unknown): unknown {
     });
   }
   return record;
+}
+
+export function parseDiscoveryProposal(
+  content: string,
+  checked: (valid: boolean) => void,
+) {
+  let proposal: unknown;
+  try {
+    proposal = JSON.parse(content);
+  } catch {
+    return;
+  }
+  const result = analyzeTurnResultSchema.safeParse(canonicalProposal(proposal));
+  checked(result.success);
+  return result.data;
 }
 
 export function discoveryRequestBody(
@@ -221,7 +238,7 @@ export function openAiDiscoveryModel(
             discoveryContextLimits.outputTokens,
           );
         report("response_parsed", { providerCompleted });
-        const content = readProposalText(payload, profile);
+        const content = readDiscoveryProposalText(payload, profile);
         if (!acceptsMetadata || content === undefined)
           return { ...invalidEnvelope(), usage, accounting };
         const invalidProposal = () => {
@@ -233,18 +250,11 @@ export function openAiDiscoveryModel(
             accounting,
           };
         };
-        let proposal: unknown;
-        try {
-          proposal = JSON.parse(content);
-        } catch {
-          return invalidProposal();
-        }
-        const validated = analyzeTurnResultSchema.safeParse(
-          canonicalProposal(proposal),
+        const validated = parseDiscoveryProposal(content, () =>
+          report("proposal_schema_checked"),
         );
-        report("proposal_schema_checked");
-        return validated.success
-          ? { ok: true, value: validated.data, usage, accounting }
+        return validated
+          ? { ok: true, value: validated, usage, accounting }
           : invalidProposal();
       } catch {
         if (!isActive()) return aborted();
