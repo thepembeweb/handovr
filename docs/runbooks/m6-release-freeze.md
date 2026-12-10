@@ -2,7 +2,7 @@
 
 Before freezing a release, recheck the official model lifecycle evidence and run the credential-free model readiness command against the proposed discovery and artifact profile settings. Both workloads must pass for the February 17, 2027 support horizon. The legacy model has a known retirement conflict. Luna remains evaluation-only pending measured evidence and explicit selection. [Model-profile evaluation](m6-model-profile-evaluation.md)
 
-The official [overview](https://twilio.devpost.com/), [rules](https://twilio.devpost.com/rules), [resources](https://twilio.devpost.com/resources) and [FAQ](https://twilio.devpost.com/details/faqs) were checked on 2026-12-09 SAST. Conversation Relay qualifies for Track 1. The deadline is 25 January 2027 at 17:00 PST, or 26 January at 03:00 SAST. The internal target is 20 January 2027. Registration and eligibility are owner-confirmed. Recheck the official rules on submission day.
+The competition refresh confirms the submission deadline of 25 January 2027 at 17:00 PST, or 26 January at 03:00 SAST. The internal target is 20 January 2027. Keep free testing through 17 February at 03:00 SAST. Recheck the official rules, eligibility evidence and the authenticated entry form on submission day. [Competition requirements](../release/competition-requirements.md)
 
 ```mermaid
 flowchart LR
@@ -21,3 +21,5 @@ flowchart LR
 - Submit the required English description, public repository, video, dial-in and testing instructions. Record the submission and freeze the repository, deployment and video as required. Use a separate fork for further development during the freeze.
 
 The repository remains private. License, publication, release identity, judge access, video and final sign-off are pending.
+
+Use the [release execution checklist](../release/release-execution-checklist.md) for owner authorizations, ordered operations, verification and rollback. Freeze the exact source SHA, package digests, deployment identifiers, versioned instructions and reviewed video. Follow the organizer's limited exception process for changes to the judged entry after the deadline.

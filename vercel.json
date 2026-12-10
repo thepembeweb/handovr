@@ -2,7 +2,8 @@
   "$schema": "https://openapi.vercel.sh/vercel.json",
   "git": {
     "deploymentEnabled": {
-      "m6-d-r01-durable-caller-stop-assessment": false
+      "m6-d-r01-durable-caller-stop-assessment": false,
+      "m6-e-release-submission-preparation": false
     }
   }
 }
