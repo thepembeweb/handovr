@@ -52,3 +52,7 @@ M6-C is the offline readiness package for the integrated voice and Studio journe
 **Cache-Write Pricing and Accounting Integrity (proposed M6-B4-R02)** is deferred to Phase 2 by owner decision. Future work covers correct pricing for the supported cache-write lifetimes, mutually exclusive token accounting, pricing provenance and versioning, regional and service-tier applicability, confidence classification, historical receipt reconciliation and deterministic regression coverage.
 
 Existing financial gates and classified receipts continue to apply. Keep unresolved reserves held and require reconciliation and explicit authorization before any dependent paid activity. [Partial comparison and ledger](../docs/acceptance/M6-B4-LA01-controlled-prompt-compactness-comparison.md)
+
+### M6-E release and submission preparation
+
+M6-E is the offline release-preparation package within **M6 Integrated QA & submission**, following the merged M6-D-R01 caller-stop remediation. It consolidates the release gates and produces the public documentation, audit, judge, demonstration and submission drafts. The accepted scope excludes live or paid acceptance, model promotion, deployment, publication and submission. The existing M6 acceptance gates and Phase 2 accounting deferral remain in force. [M6-E preparation report](../docs/acceptance/M6-E-release-submission-preparation.md)
