@@ -2,7 +2,7 @@
 
 ## Executive summary
 
-**Partial on 2026-12-10 SAST.** Both retained candidates passed protected access and staged application checks. Approved authentication housekeeping, the two-manager Studio journey, two separate invitation admissions, consumed and superseded rejection, durable refusal and duplicate terminal handling passed. PostgreSQL confirmed real invitation expiry, and the hosted rejection remained pending after the readback connection failed during the expiry wait. Both sessions were revoked and the original Studio alias was restored.
+**Hosted synthetic acceptance matrix passed on 2026-12-10 SAST across the initial run and the approved expiry-only follow-up.** The initial run verified authenticated Studio, distinct admissions, consumed and superseded rejection, durable consent refusal and terminal idempotency. The follow-up opened fresh read-only connections after an actual 15-minute wait, verified the expired invitation rejection and closed the synthetic call without binding it to the interview. All 30 historical relation fingerprints matched during the follow-up. Both runs restored the protected Studio alias and revoked their test sessions.
 
 ## Baseline and predecessor
 
@@ -12,12 +12,12 @@
 
 ## Observation disposition
 
-| Observation | Disposition                                                                                                                                                                                                                                                   |
-| ----------- | ------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
-| OBS-001     | Resolved. The runtime query verified four eligible pre-existing login buckets and zero sessions immediately before login. The application removed exactly those four buckets and both new sessions were revoked.                                              |
-| OBS-002     | Pass locally. The legacy WebSocket shutdown gap was reproduced and the correction validated. Hosted WebSocket attempts were zero.                                                                                                                             |
-| OBS-003     | Vercel, Neon and Twilio post-run observations recorded. Run-attributed infrastructure billing, OpenAI A1 attribution and historical Relay reconciliation remain open.                                                                                         |
-| OBS-004     | Studio, valid admission, consumed and superseded rejection, refusal and terminal replay passed. Hosted expired invitation rejection is pending. The final database check confirmed expiry, closed calls, zero sessions and historical aggregate preservation. |
+| Observation | Disposition                                                                                                                                                                                                                                        |
+| ----------- | -------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| OBS-001     | Resolved. The runtime query verified four eligible pre-existing login buckets and zero sessions immediately before login. The application removed exactly those four buckets and both new sessions were revoked.                                   |
+| OBS-002     | Pass locally. The legacy WebSocket shutdown gap was reproduced and the correction validated. Hosted WebSocket attempts were zero.                                                                                                                  |
+| OBS-003     | Vercel, Neon and Twilio post-run observations recorded. Run-attributed infrastructure billing, OpenAI A1 attribution and historical Relay reconciliation remain open.                                                                              |
+| OBS-004     | Studio, valid admission, consumed and superseded rejection, refusal and terminal replay passed. The approved expiry-only follow-up also passed hosted expired-invitation rejection, with matched historical relation fingerprints for that window. |
 
 ## Candidate reuse and protection
 
@@ -136,33 +136,43 @@ The Studio alias was assigned once and restored to `dpl_HXWxptkUdzxU1pCETzZpNcAo
 
 The two protected candidates and the scoped synthetic evidence remain retained under the owner's approval. The three new login buckets and unused invitations follow their normal application expiry. Confirmed activity for this exercise totals zero OpenAI inference requests, paid synthesis runs, telephone calls, live Relay interviews, Twilio routing changes, hosted migrations, new Preview deployments, deployment builds, paid comparison requests and Production mutations.
 
+## Approved expiry-only follow-up
+
+**Pass on 2026-12-10 SAST.** The owner separately approved a fresh staging expiry fixture and explicitly authorized ordinary login cleanup of exactly three expired rate-limit buckets, with zero pre-existing sessions. The limits were 30 minutes, 30 application HTTP attempts, 0.16 Neon CU-hours and USD 0.50 incremental infrastructure expenditure. The two exact retained Preview deployments and known staging roles were reused.
+
+- Immediately before the login at 19:48:44, read-only SQL confirmed three expired buckets and zero sessions. Ordinary login removed those three buckets, inserted two normal buckets and created one synthetic session. The operator issued one invitation through the accepted Studio path for one new project, participant and interview. The returned TTL was 900 seconds, with expiry at 20:03:49. Logout returned 200, the revoked cookie returned 401, and SQL showed zero sessions. The Studio alias was restored by 19:49:00 and both PostgreSQL clients were closed before waiting.
+- After the full TTL elapsed, the operator opened two fresh certificate-verified staging connections and confirmed expiry in a read-only transaction at 20:03:58. The protected voice candidate returned a retry Gather for the expired invitation. It recorded one failed admission attempt and no interview association. The signed terminal callback closed the one synthetic call row. The interview remained created with pending consent at revision 1, with no interview-level failed attempts, Relay binding, granted consent or change in scoped interview state.
+- The final readback found one new project, participant, interview and closed synthetic call row. No Studio sessions remained. The two new operational rate-limit buckets remain subject to ordinary cleanup. The fixture had zero turns, discovery operations, discovery usage, generation jobs and artifacts. Before/after fingerprints matched across all 30 compared historical relations, including the first R01 run's retained fixture. The redacted aggregate SHA-256 matched at `5b0fffc09fb7f7d2cf12127e6d89eacae1953e221e9a20eb85cb2aff591d08cd`. This comparison covers the expiry follow-up window. The first run's full-row comparison remains unverified.
+- The hosted runner exited successfully at 20:04:26, after 16 minutes and 15 seconds and 22 application HTTP attempts. All 16 project alias targets and exception states matched the snapshot after Studio restoration. Both generated candidates returned anonymous protection redirects. The original M1 POST inbound and status destinations matched the rollback record in the read-only Twilio check at 20:04:48. The new fixture remains in staging as synthetic evidence, with its invitation expired.
+- The follow-up used zero telephone calls, live Relay interviews, hosted WebSockets, OpenAI inference, paid synthesis, Twilio routing changes, hosted migrations, Preview builds or Production mutations. Twilio still reported USD 0.594 posted and USD 19.406 balance. Vercel's team billing still ended at the December 10 08:00 UTC reporting bucket. Neon confirmed suspension during the TTL wait and a new start at 20:03:53. A conservative continuous-time estimate from initial readback through the final readback plus a six-minute idle tail is about 0.102 CU-hours. The observed idle gap makes actual active consumption lower than that estimate. Exact run-attributable provider charges remain unavailable. The existing OpenAI and Twilio reserves remain held.
+
 ## Acceptance classification
 
-| Dimension                        | Result                                                                                  |
-| -------------------------------- | --------------------------------------------------------------------------------------- |
-| Accepted baseline and CI         | Pass                                                                                    |
-| Candidate reuse provenance       | Pass                                                                                    |
-| Authentication housekeeping      | Pass                                                                                    |
-| Operator harness shutdown        | Pass, local                                                                             |
-| Valid manager authentication     | Pass                                                                                    |
-| Session and logout behavior      | Pass                                                                                    |
-| Origin and CSRF protection       | Pass                                                                                    |
-| Independent-manager isolation    | Pass                                                                                    |
-| Valid invitation admission       | Pass for two independent synthetic calls                                                |
-| Consumed invitation rejection    | Pass                                                                                    |
-| Expired invitation rejection     | Pending. Actual expiration verified by PostgreSQL. Voice callback unattempted.          |
-| Superseded invitation rejection  | Pass                                                                                    |
-| Durable consent refusal          | Pass for both scoped interviews                                                         |
-| Terminal idempotency             | Pass                                                                                    |
-| Historical evidence preservation | Uncertain at the full-row level. Historical aggregates and final fixture scope matched. |
-| Zero-inference compliance        | Pass                                                                                    |
-| Zero-call compliance             | Pass                                                                                    |
-| Financial reconciliation         | Open                                                                                    |
+| Dimension                        | Result                                                                                                          |
+| -------------------------------- | --------------------------------------------------------------------------------------------------------------- |
+| Accepted baseline and CI         | Pass                                                                                                            |
+| Candidate reuse provenance       | Pass                                                                                                            |
+| Authentication housekeeping      | Pass                                                                                                            |
+| Operator harness shutdown        | Pass, local                                                                                                     |
+| Valid manager authentication     | Pass                                                                                                            |
+| Session and logout behavior      | Pass                                                                                                            |
+| Origin and CSRF protection       | Pass                                                                                                            |
+| Independent-manager isolation    | Pass                                                                                                            |
+| Valid invitation admission       | Pass for two independent synthetic calls                                                                        |
+| Consumed invitation rejection    | Pass                                                                                                            |
+| Expired invitation rejection     | Pass in the approved expiry-only follow-up after actual configured expiry.                                      |
+| Superseded invitation rejection  | Pass                                                                                                            |
+| Durable consent refusal          | Pass for both scoped interviews                                                                                 |
+| Terminal idempotency             | Pass                                                                                                            |
+| Historical evidence preservation | All 30 historical fingerprints matched in the follow-up. The initial run verified aggregates and fixture scope. |
+| Zero-inference compliance        | Pass                                                                                                            |
+| Zero-call compliance             | Pass                                                                                                            |
+| Financial reconciliation         | Open                                                                                                            |
 
 ## Owner checkpoint and review
 
 The owner approved the checkpoint as written in the operator chat. The original 30-minute deadline, 75 HTTP-attempt, 0.16 CU-hour and USD 0.50 limits applied to the run and readbacks. The proposed alias and auth writes were the only mutations outside the new fixture. The operator stopped the expired invitation rejection when the readback guard failed and restored the staging alias within the authorized window.
 
-The follow-up is a narrowly scoped expiry-only run with separate authorization. Create a fresh invitation through the accepted path, open fresh read-only sessions after idle, and retain redacted pre/post fingerprints across the TTL wait. The existing run's invitation material was disposed of with the operator process. A complete hosted expiry rejection and full-row historical comparison remain open.
+The owner then approved the expiry-only follow-up and the exact observed auth cleanup. The follow-up closed the outstanding hosted admission case within the approved limits. The initial run and follow-up receipts remain independently identifiable in this report.
 
 This redacted report is the only repository change. The exact evidence head and CI are linked from the draft review PR. Live voice, real-model quality, integrated deployed Studio synthesis, judge access and release acceptance remain separate gates. M6-B4-R02 remains deferred to Phase 2. [Integrated readiness](M6-C-integrated-voice-readiness.md) · [Release freeze](../runbooks/m6-release-freeze.md)
