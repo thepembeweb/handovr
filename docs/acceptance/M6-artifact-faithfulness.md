@@ -17,3 +17,7 @@ Report run ID, exact SHA, model and prompt, job references, sample counts, numer
 ## M6-B2 candidate evaluation
 
 Scripted Responses compatibility exercises the Luna profile with the existing synthesis proposal and all six artifact kinds. Live synthesis and human faithfulness adjudication remain pending. [Artifact rubric and cost plan](../runbooks/m6-model-profile-evaluation.md#human-adjudication)
+
+## M6-D evaluation readiness
+
+M6-D verified the scripted synthesis and prepared an independent artifact decision and human review worksheet. Real synthesis and human faithfulness remain pending. [M6-D readiness record](M6-D-real-model-quality-and-release-readiness.md) · [Adjudication worksheets](../runbooks/m6-d-human-adjudication.md)

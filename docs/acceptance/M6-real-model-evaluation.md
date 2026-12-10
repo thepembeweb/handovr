@@ -41,3 +41,7 @@ The one Luna supplier-onboarding request established exact model identity and st
 ## M6-B3-LA01 streaming diagnostic
 
 The single streaming run confirmed exact Luna identity, a valid strict proposal, clean stream closure and a valid usage receipt on the first synthetic supplier-onboarding turn. It completed in 7.257 seconds. Pricing attribution, repeatability and human-adjudicated quality remain open. [Controlled streaming probe](M6-B3-LA01-luna-streaming-probe.md)
+
+## M6-D evaluation readiness
+
+M6-D verifies the pinned two-profile discovery envelopes and both zero-invocation controls. The A1 restricted record is available for human adjudication. Real-model discovery quality remains pending. [M6-D readiness record](M6-D-real-model-quality-and-release-readiness.md) · [Adjudication worksheets](../runbooks/m6-d-human-adjudication.md)

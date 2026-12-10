@@ -76,7 +76,7 @@ const modelSchema = z
   })
   .readonly();
 
-const observedOn = "2026-12-09";
+const observedOn = "2026-12-10";
 const openAiModels = {
   [legacyOpenAiModel]: modelSchema.parse({
     modelId: legacyOpenAiModel,
