@@ -1,5 +1,5 @@
 import assert from "node:assert/strict";
-import { spawnSync } from "node:child_process";
+import { countLocalTokens } from "./discovery-tokenizer.mjs";
 import { openAiDiscoveryModel } from "../src/discovery/model-adapter.ts";
 import {
   readGold,
@@ -144,23 +144,7 @@ for (const [id, turns] of selected) {
   }
 }
 
-// tiktoken may download the vocabulary on cache miss. This command only
-// reads the local vocabulary and reports unavailable counts on a cache miss.
-const tokenize = [
-  "import json, sys, tiktoken, tiktoken.load",
-  "def no_download(path):",
-  "    raise RuntimeError('Local tokenizer vocabulary unavailable')",
-  "tiktoken.load.read_file = no_download",
-  "enc = tiktoken.get_encoding('o200k_base')",
-  "print(json.dumps({'version': tiktoken.__version__, 'counts': [len(enc.encode_ordinary(text)) for text in json.load(sys.stdin)]}))",
-].join("\n");
-const python = spawnSync("python", ["-X", "utf8", "-c", tokenize], {
-  input: JSON.stringify(serialized.map(({ text }) => text)),
-  encoding: "utf8",
-  timeout: 5000,
-});
-const tokens = python.status === 0 ? JSON.parse(python.stdout) : null;
-if (tokens) assert.equal(tokens.counts.length, serialized.length);
+const tokens = countLocalTokens(serialized.map(({ text }) => text));
 const totals = Object.fromEntries(
   variants.map((variant) => [variant, { bytes: 0, tokens: tokens ? 0 : null }]),
 );

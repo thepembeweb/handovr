@@ -22,9 +22,14 @@ import {
   wireProposal,
 } from "../../../packages/discovery/tests/evaluation/scripted-model.ts";
 import { simulation } from "../../../packages/discovery/tests/evaluation/simulation.ts";
+import {
+  measureComparisonEnvelope,
+  prepareComparisonFixture,
+  runComparisonDiagnostic,
+} from "./discovery-evaluation.mjs";
 
 const liveArguments = process.argv.slice(2);
-const { mode, profile, observationMode } =
+const { mode, profile, observationMode, comparison, retainQualityRecord } =
   selectDiscoveryDiagnostic(liveArguments);
 let sourceSha;
 try {
@@ -66,27 +71,64 @@ if (mode === "authorized_live_provider") {
   process.once("SIGINT", interrupt);
   process.once("SIGTERM", interrupt);
   try {
-    const result = await runDiscoveryDiagnostic({
+    const options = {
       apiKey: process.env.OPENAI_API_KEY ?? "",
       signal: cancellation.signal,
-      prepare: prepareSupplierContext,
       sourceSha,
       profile,
       observationMode,
       liveArguments,
-    });
-    console.log(JSON.stringify(result, null, 2));
-    if (
-      result.outcome !== "ok" ||
-      result.responseAccounting?.modelIdentity !== "exact_match"
-    )
-      process.exitCode = 1;
+    };
+    if (comparison) {
+      const { report, exitCode } = await runComparisonDiagnostic({
+        ...options,
+        comparison,
+        retainQualityRecord,
+      });
+      console.log(JSON.stringify(report, null, 2));
+      process.exitCode = exitCode;
+    } else {
+      const report = await runDiscoveryDiagnostic({
+        ...options,
+        prepare: prepareSupplierContext,
+      });
+      console.log(JSON.stringify(report, null, 2));
+      if (
+        report.outcome !== "ok" ||
+        report.responseAccounting?.modelIdentity !== "exact_match"
+      )
+        process.exitCode = 1;
+    }
   } finally {
     process.off("SIGINT", interrupt);
     process.off("SIGTERM", interrupt);
   }
 } else {
-  await dryRun();
+  if (comparison) {
+    const { context } = await prepareComparisonFixture(comparison);
+    console.log(
+      JSON.stringify(
+        {
+          ...discoveryDiagnosticIdentity(
+            sourceSha,
+            profile,
+            observationMode,
+            comparison,
+          ),
+          ...measureComparisonEnvelope(context, profile, comparison),
+          mode,
+          adapterEntries: 0,
+          transportSubmissions: 0,
+          transportEntered: false,
+          usage: { state: "not_requested" },
+        },
+        null,
+        2,
+      ),
+    );
+  } else {
+    await dryRun();
+  }
 }
 
 async function dryRun() {

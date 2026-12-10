@@ -18,6 +18,7 @@ import {
   openAiProfileRequestOptions,
   openAiStructuredEnvelope,
   readOpenAiResponseAccounting,
+  type OpenAiPricingObserver,
 } from "./openai-responses.js";
 
 export const supportedDiscoveryModel = legacyOpenAiModel;
@@ -143,6 +144,7 @@ async function readResponse(
 export function openAiDiscoveryModel(
   settings: { apiKey: string; profile?: OpenAiProfileId | undefined },
   transport: typeof fetch = fetch,
+  observePricing?: OpenAiPricingObserver,
 ): DiscoveryAnalysisModel {
   const profile = resolveOpenAiProfile(
     "discovery",
@@ -236,6 +238,7 @@ export function openAiDiscoveryModel(
             payload,
             profile,
             discoveryContextLimits.outputTokens,
+            observePricing,
           );
         report("response_parsed", { providerCompleted });
         const content = readDiscoveryProposalText(payload, profile);
