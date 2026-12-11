@@ -541,6 +541,15 @@ run("M3 disposable PostgreSQL persistence", () => {
       "unresolved",
     ],
     [
+      "unexpected cache write",
+      "gpt-6-luna",
+      30,
+      "invalid_output",
+      "exact_match",
+      "valid",
+      "unresolved",
+    ],
+    [
       "unsupported evidence",
       "gpt-6-luna",
       30,
@@ -583,7 +592,17 @@ run("M3 disposable PostgreSQL persistence", () => {
         return Response.json({
           status: "completed",
           model,
-          usage: { input_tokens: 80, output_tokens: outputTokens },
+          service_tier: "default",
+          usage: {
+            input_tokens: 80,
+            output_tokens: outputTokens,
+            total_tokens: 80 + outputTokens,
+            input_tokens_details: {
+              cached_tokens: 0,
+              cache_write_tokens: kind === "unexpected cache write" ? 5 : 0,
+            },
+            output_tokens_details: { reasoning_tokens: 0 },
+          },
           output: [
             {
               type: "message",
