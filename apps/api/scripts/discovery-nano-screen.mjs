@@ -26,8 +26,16 @@ import {
   applyComparisonProposal,
   prepareComparisonFixture,
 } from "./discovery-evaluation.mjs";
+import {
+  evidenceDate,
+  evidenceRef,
+  financialEvidenceRef,
+  sourceProjectScope,
+  verifyReconciliation,
+} from "./discovery-nano-reconciliation.mjs";
 import { qualityRecordStorage } from "./discovery-quality-storage.mjs";
 import { countLocalTokens } from "./discovery-tokenizer.mjs";
+import { parseUsdNano, usdNano } from "./financial-decimal.mjs";
 
 export const nanoApprovalRecordId = "a7f2be75-53f4-4d55-837d-8f64a6355d81";
 const executionId = "624e08ed-93ed-48b0-83fd-69d391a08f01";
@@ -38,30 +46,27 @@ const fixture = { scenario: "complete-process", turn: 1, prompt: "control" };
 const applicationDeadlineMs = 6500;
 const envelopeSha =
   "60eaab9fc5033cbc9048ff75c45ec423da98216ce30075984d2e4e1e1fc1e66a";
-const maximumUsd = "0.00600000";
-const estimateUsd = "0.00475000";
+const maximumUsd = "0.006000000";
+const estimateUsd = "0.004750000";
+const acceptanceCeiling = parseUsdNano("0.250000000");
+const minimumHeldReserves = parseUsdNano("0.057000000");
 const inputTokenBudget = 10_000;
 const framingTokenAllowance = 1_000;
 const financeFreshnessMs = 24 * 60 * 60 * 1000;
 const sha = z.string().regex(/^[a-f0-9]{40}$/u);
-const usd = z
-  .string()
-  .regex(/^0\.\d{8}$/u)
-  .transform((value) => Number(value.slice(2)));
-const reference = z.string().trim().min(1).max(256);
-const date = z.string().datetime().transform(Date.parse);
 const approvalSchema = z
   .object({
     runId: z.literal(nanoApprovalRecordId),
     assignment: z.literal("M6-G-LA01"),
-    ownerApprovalRef: reference,
-    reconciliationRef: reference,
+    ownerApprovalRef: evidenceRef,
+    reconciliationRef: financialEvidenceRef,
+    sourceProjectScope,
     restrictedEvidenceApproved: z.literal(true),
     projectAccessVerified: z.literal(true),
     noPendingScreen: z.literal(true),
-    operator: reference,
-    observer: reference,
-    host: reference,
+    operator: evidenceRef,
+    observer: evidenceRef,
+    host: evidenceRef,
     sourceSha: sha,
     profile: z.literal(nanoDiscoveryProfile),
     model: z.literal(nanoOpenAiModel),
@@ -69,21 +74,22 @@ const approvalSchema = z
     turn: z.literal(1),
     envelopeSha: z.literal(envelopeSha),
     billingBasis: z.literal("global-standard"),
-    pricingVerifiedAt: date,
-    postedDataCutoff: date,
-    reconciledAt: date,
-    approvedAt: date,
+    pricingVerifiedAt: evidenceDate,
+    pricingEvidenceRef: evidenceRef,
+    postedDataCutoff: evidenceDate,
+    reconciledAt: evidenceDate,
+    approvedAt: evidenceDate,
     observationWindowMs: z.number().int().min(1).max(diagnosticDeadlineMs),
     maximumRequests: z.literal(1),
-    maximumUsd: z.literal(maximumUsd),
-    verifiedEstimateUsd: z.literal(estimateUsd),
-    postedUsd: usd,
-    heldReservesUsd: usd,
-    remainingUsd: usd,
+    maximumUsd: z.literal(maximumUsd).pipe(usdNano),
+    verifiedEstimateUsd: z.literal(estimateUsd).pipe(usdNano),
+    postedUsd: usdNano,
+    heldReservesUsd: usdNano,
+    remainingUsd: usdNano,
   })
   .strict();
 
-function verifyApproval(raw, { sourceSha, operator, host, now }) {
+function parseApproval(raw, { sourceSha, operator, host }) {
   const checked = approvalSchema.safeParse(raw);
   if (!checked.success)
     throw new Error(
@@ -94,6 +100,12 @@ function verifyApproval(raw, { sourceSha, operator, host, now }) {
     throw new Error(
       "Nano approval must match the clean source and designated operator host.",
     );
+  if (a.observer.toLowerCase() === operator.toLowerCase())
+    throw new Error("Nano requires an independent observer.");
+  return a;
+}
+
+function verifyApprovalFinance(a, now) {
   if (
     a.postedDataCutoff < now - financeFreshnessMs ||
     a.pricingVerifiedAt < now - financeFreshnessMs ||
@@ -101,14 +113,13 @@ function verifyApproval(raw, { sourceSha, operator, host, now }) {
     a.reconciledAt > a.approvedAt ||
     a.pricingVerifiedAt > a.approvedAt ||
     a.approvedAt > now ||
-    a.heldReservesUsd < 5_700_000 ||
-    a.remainingUsd !== 25_000_000 - a.postedUsd - a.heldReservesUsd ||
-    a.remainingUsd < 600_000
+    a.heldReservesUsd < minimumHeldReserves ||
+    a.remainingUsd !== acceptanceCeiling - a.postedUsd - a.heldReservesUsd ||
+    a.remainingUsd < a.maximumUsd
   )
     throw new Error(
       "Nano requires fresh pricing and a reconciled allowance including all held reserves.",
     );
-  return a;
 }
 
 function assertEnvelope(body) {
@@ -248,15 +259,22 @@ export async function runNanoScreen(
   } catch {
     throw new Error("Nano requires the restricted approval deposit.");
   }
-  const approvalInputs = {
+  const approval = parseApproval(rawApproval, {
     sourceSha,
     operator: osUser.username,
     host: hostname(),
-  };
-  const approval = verifyApproval(rawApproval, {
-    ...approvalInputs,
-    now: Date.now(),
   });
+  verifyApprovalFinance(approval, Date.now());
+  let rawReconciliation;
+  try {
+    rawReconciliation = await records.readReconciliation(
+      approval.reconciliationRef,
+      signal,
+    );
+  } catch {
+    throw new Error("Nano requires the restricted reconciliation record.");
+  }
+  verifyReconciliation(rawReconciliation, approval);
   const prepared = await prepareFixture(fixture);
   if (
     prepared.scenario.id !== fixture.scenario ||
@@ -276,7 +294,7 @@ export async function runNanoScreen(
     );
   if (readCleanSource() !== sourceSha)
     throw new Error("Source changed during Nano preflight.");
-  verifyApproval(rawApproval, { ...approvalInputs, now: Date.now() });
+  verifyApprovalFinance(approval, Date.now());
   signal.throwIfAborted();
   // The fixed exclusive file is consumed before any request. Never remove it,
   // including when interruption leaves transport disposition unknown.
@@ -294,7 +312,7 @@ export async function runNanoScreen(
 
   if (readCleanSource() !== sourceSha)
     throw new Error("Source changed before the authorized Nano submission.");
-  verifyApproval(rawApproval, { ...approvalInputs, now: Date.now() });
+  verifyApprovalFinance(approval, Date.now());
   const startedAt = performance.now();
   let serializedAt = null;
   let submittedAt = null;
