@@ -31,6 +31,9 @@ import { countLocalTokens } from "./discovery-tokenizer.mjs";
 
 export const nanoApprovalRecordId = "a7f2be75-53f4-4d55-837d-8f64a6355d81";
 const executionId = "624e08ed-93ed-48b0-83fd-69d391a08f01";
+// These records belong to the fixed execution above and never grant admission.
+const reconciliationId = "92278552-9c64-46ad-8c2a-461e6b47b011";
+const reconciliationFailureId = "ceccad6f-7223-4c4f-b022-bccd133d045b";
 const fixture = { scenario: "complete-process", turn: 1, prompt: "control" };
 const applicationDeadlineMs = 6500;
 const envelopeSha =
@@ -298,6 +301,63 @@ export async function runNanoScreen(
   let providerRequestId;
   let observing = true;
   let proposal;
+  let lateReceipt;
+  let terminalDisposition;
+  let reconciliationStarted = false;
+
+  function reconcileLateReceipt() {
+    if (
+      terminalDisposition !== "unconfirmed" ||
+      !lateReceipt ||
+      reconciliationStarted
+    )
+      return;
+    reconciliationStarted = true;
+    const { id, observedAt } = lateReceipt;
+    const metadata = {
+      schemaVersion: 1,
+      executionId,
+      requestSha256: envelopeSha,
+      sourceSha,
+      model: nanoOpenAiModel,
+      observedAt,
+      originalTransportDisposition: terminalDisposition,
+    };
+    // Observe the original transport only. This work starts when both the
+    // terminal write has settled and late headers are available. The runner
+    // waits for neither late headers nor this write.
+    void (async () => {
+      try {
+        await records.write(
+          {
+            runId: reconciliationId,
+            ...metadata,
+            providerRequestId: id,
+            reconciliationStatus: "identifier_observed",
+          },
+          undefined,
+          { durable: true },
+        );
+      } catch {
+        await records.write(
+          {
+            runId: reconciliationFailureId,
+            ...metadata,
+            reconciliationStatus: "identifier_retention_unconfirmed",
+          },
+          undefined,
+          { durable: true },
+        );
+        console.error(
+          "Late Nano identifier retention is unconfirmed. See the restricted reconciliation failure record.",
+        );
+      }
+    })().catch(() => {
+      console.error(
+        "Late Nano identifier retention is unconfirmed. Restricted reconciliation failure evidence could not be persisted.",
+      );
+    });
+  }
   const report = await runDiscoveryDiagnostic({
     apiKey,
     profile: nanoDiscoveryProfile,
@@ -329,13 +389,18 @@ export async function runNanoScreen(
       submittedAt = performance.now();
       const response = await (transport ?? fetch)(url, request);
       const id = response.headers.get("x-request-id");
-      if (
-        observing &&
-        !request.signal.aborted &&
-        performance.now() < startedAt + approval.observationWindowMs &&
-        /^req_[a-zA-Z0-9]{1,100}$/u.test(id ?? "")
-      )
-        providerRequestId = id;
+      if (/^req_[a-zA-Z0-9]{1,100}$/u.test(id ?? "")) {
+        if (
+          observing &&
+          !request.signal.aborted &&
+          performance.now() < startedAt + approval.observationWindowMs
+        ) {
+          providerRequestId = id;
+        } else {
+          lateReceipt = { id, observedAt: new Date().toISOString() };
+          reconcileLateReceipt();
+        }
+      }
       return response;
     },
   });
@@ -416,11 +481,16 @@ export async function runNanoScreen(
   };
   // Keep the provider request identifier restricted and flush the result even
   // when the observation was cancelled.
-  await records.write(
-    { ...redacted, ...(providerRequestId && { providerRequestId }) },
-    undefined,
-    { durable: true },
-  );
+  try {
+    await records.write(
+      { ...redacted, ...(providerRequestId && { providerRequestId }) },
+      undefined,
+      { durable: true },
+    );
+  } finally {
+    terminalDisposition = redacted.transportDisposition;
+    reconcileLateReceipt();
+  }
   const passed =
     deadlinePassed &&
     accounting.pricing.attribution === "profile_rates" &&

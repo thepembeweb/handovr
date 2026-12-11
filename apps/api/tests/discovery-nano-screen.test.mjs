@@ -1,7 +1,14 @@
 import { execFileSync } from "node:child_process";
-import { mkdtemp, realpath, rm } from "node:fs/promises";
+import {
+  mkdir,
+  mkdtemp,
+  readFile,
+  readdir,
+  realpath,
+  rm,
+} from "node:fs/promises";
 import { hostname, tmpdir, userInfo } from "node:os";
-import { join } from "node:path";
+import { dirname, join } from "node:path";
 import process from "node:process";
 import { fileURLToPath, URL } from "node:url";
 import { nanoDiscoveryProfile, nanoOpenAiModel } from "@handovr/contracts";
@@ -301,6 +308,111 @@ describe("M6-G-LA01 operator admission", () => {
       await rm(root, { recursive: true, force: true });
     }
   }, 60_000);
+});
+
+describe("R02 marker durability admission", () => {
+  it.each(["write", "file sync", "directory sync"])(
+    "fails closed before entering transport on marker %s failure",
+    async (phase) => {
+      const { run, storage, transport } = setup();
+      storage.write.mockRejectedValueOnce(
+        new Error(`synthetic marker ${phase} failure`),
+      );
+      await expect(run()).rejects.toThrow(`marker ${phase} failure`);
+      expect(storage.write).toHaveBeenCalledExactlyOnceWith(
+        expect.objectContaining({ state: "consumed" }),
+        expect.anything(),
+        { durable: true },
+      );
+      expect(transport).not.toHaveBeenCalled();
+    },
+  );
+
+  it("retains the unconfirmed record when the process exits before late headers", async () => {
+    const temp = await realpath(tmpdir());
+    const root = await mkdtemp(join(temp, "handovr-nano-exit-"));
+    try {
+      const directory = join(root, ".m6-evaluation-records");
+      await mkdir(directory, { mode: 0o700 });
+      const restrictedAcl = {
+        status: "inspected",
+        ownerMatches: true,
+        protected: true,
+        entries: [{ principal: "operator", flags: 3, fullControl: true }],
+      };
+      const storage = qualityRecordStorage({
+        root,
+        windows: async () => restrictedAcl,
+      });
+      await storage.write(approval());
+      execFileSync(
+        process.execPath,
+        [
+          "--import",
+          "tsx",
+          "--input-type=module",
+          "-e",
+          `
+          import { runNanoScreen } from "./scripts/discovery-nano-screen.mjs";
+          import { qualityRecordStorage } from "./scripts/discovery-quality-storage.mjs";
+          const controller = new AbortController();
+          const { report } = await runNanoScreen({
+            args: ${JSON.stringify(args)},
+            apiKey: "offline-synthetic-key",
+            signal: controller.signal,
+          }, {
+            readCleanSource: () => "a".repeat(40),
+            storage: qualityRecordStorage({
+              root: process.argv[1], windows: async () => (${JSON.stringify(restrictedAcl)}),
+            }),
+            tokenize: () => ({ counts: [2400] }),
+            transport: () => {
+              queueMicrotask(() => controller.abort());
+              return new Promise(() => {});
+            },
+          });
+          if (report.outcome !== "cancelled" || report.transportSubmissions !== 1)
+            throw new Error("Expected one interrupted scripted submission.");
+        `,
+          root,
+        ],
+        {
+          cwd: fileURLToPath(new URL("../", import.meta.url)),
+          stdio: "pipe",
+          timeout: 20_000,
+          windowsHide: true,
+        },
+      );
+      const files = await readdir(directory);
+      expect(files).toHaveLength(3);
+      const records = await Promise.all(
+        files.map(async (file) =>
+          JSON.parse(await readFile(join(directory, file), "utf8")),
+        ),
+      );
+      const report = records.find(
+        ({ transportDisposition }) => transportDisposition === "unconfirmed",
+      );
+      expect(report).toMatchObject({
+        outcome: "cancelled",
+        application: null,
+        transportSubmissions: 1,
+      });
+      expect(report).not.toHaveProperty("providerRequestId");
+      expect(records).toContainEqual(
+        expect.objectContaining({
+          runId: report.executionId,
+          state: "consumed",
+        }),
+      );
+      expect(
+        records.some(({ reconciliationStatus }) => reconciliationStatus),
+      ).toBe(false);
+    } finally {
+      expect(dirname(await realpath(root))).toBe(temp);
+      await rm(root, { recursive: true, force: true });
+    }
+  }, 30_000);
 });
 
 describe("M6-G-LA01 receipt and proposal validation", () => {
@@ -630,15 +742,172 @@ describe("M6-G-LA01 timing and interruption", () => {
           bodyCompleted: null,
         },
       });
+      expect(storage.write).toHaveBeenCalledTimes(2);
       await vi.advanceTimersByTimeAsync(21_000);
       expect(storage.write).toHaveBeenNthCalledWith(2, report, undefined, {
         durable: true,
       });
-      expect(storage.write.mock.lastCall[0]).not.toHaveProperty(
+      expect(storage.write.mock.calls[1][0]).not.toHaveProperty(
         "providerRequestId",
       );
+      expect(storage.write).toHaveBeenNthCalledWith(
+        3,
+        {
+          runId: expect.any(String),
+          executionId: report.executionId,
+          requestSha256: report.requestSha256,
+          sourceSha: sha,
+          model: nanoOpenAiModel,
+          providerRequestId: "req_syntheticprivate",
+          observedAt: expect.stringMatching(/^\d{4}-\d{2}-\d{2}T/u),
+          originalTransportDisposition: "unconfirmed",
+          reconciliationStatus: "identifier_observed",
+          schemaVersion: 1,
+        },
+        undefined,
+        { durable: true },
+      );
+      expect(storage.write.mock.lastCall[0].runId).not.toBe(report.executionId);
+      expect(JSON.stringify(report)).not.toContain("req_syntheticprivate");
+      expect(report).toMatchObject({
+        outcome,
+        application: null,
+        transportDisposition: "unconfirmed",
+      });
       await expect(run()).rejects.toThrow(/consumed/);
       expect(transport).toHaveBeenCalledOnce();
+    },
+  );
+});
+
+describe("R02 late reconciliation", () => {
+  async function startLateTransport({
+    storage = memoryStorage(approval()),
+  } = {}) {
+    const prepared = await prepareComparisonFixture(fixture);
+    vi.useFakeTimers({ toFake: ["performance", "setTimeout", "clearTimeout"] });
+    const reply = Promise.withResolvers();
+    const transport = vi.fn(() => reply.promise);
+    const { run } = setup({
+      storage,
+      transport,
+      prepareFixture: async () => prepared,
+    });
+    const pending = run();
+    await vi.advanceTimersByTimeAsync(20_000);
+    return { pending, reply, run, storage, transport };
+  }
+
+  it.each([undefined, "req_bad/value"])(
+    "keeps the terminal report when late headers provide no valid identifier (%s)",
+    async (id) => {
+      const { pending, reply, storage, transport } = await startLateTransport();
+      const { report } = await pending;
+      reply.resolve(
+        new Response(null, { headers: id ? { "x-request-id": id } : {} }),
+      );
+      await vi.advanceTimersByTimeAsync(0);
+      expect(storage.write).toHaveBeenCalledTimes(2);
+      expect(storage.write.mock.lastCall[0]).toEqual(report);
+      expect(report).toMatchObject({
+        outcome: "timeout",
+        transportDisposition: "unconfirmed",
+        application: null,
+      });
+      expect(transport).toHaveBeenCalledOnce();
+    },
+  );
+
+  it("retains one late identifier when the response is repeated before the terminal write settles", async () => {
+    const storage = memoryStorage(approval());
+    const originalWrite = storage.write.getMockImplementation();
+    const terminalWrite = Promise.withResolvers();
+    storage.write
+      .mockImplementationOnce(originalWrite)
+      .mockImplementationOnce(async (record, ...options) => {
+        await terminalWrite.promise;
+        return originalWrite(record, ...options);
+      });
+    const { pending, reply, transport } = await startLateTransport({ storage });
+    expect(storage.write).toHaveBeenCalledTimes(2);
+    reply.resolve(
+      new Response(null, { headers: { "x-request-id": "req_syntheticfirst" } }),
+    );
+    reply.resolve(
+      new Response(null, {
+        headers: { "x-request-id": "req_syntheticsecond" },
+      }),
+    );
+    await vi.advanceTimersByTimeAsync(0);
+    expect(storage.write).toHaveBeenCalledTimes(2);
+    terminalWrite.resolve();
+    const { report } = await pending;
+    await vi.advanceTimersByTimeAsync(0);
+    expect(storage.write).toHaveBeenCalledTimes(3);
+    expect(storage.write.mock.lastCall[0]).toMatchObject({
+      executionId: report.executionId,
+      providerRequestId: "req_syntheticfirst",
+      reconciliationStatus: "identifier_observed",
+    });
+    expect(transport).toHaveBeenCalledOnce();
+  });
+
+  it.each([false, true])(
+    "keeps the marker consumed when late reconciliation sync fails (failure record also fails: %s)",
+    async (failureRecordFails) => {
+      const log = vi
+        .spyOn(globalThis.console, "error")
+        .mockImplementation(() => {});
+      try {
+        const { pending, reply, run, storage, transport } =
+          await startLateTransport();
+        const { report } = await pending;
+        storage.write.mockRejectedValueOnce(
+          new Error("untrusted req_syntheticlate"),
+        );
+        if (failureRecordFails)
+          storage.write.mockRejectedValueOnce(new Error("write refused"));
+        reply.resolve(
+          new Response(null, {
+            headers: { "x-request-id": "req_syntheticlate" },
+          }),
+        );
+        await vi.advanceTimersByTimeAsync(0);
+        expect(storage.write).toHaveBeenNthCalledWith(2, report, undefined, {
+          durable: true,
+        });
+        expect(storage.write).toHaveBeenNthCalledWith(
+          4,
+          {
+            runId: expect.any(String),
+            executionId: report.executionId,
+            requestSha256: report.requestSha256,
+            sourceSha: sha,
+            model: nanoOpenAiModel,
+            observedAt: expect.any(String),
+            originalTransportDisposition: "unconfirmed",
+            reconciliationStatus: "identifier_retention_unconfirmed",
+            schemaVersion: 1,
+          },
+          undefined,
+          { durable: true },
+        );
+        expect(log).toHaveBeenCalledOnce();
+        expect(log).toHaveBeenCalledWith(
+          expect.stringContaining(
+            failureRecordFails
+              ? "could not be persisted"
+              : "restricted reconciliation failure record",
+          ),
+        );
+        expect(JSON.stringify(log.mock.calls)).not.toContain(
+          "req_syntheticlate",
+        );
+        await expect(run()).rejects.toThrow(/consumed/);
+        expect(transport).toHaveBeenCalledOnce();
+      } finally {
+        log.mockRestore();
+      }
     },
   );
 });
