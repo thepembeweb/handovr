@@ -1,5 +1,6 @@
 import assert from "node:assert/strict";
 import { execFileSync } from "node:child_process";
+import { createHash } from "node:crypto";
 import { fileURLToPath } from "node:url";
 import {
   buildAnalysisContext,
@@ -14,6 +15,7 @@ import {
   runDiscoveryDiagnostic,
   selectDiscoveryDiagnostic,
 } from "../src/discovery/diagnostic.ts";
+import { comparisonFixtureRevision } from "../src/discovery/diagnostic-comparison.ts";
 import { discoveryStreamingRequestBody } from "../src/discovery/diagnostic-stream.ts";
 import { discoveryRequestBody } from "../src/discovery/model-adapter.ts";
 import { readGold } from "../../../packages/discovery/tests/evaluation/evaluation.ts";
@@ -47,7 +49,7 @@ try {
 }
 
 async function prepareSupplierContext() {
-  const scenario = readGold().scenarios.find(
+  const scenario = readGold(comparisonFixtureRevision).scenarios.find(
     ({ id }) => id === diagnosticScenario,
   );
   assert.ok(scenario?.turns[0], "Expected the first synthetic supplier turn");
@@ -257,7 +259,11 @@ async function dryRun() {
         ...discoveryDiagnosticIdentity(sourceSha, profile, observationMode),
         ...requestMetrics,
         mode,
+        turn: 1,
+        fixtureRevision: comparisonFixtureRevision,
+        contextBytes: byteLength(JSON.stringify(representative.data)),
         requestBytes,
+        requestSha256: createHash("sha256").update(observedBody).digest("hex"),
         ...(requestParity && { requestParity }),
         elapsedMs: performance.now() - startedAt,
         adapterEntries: 0,

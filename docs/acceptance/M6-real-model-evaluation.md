@@ -45,3 +45,7 @@ The single streaming run confirmed exact Luna identity, a valid strict proposal,
 ## M6-D evaluation readiness
 
 M6-D verifies the pinned two-profile discovery envelopes and both zero-invocation controls. The A1 restricted record is available for human adjudication. Real-model discovery quality remains pending. [M6-D readiness record](M6-D-real-model-quality-and-release-readiness.md) · [Adjudication worksheets](../runbooks/m6-d-human-adjudication.md)
+
+## M6-G Nano candidate preparation
+
+The offline manifest adds the pinned GPT-5.4 Nano discovery envelope to the eight existing eligible turns. The two zero-invocation controls and the accepted rubric still apply. Nano is evaluation-only and excluded from live diagnostic admission. The future one-request M6-G-LA01 screen requires separate source review, financial reconciliation and owner authorization. Production model selection and human-adjudicated quality remain pending. [M6-G acceptance report](M6-G-nano-discovery-candidate-preparation.md)

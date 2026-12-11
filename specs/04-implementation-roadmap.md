@@ -60,3 +60,7 @@ M6-E is the offline release-preparation package within **M6 Integrated QA & subm
 ### Proposed M6-F release decision and public candidate preparation
 
 M6-F follows accepted M6-E within **M6 Integrated QA & submission**. It prepares owner decisions, package hygiene and a locally verified source export. The proposed M6-F-LA01 owner checkpoint precedes financial reconciliation and separately authorized discovery and artifact evaluations. Approved profiles and human results precede an authorized acceptance target and controlled live testing. Release deployment, judge access, demo recording, licensed source publication, submission and freeze each require their own evidence and approval. The Phase 2 accounting deferral and existing acceptance requirements stay in force. [M6-F preparation report](../docs/acceptance/M6-F-release-decision-public-candidate.md)
+
+### Proposed M6-G Nano discovery candidate preparation
+
+M6-G prepares offline source and evidence for one evaluation-only discovery profile within **M6 Integrated QA & submission**. It addresses the discovery latency and model-selection release blocker under the existing MVP feature freeze. Production discovery and artifact selection are pending. A representative provider screen, human quality evaluation, and release each require their own evidence and authorization. [M6-G candidate preparation](../docs/acceptance/M6-G-nano-discovery-candidate-preparation.md)

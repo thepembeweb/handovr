@@ -2,15 +2,17 @@ import {
   legacyArtifactProfile,
   legacyOpenAiModel,
   lunaDiscoveryProfile,
+  nanoDiscoveryProfile,
   resolveOpenAiProfile,
 } from "@handovr/contracts";
-import { describe, expect, it } from "vitest";
+import { describe, expect, it, vi } from "vitest";
 import {
   openAiPricingEvidenceSchema,
   readOpenAiResponseAccounting,
 } from "../src/discovery/openai-responses.js";
 
 const luna = resolveOpenAiProfile("discovery", lunaDiscoveryProfile);
+const nano = resolveOpenAiProfile("discovery", nanoDiscoveryProfile);
 const legacy = resolveOpenAiProfile("artifact", legacyArtifactProfile);
 const counts = { input_tokens: 100, output_tokens: 50 };
 const read = (usage: unknown) =>
@@ -400,10 +402,130 @@ describe("shared Responses usage receipt", () => {
   );
 });
 
+describe("Nano Responses accounting", () => {
+  const usage = {
+    ...counts,
+    total_tokens: 150,
+    input_tokens_details: { cached_tokens: 20 },
+    output_tokens_details: { reasoning_tokens: 12 },
+  };
+
+  it.each([
+    ["default", "reported_compatible_rates"],
+    [undefined, "assumed_default_rates"],
+    [null, "assumed_default_rates"],
+  ])(
+    "prices cached input once and reasoning within output for tier %s",
+    (service_tier, confidence) => {
+      const observe = vi.fn();
+      const result = readOpenAiResponseAccounting(
+        { model: nano.modelId, service_tier, usage },
+        nano,
+        2200,
+        observe,
+      );
+      expect(observe).toHaveBeenCalledExactlyOnceWith(
+        expect.objectContaining({ confidence }),
+      );
+      expect(result).toMatchObject({
+        acceptsMetadata: true,
+        accounting: {
+          returnedModelId: nano.modelId,
+          modelIdentity: "exact_match",
+          usageReceipt: "valid",
+          pricingAttribution: "profile_rates",
+        },
+        usage: {
+          inputTokens: 100,
+          outputTokens: 50,
+          cachedInputTokens: 20,
+          reasoningTokens: 12,
+          estimatedMicroUsd: 78.9,
+        },
+      });
+    },
+  );
+
+  it.each([
+    { service_tier: "flex" },
+    { service_tier: "priority" },
+    { service_tier: "auto" },
+    {
+      usage: {
+        ...usage,
+        input_tokens_details: { cached_tokens: 20, cache_write_tokens: 1 },
+      },
+    },
+  ])("retains validated counts without a price for %o", (fields) => {
+    const result = readOpenAiResponseAccounting(
+      { model: nano.modelId, service_tier: "default", usage, ...fields },
+      nano,
+      2200,
+    );
+    expect(result.accounting.pricingAttribution).toBe("unresolved");
+    expect(result.usage).toEqual({
+      inputTokens: 100,
+      outputTokens: 50,
+      cachedInputTokens: 20,
+      reasoningTokens: 12,
+    });
+  });
+
+  it.each([
+    [{ ...usage, input_tokens: -1 }, "invalid_token_count"],
+    [{ ...usage, total_tokens: 149 }, "inconsistent_total"],
+    [{ input_tokens: 399_951, output_tokens: 50 }, "context_limit_exceeded"],
+    [{ ...counts, output_tokens: 2201 }, "output_limit_exceeded"],
+  ] as const)(
+    "rejects the invalid Nano receipt %o",
+    (receipt, usageFailure) => {
+      expect(
+        readOpenAiResponseAccounting(
+          { model: nano.modelId, usage: receipt },
+          nano,
+          2200,
+        ),
+      ).toMatchObject({
+        acceptsMetadata: false,
+        usage: undefined,
+        accounting: {
+          usageReceipt: "invalid",
+          pricingAttribution: "unresolved",
+          usageFailure,
+        },
+      });
+    },
+  );
+
+  it("accepts the Nano context and application output limits at their boundaries", () => {
+    expect(
+      readOpenAiResponseAccounting(
+        {
+          model: nano.modelId,
+          usage: {
+            input_tokens: 397_800,
+            output_tokens: 2200,
+            total_tokens: 400_000,
+          },
+        },
+        nano,
+        2200,
+      ),
+    ).toMatchObject({
+      acceptsMetadata: true,
+      accounting: { usageReceipt: "valid" },
+    });
+  });
+});
+
 describe("shared Responses model assessment", () => {
-  it.each([legacy, luna])(
-    "verifies exact $modelId and uses its prices",
-    (profile) => {
+  it.each([
+    { profile: legacy, expected: 120 },
+    { profile: luna, expected: 35 },
+    { profile: nano, expected: 82.5 },
+  ])(
+    "verifies exact $profile.modelId and uses its prices",
+    ({ profile, expected }) => {
       const result = readOpenAiResponseAccounting(
         { model: profile.modelId, usage: counts },
         profile,
@@ -414,9 +536,7 @@ describe("shared Responses model assessment", () => {
         modelIdentity: "exact_match",
         pricingAttribution: "profile_rates",
       });
-      expect(result.usage?.estimatedMicroUsd).toBe(
-        profile === legacy ? 120 : 35,
-      );
+      expect(result.usage?.estimatedMicroUsd).toBe(expected);
       expect(result.acceptsMetadata).toBe(true);
     },
   );

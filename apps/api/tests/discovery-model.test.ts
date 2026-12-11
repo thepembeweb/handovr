@@ -1,6 +1,12 @@
 import { spawnSync } from "node:child_process";
 import { fileURLToPath } from "node:url";
-import { legacyOpenAiModel, lunaDiscoveryProfile } from "@handovr/contracts";
+import {
+  legacyArtifactProfile,
+  legacyOpenAiModel,
+  lunaDiscoveryProfile,
+  nanoDiscoveryProfile,
+  nanoOpenAiModel,
+} from "@handovr/contracts";
 import { afterEach, describe, expect, it, vi } from "vitest";
 import {
   diagnosticDeadlineMs,
@@ -14,6 +20,7 @@ import {
   type AnalysisContext,
 } from "@handovr/discovery/runtime";
 import {
+  discoveryRequestBody,
   openAiDiscoveryModel,
   supportedDiscoveryModel,
 } from "../src/discovery/model-adapter.js";
@@ -62,10 +69,14 @@ const proposal = {
   spokenResponse: "Who approves the invoice?",
 };
 
-function response(value: unknown, status = "completed") {
+function response(
+  value: unknown,
+  status = "completed",
+  model: string = legacyOpenAiModel,
+) {
   return Response.json({
     status,
-    model: legacyOpenAiModel,
+    model,
     output: [
       {
         type: "message",
@@ -101,7 +112,42 @@ function assertStrictObjects(schema: unknown) {
   for (const item of Object.values(schema)) assertStrictObjects(item);
 }
 
-describe("GPT-6 Luna discovery compatibility", () => {
+const discoveryCandidates = [
+  {
+    name: "GPT-6 Luna",
+    modelId: "gpt-6-luna",
+    profile: lunaDiscoveryProfile,
+    priced: 35,
+    plan: 0.0021,
+    reserve: 0.003,
+    requestSha256:
+      "7f24a6a8f2f70a727d5cfb61abfe1ad85c1ab5346c79931ee243b227960f4b89",
+  },
+  {
+    name: "GPT-5.4 Nano",
+    modelId: nanoOpenAiModel,
+    profile: nanoDiscoveryProfile,
+    priced: 82.5,
+    plan: 0.00475,
+    reserve: 0.006,
+    requestSha256:
+      "60eaab9fc5033cbc9048ff75c45ec423da98216ce30075984d2e4e1e1fc1e66a",
+  },
+] as const;
+
+describe.each(discoveryCandidates)(
+  "$name discovery compatibility",
+  candidateCompatibility,
+);
+
+function candidateCompatibility({
+  modelId,
+  profile,
+  priced,
+  plan,
+  reserve,
+  requestSha256,
+}: (typeof discoveryCandidates)[number]) {
   const reasoning = {
     type: "reasoning",
     summary: [{ type: "summary_text", text: "private fixture" }],
@@ -121,9 +167,9 @@ describe("GPT-6 Luna discovery compatibility", () => {
   const execute = async (payload: Record<string, unknown>) => {
     const transport = vi
       .fn<typeof fetch>()
-      .mockResolvedValue(Response.json({ model: "gpt-6-luna", ...payload }));
+      .mockResolvedValue(Response.json({ model: modelId, ...payload }));
     const model = openAiDiscoveryModel(
-      { apiKey: "fixture", profile: lunaDiscoveryProfile },
+      { apiKey: "fixture", profile },
       transport,
     );
     const result = await model.analyzeTurn(
@@ -131,7 +177,7 @@ describe("GPT-6 Luna discovery compatibility", () => {
       new AbortController().signal,
     );
     expect(transport).toHaveBeenCalledOnce();
-    expect(model.modelProfileId).toBe(lunaDiscoveryProfile);
+    expect(model.modelProfileId).toBe(profile);
     expect(JSON.stringify(result)).not.toContain("private fixture");
     return {
       result,
@@ -152,11 +198,12 @@ describe("GPT-6 Luna discovery compatibility", () => {
         inputTokens: 100,
         outputTokens: 50,
         reasoningTokens: 12,
-        estimatedMicroUsd: 35,
+        estimatedMicroUsd: priced,
       },
+      accounting: { returnedModelId: modelId, modelIdentity: "exact_match" },
     });
     expect(request).toMatchObject({
-      model: "gpt-6-luna",
+      model: modelId,
       store: false,
       tools: [],
       reasoning: { effort: "none" },
@@ -188,9 +235,29 @@ describe("GPT-6 Luna discovery compatibility", () => {
     ],
     ["commentary", "completed", [{ ...message, phase: "commentary" }]],
     [
-      "invalid proposal",
+      "schema violation",
       "completed",
       [{ ...message, content: [{ type: "output_text", text: "{}" }] }],
+    ],
+    [
+      "invalid proposal JSON",
+      "completed",
+      [{ ...message, content: [{ type: "output_text", text: "{" }] }],
+    ],
+    [
+      "extra authority field",
+      "completed",
+      [
+        {
+          ...message,
+          content: [
+            {
+              type: "output_text",
+              text: JSON.stringify({ ...proposal, lifecycle: "completed" }),
+            },
+          ],
+        },
+      ],
     ],
   ] as const)(
     "rejects %s and keeps a verified usage receipt",
@@ -203,7 +270,7 @@ describe("GPT-6 Luna discovery compatibility", () => {
           inputTokens: 100,
           outputTokens: 50,
           reasoningTokens: 12,
-          estimatedMicroUsd: 35,
+          estimatedMicroUsd: priced,
         },
       });
     },
@@ -219,10 +286,10 @@ describe("GPT-6 Luna discovery compatibility", () => {
   });
 
   it.each([
-    ["null receipt", "gpt-6-luna", null, true, "exact_match", "absent"],
+    ["null receipt", modelId, null, true, "exact_match", "absent"],
     [
       "invalid receipt",
-      "gpt-6-luna",
+      modelId,
       { ...usage, input_tokens: -1 },
       false,
       "exact_match",
@@ -230,6 +297,14 @@ describe("GPT-6 Luna discovery compatibility", () => {
     ],
     ["mismatched model", legacyOpenAiModel, usage, false, "mismatch", "valid"],
     ["missing model", undefined, usage, false, "missing", "valid"],
+    [
+      "unsafe model",
+      "https://fixture.invalid/private-fixture",
+      usage,
+      false,
+      "invalid",
+      "valid",
+    ],
   ] as const)(
     "applies the shared policy to %s",
     async (_label, model, supplied, ok, modelIdentity, usageReceipt) => {
@@ -258,56 +333,84 @@ describe("GPT-6 Luna discovery compatibility", () => {
     },
   );
 
-  const runOfflineEnvelope = (profile: string) => {
-    const blocked =
-      'globalThis.fetch = () => { throw new Error("Unexpected network"); };';
-    const cwd = fileURLToPath(new URL("../", import.meta.url));
-    const args = [
-      "--import",
-      "tsx",
-      "--import",
-      "data:text/javascript," + encodeURIComponent(blocked),
-      "scripts/discovery-envelope.mjs",
-    ];
-    const env = {
-      PATH: process.env.PATH,
-      SystemRoot: process.env.SystemRoot,
-      TEMP: process.env.TEMP,
-      TMP: process.env.TMP,
-      OPENAI_API_KEY: "synthetic-private-key",
-      CI: "true",
-    };
-    return spawnSync(process.execPath, [...args, "--profile", profile], {
-      cwd,
-      env,
-      encoding: "utf8",
-      timeout: 12_000,
-    });
-  };
-
   it("builds the representative candidate envelope offline even with a key", () => {
-    const offline = runOfflineEnvelope(lunaDiscoveryProfile);
+    const offline = runOfflineEnvelope(profile);
     expect(offline.status).toBe(0);
     expect(JSON.parse(offline.stdout)).toMatchObject({
       mode: "offline_dry_run",
-      model: "gpt-6-luna",
-      modelProfileId: lunaDiscoveryProfile,
+      model: modelId,
+      modelProfileId: profile,
       scenario: "complete-process",
       adapterEntries: 0,
       transportSubmissions: 0,
       outputTokenLimit: 2200,
-      costPlan: { estimatedMaximumUsd: 0.0021, reserveUsd: 0.003 },
+      requestSha256,
+      costPlan: { estimatedMaximumUsd: plan, reserveUsd: reserve },
     });
-    expect(offline.stdout).not.toContain("synthetic-private-key");
+    expect(offline.stdout).not.toMatch(
+      /synthetic-private-key|"instructions"|"sourceTurnIds"|"newClaims"/u,
+    );
   });
+}
 
-  it("rejects an invalid diagnostic profile without printing it", () => {
-    const invalid = runOfflineEnvelope("synthetic-private-key");
+const runOfflineEnvelope = (profile: string) => {
+  const blocked =
+    'globalThis.fetch = () => { throw new Error("Unexpected network"); };';
+  const cwd = fileURLToPath(new URL("../", import.meta.url));
+  const args = [
+    "--import",
+    "tsx",
+    "--import",
+    "data:text/javascript," + encodeURIComponent(blocked),
+    "scripts/discovery-envelope.mjs",
+  ];
+  const env = {
+    PATH: process.env.PATH,
+    SystemRoot: process.env.SystemRoot,
+    TEMP: process.env.TEMP,
+    TMP: process.env.TMP,
+    OPENAI_API_KEY: "synthetic-private-key",
+    CI: "true",
+  };
+  return spawnSync(process.execPath, [...args, "--profile", profile], {
+    cwd,
+    env,
+    encoding: "utf8",
+    timeout: 12_000,
+  });
+};
+
+it.each(["synthetic-private-key", legacyArtifactProfile])(
+  "rejects an incompatible diagnostic profile %s",
+  (rejectedProfile) => {
+    const invalid = runOfflineEnvelope(rejectedProfile);
     expect(invalid.status).toBe(1);
     expect(invalid.stdout + invalid.stderr).not.toContain(
       "synthetic-private-key",
     );
+  },
+);
+
+it("changes only the exact model and reasoning across the three discovery envelopes", () => {
+  const legacy = JSON.parse(discoveryRequestBody(context));
+  const luna = JSON.parse(discoveryRequestBody(context, lunaDiscoveryProfile));
+  const nano = JSON.parse(discoveryRequestBody(context, nanoDiscoveryProfile));
+  expect(nano).toEqual({
+    ...legacy,
+    model: nanoOpenAiModel,
+    reasoning: { effort: "none" },
   });
+  expect(nano).toEqual({ ...luna, model: nanoOpenAiModel });
+  expect(nano).toMatchObject({
+    input: [{ role: "user", content: JSON.stringify(context.data) }],
+    text: {
+      format: { type: "json_schema", name: "analyze_turn", strict: true },
+    },
+    max_output_tokens: 2200,
+    store: false,
+    tools: [],
+  });
+  expect(nano).not.toHaveProperty("stream");
 });
 
 describe("structured OpenAI discovery adapter", () => {
@@ -570,6 +673,8 @@ describe("standalone discovery diagnostic", () => {
         retryCount: 0,
         transportEntered: false,
         requestBytes: 7849,
+        requestSha256:
+          "f37ea9f8e5dc47046d9a97285be6a3d431cdadd93b5443e122d9fd7ca7f6dc63",
         schemaBytes: 4025,
         promptBytes: 2492,
         outputTokenLimit: 2200,
@@ -871,9 +976,14 @@ describe("standalone discovery diagnostic", () => {
     expect(JSON.stringify(result)).not.toContain("private-cancel-reason");
   });
 
-  it.each(["timeout", "cancelled"])(
-    "keeps a %s result and trace immutable after late completion",
-    async (kind) => {
+  it.each([
+    ["timeout", undefined, legacyOpenAiModel],
+    ["cancelled", undefined, legacyOpenAiModel],
+    ["timeout", nanoDiscoveryProfile, nanoOpenAiModel],
+    ["cancelled", nanoDiscoveryProfile, nanoOpenAiModel],
+  ] as const)(
+    "keeps a %s result for %s and trace immutable after late completion",
+    async (kind, profile, model) => {
       vi.useFakeTimers({
         toFake: ["performance", "clearTimeout", "setTimeout"],
       });
@@ -885,7 +995,10 @@ describe("standalone discovery diagnostic", () => {
             complete = resolve;
           }),
       );
-      const operation = run(transport, { signal: cancellation.signal });
+      const operation = run(transport, {
+        signal: cancellation.signal,
+        ...(profile && { profile }),
+      });
       await vi.advanceTimersByTimeAsync(
         kind === "timeout" ? diagnosticDeadlineMs : 5,
       );
@@ -900,7 +1013,7 @@ describe("standalone discovery diagnostic", () => {
         usage: { state: "unknown" },
       });
       const beforeLate = JSON.stringify(received);
-      complete(response(proposal));
+      complete(response(proposal, "completed", model));
       await vi.advanceTimersByTimeAsync(1);
       expect(JSON.stringify(received)).toBe(beforeLate);
       expect(transport).toHaveBeenCalledTimes(1);
