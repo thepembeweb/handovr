@@ -308,6 +308,27 @@ export function qualityRecordStorage({
     return opened;
   }
 
+  async function readRecord(runId, signal) {
+    if (!runIdentifier.test(runId)) throw new StorageFailure("invalid_run_id");
+    const filename = join(destination, runId + ".json");
+    await verifyDirectory("directory", signal);
+    await pathInfo(filename, false);
+    const handle = await openHandle(filename, "r");
+    try {
+      const { size } = await verifyFile(filename, handle, signal);
+      const bytes = Buffer.alloc(8193);
+      if (size >= bytes.length)
+        throw new StorageFailure("verification_unavailable");
+      const { bytesRead } = await handle.read(bytes, 0, bytes.length, 0);
+      await verifyFile(filename, handle, signal);
+      if (bytesRead !== size)
+        throw new StorageFailure("verification_unavailable");
+      return JSON.parse(bytes.toString("utf8", 0, bytesRead));
+    } finally {
+      await handle.close();
+    }
+  }
+
   return {
     async prepare(signal) {
       try {
@@ -324,27 +345,8 @@ export function qualityRecordStorage({
         throw new StorageFailure("verification_unavailable");
       }
     },
-    async readApproval(runId, signal) {
-      if (!runIdentifier.test(runId))
-        throw new StorageFailure("invalid_run_id");
-      const filename = join(destination, runId + ".json");
-      await verifyDirectory("directory", signal);
-      await pathInfo(filename, false);
-      const handle = await openHandle(filename, "r");
-      try {
-        const { size } = await verifyFile(filename, handle, signal);
-        const bytes = Buffer.alloc(8193);
-        if (size >= bytes.length)
-          throw new StorageFailure("verification_unavailable");
-        const { bytesRead } = await handle.read(bytes, 0, bytes.length, 0);
-        await verifyFile(filename, handle, signal);
-        if (bytesRead !== size)
-          throw new StorageFailure("verification_unavailable");
-        return JSON.parse(bytes.toString("utf8", 0, bytesRead));
-      } finally {
-        await handle.close();
-      }
-    },
+    readApproval: readRecord,
+    readReconciliation: readRecord,
     async write(record, signal, { durable = false } = {}) {
       if (typeof record.runId !== "string" || !runIdentifier.test(record.runId))
         throw new StorageFailure("invalid_run_id");

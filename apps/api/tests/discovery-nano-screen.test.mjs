@@ -40,7 +40,11 @@ function approval(overrides = {}) {
     runId: nanoApprovalRecordId,
     assignment: "M6-G-LA01",
     ownerApprovalRef: "synthetic approval",
-    reconciliationRef: "synthetic reconciliation",
+    reconciliationRef: "6138f24d-7e89-43fa-b1bd-36b46cfb08b3",
+    sourceProjectScope: {
+      organizationId: "org-Synthetic",
+      projectId: "proj_HandovrTest",
+    },
     restrictedEvidenceApproved: true,
     projectAccessVerified: true,
     noPendingScreen: true,
@@ -56,25 +60,63 @@ function approval(overrides = {}) {
       "60eaab9fc5033cbc9048ff75c45ec423da98216ce30075984d2e4e1e1fc1e66a",
     billingBasis: "global-standard",
     pricingVerifiedAt: now,
-    postedDataCutoff: now,
+    pricingEvidenceRef: "synthetic pricing evidence",
+    postedDataCutoff: new Date(Date.parse(now) - 60_000).toISOString(),
     reconciledAt: now,
     approvedAt: now,
     observationWindowMs: 20_000,
     maximumRequests: 1,
-    maximumUsd: "0.00600000",
-    verifiedEstimateUsd: "0.00475000",
-    postedUsd: "0.00340805",
-    heldReservesUsd: "0.05700000",
-    remainingUsd: "0.18959195",
+    maximumUsd: "0.006000000",
+    verifiedEstimateUsd: "0.004750000",
+    postedUsd: "0.003968725",
+    heldReservesUsd: "0.057000000",
+    remainingUsd: "0.189031275",
     ...overrides,
   };
 }
 
-function memoryStorage(raw) {
+function reconciliation(raw = approval(), overrides = {}) {
+  const cutoff = raw.postedDataCutoff;
+  return {
+    runId: raw.reconciliationRef,
+    assignment: "M6-G-LA01",
+    sourceProjectScope: raw.sourceProjectScope,
+    sourceExportSha256: "a".repeat(64),
+    reportingPeriodStart: new Date(
+      Date.parse(cutoff) - 86400_000,
+    ).toISOString(),
+    reportingPeriodEnd: raw.reconciledAt,
+    lastPopulatedBucketEnd: cutoff,
+    exportGeneratedAt: null,
+    downloadedAt: raw.reconciledAt,
+    cutoffStatus: "verified",
+    providerPostingCutoff: cutoff,
+    postingCutoffEvidence: {
+      kind: "provider-confirmed-completeness",
+      reference: "synthetic provider confirmation",
+      confirmedThrough: cutoff,
+    },
+    costRows: [
+      {
+        ...raw.sourceProjectScope,
+        lineItem: "synthetic usage",
+        bucketEnd: cutoff,
+        amountUsd: raw.postedUsd,
+        currency: "USD",
+      },
+    ],
+    heldReservesUsd: raw.heldReservesUsd,
+    delayedPostingStatus: "resolved",
+    ...overrides,
+  };
+}
+
+function memoryStorage(raw, evidence) {
   const entries = new Map();
   return {
     prepare: vi.fn(),
     readApproval: vi.fn(async () => raw),
+    readReconciliation: vi.fn(async () => evidence ?? reconciliation(raw)),
     write: vi.fn(async (record) => {
       if (entries.has(record.runId)) throw new Error("already consumed");
       entries.set(record.runId, record);
@@ -124,10 +166,11 @@ async function scriptedResponse(context, overrides = {}, content) {
 
 function setup({
   raw = approval(),
+  evidence,
   readCleanSource = () => sha,
   ...options
 } = {}) {
-  const storage = options.storage ?? memoryStorage(raw);
+  const storage = options.storage ?? memoryStorage(raw, evidence);
   const tokenize = options.tokenize ?? vi.fn(() => ({ counts: [2400] }));
   const transport =
     options.transport ??
@@ -180,6 +223,7 @@ describe("M6-G-LA01 operator admission", () => {
     ["duplicate argument", [...args, "--screen-nano"]],
     ["unknown argument", [...args, "--other"]],
     ["offline", [...args, "--dry-run"]],
+    ["untrusted cap override", [...args, "--maximum-usd", "0.010000000"]],
   ])("rejects %s", async (_label, invalidArgs) => {
     const { run, transport } = setup();
     await expect(run({ args: invalidArgs })).rejects.toThrow();
@@ -196,13 +240,29 @@ describe("M6-G-LA01 operator admission", () => {
     ["wrong turn", "turn", 2],
     ["multiple requests", "maximumRequests", 2],
     ["regional billing", "billingBasis", "regional"],
-    ["different max expenditure", "maximumUsd", "0.00500000"],
+    ["different max expenditure", "maximumUsd", "0.005000000"],
+    ["larger max expenditure", "maximumUsd", "0.006000001"],
+    ["eight-decimal maximum", "maximumUsd", "0.00600000"],
+    ["eight-decimal estimate", "verifiedEstimateUsd", "0.00475000"],
+    ["eight-decimal posted spend", "postedUsd", "0.00396872"],
+    ["eight-decimal reserve", "heldReservesUsd", "0.05700000"],
+    ["eight-decimal allowance", "remainingUsd", "0.18903127"],
+    ["missing posting cutoff", "postedDataCutoff", missing],
+    ["future posting cutoff", "postedDataCutoff", "2099-01-01T00:00:00Z"],
+    [
+      "cutoff later than reconciliation",
+      "reconciledAt",
+      "2001-01-01T00:00:00Z",
+    ],
+    ["missing pricing evidence", "pricingEvidenceRef", missing],
+    ["stale pricing evidence", "pricingVerifiedAt", "2001-01-01T00:00:00Z"],
+    ["operator acting as observer", "observer", userInfo().username],
     ["unapproved window", "observationWindowMs", 20001],
     ["unapproved evidence", "restrictedEvidenceApproved", false],
     ["uncertain earlier attempt", "noPendingScreen", false],
     ["stale cutoff", "postedDataCutoff", "2001-01-01T00:00:00Z"],
-    ["unreconciled amounts", "postedUsd", "0.00900000"],
-    ["released historic reserves", "heldReservesUsd", "0.05400000"],
+    ["unreconciled amounts", "postedUsd", "0.009000000"],
+    ["released historic reserves", "heldReservesUsd", "0.054000000"],
     ["different operator host", "host", "synthetic-other-host"],
     ["different source SHA", "sourceSha", "b".repeat(40)],
   ])("rejects approval with %s", async (_label, key, value) => {
@@ -257,7 +317,9 @@ describe("M6-G-LA01 operator admission", () => {
     try {
       const initial = qualityRecordStorage({ root });
       await initial.prepare();
-      await initial.write(approval());
+      const deposit = approval();
+      await initial.write(deposit);
+      await initial.write(reconciliation(deposit));
       const transport = vi.fn(async () => {
         const { context } = await prepareComparisonFixture(fixture);
         return scriptedResponse(context);
@@ -310,6 +372,213 @@ describe("M6-G-LA01 operator admission", () => {
   }, 60_000);
 });
 
+describe("Nano financial admission", () => {
+  it.each([
+    ["cap boundary", "0.187000000", "0.057000000", "0.006000000", true],
+    ["one nano below cap", "0.187000001", "0.057000000", "0.005999999", false],
+    ["one nano above cap", "0.186999999", "0.057000000", "0.006000001", true],
+    [
+      "one nano below reserve",
+      "0.003968725",
+      "0.056999999",
+      "0.189031276",
+      false,
+    ],
+    [
+      "one nano above reserve",
+      "0.003968725",
+      "0.057000001",
+      "0.189031274",
+      true,
+    ],
+    ["ceiling exhausted", "0.250000000", "0.057000000", "0.000000000", false],
+    ["above ceiling", "0.250000001", "0.057000000", "0.000000000", false],
+    [
+      "posted plus holds above ceiling",
+      "0.194000000",
+      "0.057000000",
+      "0.000000000",
+      false,
+    ],
+    ["negative remaining", "0.194000000", "0.057000000", "-0.001000000", false],
+    [
+      "one nano ledger mismatch",
+      "0.003968725",
+      "0.057000000",
+      "0.189031276",
+      false,
+    ],
+  ])(
+    "checks %s in integer nanodollars",
+    async (_label, postedUsd, heldReservesUsd, remainingUsd, accepted) => {
+      const raw = approval({ postedUsd, heldReservesUsd, remainingUsd });
+      const { run, storage, transport } = setup({ raw });
+      if (accepted) {
+        await expect(run()).resolves.toMatchObject({
+          report: { maximumUsd: "0.006000000", transportSubmissions: 1 },
+        });
+        expect(transport).toHaveBeenCalledOnce();
+      } else {
+        await expect(run()).rejects.toThrow(
+          /restricted owner approval|reconciled allowance/,
+        );
+        expect(storage.write).not.toHaveBeenCalled();
+        expect(transport).not.toHaveBeenCalled();
+      }
+    },
+  );
+
+  it("matches exact nine-decimal source rows and keeps estimates out of posted expenditure", async () => {
+    const raw = approval();
+    const evidence = reconciliation(raw);
+    const [row] = evidence.costRows;
+    evidence.costRows = [
+      { ...row, amountUsd: "0.003968724" },
+      { ...row, amountUsd: "0.000000001", lineItem: "synthetic second item" },
+    ];
+    const { run } = setup({ raw, evidence });
+    const { report } = await run();
+    expect(report.usage.estimatedMicroUsd).toBe(325);
+    expect(report).not.toHaveProperty("postedUsd");
+    expect(() => JSON.stringify(report)).not.toThrow();
+  });
+
+  it.each([
+    [
+      "absent cutoff with blank subsequent bucket",
+      (e) => ({
+        ...e,
+        cutoffStatus: "unavailable",
+        providerPostingCutoff: null,
+        postingCutoffEvidence: null,
+        reportingPeriodEnd: new Date(Date.now() + 86400_000).toISOString(),
+      }),
+    ],
+    [
+      "export generation only",
+      (e) => ({
+        ...e,
+        exportGeneratedAt: e.downloadedAt,
+        postingCutoffEvidence: null,
+      }),
+    ],
+    [
+      "last populated bucket only",
+      (e) => ({
+        ...e,
+        postingCutoffEvidence: {
+          ...e.postingCutoffEvidence,
+          kind: "last-populated-bucket",
+        },
+      }),
+    ],
+    [
+      "reporting period end",
+      (e) => ({
+        ...e,
+        providerPostingCutoff: e.reportingPeriodEnd,
+      }),
+    ],
+    [
+      "future provider cutoff",
+      (e) => ({
+        ...e,
+        providerPostingCutoff: new Date(Date.now() + 86400_000).toISOString(),
+      }),
+    ],
+    [
+      "wrong project scope",
+      (e) => ({
+        ...e,
+        sourceProjectScope: {
+          ...e.sourceProjectScope,
+          projectId: "proj_Other",
+        },
+      }),
+    ],
+    [
+      "mixed-project cost rows",
+      (e) => ({
+        ...e,
+        costRows: [
+          ...e.costRows,
+          { ...e.costRows[0], projectId: "proj_Other" },
+        ],
+      }),
+    ],
+    [
+      "wrong currency",
+      (e) => ({
+        ...e,
+        costRows: [{ ...e.costRows[0], currency: "EUR" }],
+      }),
+    ],
+    [
+      "export captured before the cutoff",
+      (e) => ({
+        ...e,
+        exportGeneratedAt: e.reportingPeriodStart,
+      }),
+    ],
+    [
+      "mixed-organization cost rows",
+      (e) => ({
+        ...e,
+        costRows: [{ ...e.costRows[0], organizationId: "org-Other" }],
+      }),
+    ],
+    [
+      "missing source evidence",
+      (e) => ({ ...e, sourceExportSha256: undefined }),
+    ],
+    [
+      "unresolved delayed charges",
+      (e) => ({ ...e, delayedPostingStatus: "unresolved" }),
+    ],
+    ["different record ID", (e) => ({ ...e, runId: nanoApprovalRecordId })],
+    [
+      "different held reserves",
+      (e) => ({ ...e, heldReservesUsd: "0.057000001" }),
+    ],
+    [
+      "estimate instead of posted spend",
+      (e) => ({
+        ...e,
+        costRows: [{ ...e.costRows[0], amountUsd: "0.004750000" }],
+      }),
+    ],
+    [
+      "sub-nanodollar provider source precision",
+      (e) => ({
+        ...e,
+        costRows: [{ ...e.costRows[0], amountUsd: "0.0039687251" }],
+      }),
+    ],
+  ])("blocks %s before a marker or submission", async (_label, change) => {
+    const raw = approval();
+    const { run, storage, transport } = setup({
+      raw,
+      evidence: change(reconciliation(raw)),
+    });
+    await expect(run()).rejects.toThrow(
+      /reconciliation|cost rows|posted expenditure/,
+    );
+    expect(storage.write).not.toHaveBeenCalled();
+    expect(transport).not.toHaveBeenCalled();
+  });
+
+  it.each([
+    ["approval deposit", "readApproval"],
+    ["reconciliation record", "readReconciliation"],
+  ])("blocks a missing restricted %s", async (recordName, read) => {
+    const { run, storage, transport } = setup();
+    storage[read].mockRejectedValueOnce(new Error("synthetic missing file"));
+    await expect(run()).rejects.toThrow(`restricted ${recordName}`);
+    expect(storage.write).not.toHaveBeenCalled();
+    expect(transport).not.toHaveBeenCalled();
+  });
+});
+
 describe("R02 marker durability admission", () => {
   it.each(["write", "file sync", "directory sync"])(
     "fails closed before entering transport on marker %s failure",
@@ -344,7 +613,9 @@ describe("R02 marker durability admission", () => {
         root,
         windows: async () => restrictedAcl,
       });
-      await storage.write(approval());
+      const deposit = approval();
+      await storage.write(deposit);
+      await storage.write(reconciliation(deposit));
       execFileSync(
         process.execPath,
         [
@@ -384,7 +655,7 @@ describe("R02 marker durability admission", () => {
         },
       );
       const files = await readdir(directory);
-      expect(files).toHaveLength(3);
+      expect(files).toHaveLength(4);
       const records = await Promise.all(
         files.map(async (file) =>
           JSON.parse(await readFile(join(directory, file), "utf8")),
