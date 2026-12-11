@@ -1,4 +1,5 @@
 import { execFile } from "node:child_process";
+import { constants } from "node:fs";
 import { lstat, mkdir, open, realpath } from "node:fs/promises";
 import { join, relative, resolve } from "node:path";
 import { fileURLToPath } from "node:url";
@@ -239,9 +240,11 @@ function verifyUnix(info, mode) {
 export function qualityRecordStorage({
   root = rootDirectory,
   windows = process.platform === "win32" ? inspectWindows : undefined,
+  openHandle = open,
 } = {}) {
   const approvedRoot = resolve(root);
   const destination = join(approvedRoot, directoryName);
+  const supportsDirectorySync = process.platform === "linux" && !windows;
 
   async function verifyDirectory(operation, signal) {
     const parent = await pathInfo(approvedRoot, true);
@@ -259,6 +262,50 @@ export function qualityRecordStorage({
       throw new StorageFailure("unsafe_path");
     if (!windows) verifyUnix(directory, 0o700);
     signal?.throwIfAborted();
+    return { parent, directory };
+  }
+
+  async function syncDirectory(path, expected, signal) {
+    const flags =
+      constants.O_RDONLY | constants.O_DIRECTORY | constants.O_NOFOLLOW;
+    const handle = await openHandle(path, flags);
+    try {
+      const opened = await handle.stat();
+      const verifyPath = async () => {
+        const named = await pathInfo(path, true);
+        if (
+          !opened.isDirectory() ||
+          [opened, named].some(
+            ({ dev, ino }) => dev !== expected.dev || ino !== expected.ino,
+          )
+        )
+          throw new StorageFailure("unsafe_path");
+        if (path === destination) verifyUnix(named, 0o700);
+        signal?.throwIfAborted();
+      };
+      await verifyPath();
+      await handle.sync();
+      await verifyPath();
+    } finally {
+      await handle.close();
+    }
+  }
+
+  async function verifyFile(filename, handle, signal) {
+    const [entry, opened] = await Promise.all([
+      pathInfo(filename, false),
+      handle.stat(),
+    ]);
+    if (
+      entry.ino !== opened.ino ||
+      entry.dev !== opened.dev ||
+      opened.nlink !== 1
+    )
+      throw new StorageFailure("unsafe_path");
+    if (windows) await verifyWindows(windows, filename, "record", signal);
+    else verifyUnix(opened, 0o600);
+    signal?.throwIfAborted();
+    return opened;
   }
 
   return {
@@ -277,33 +324,51 @@ export function qualityRecordStorage({
         throw new StorageFailure("verification_unavailable");
       }
     },
-    async write(record, signal) {
+    async readApproval(runId, signal) {
+      if (!runIdentifier.test(runId))
+        throw new StorageFailure("invalid_run_id");
+      const filename = join(destination, runId + ".json");
+      await verifyDirectory("directory", signal);
+      await pathInfo(filename, false);
+      const handle = await openHandle(filename, "r");
+      try {
+        const { size } = await verifyFile(filename, handle, signal);
+        const bytes = Buffer.alloc(8193);
+        if (size >= bytes.length)
+          throw new StorageFailure("verification_unavailable");
+        const { bytesRead } = await handle.read(bytes, 0, bytes.length, 0);
+        await verifyFile(filename, handle, signal);
+        if (bytesRead !== size)
+          throw new StorageFailure("verification_unavailable");
+        return JSON.parse(bytes.toString("utf8", 0, bytesRead));
+      } finally {
+        await handle.close();
+      }
+    },
+    async write(record, signal, { durable = false } = {}) {
       if (typeof record.runId !== "string" || !runIdentifier.test(record.runId))
         throw new StorageFailure("invalid_run_id");
       const filename = join(destination, record.runId + ".json");
       try {
-        await verifyDirectory("directory", signal);
-        const handle = await open(filename, "wx", 0o600);
+        const { parent, directory } = await verifyDirectory(
+          "directory",
+          signal,
+        );
+        const handle = await openHandle(filename, "wx", 0o600);
         try {
-          const verifyFile = async () => {
-            const [entry, opened] = await Promise.all([
-              pathInfo(filename, false),
-              handle.stat(),
-            ]);
-            if (
-              entry.ino !== opened.ino ||
-              entry.dev !== opened.dev ||
-              opened.nlink !== 1
-            )
-              throw new StorageFailure("unsafe_path");
-            if (windows)
-              await verifyWindows(windows, filename, "record", signal);
-            else verifyUnix(opened, 0o600);
-            signal?.throwIfAborted();
-          };
-          await verifyFile();
+          await verifyFile(filename, handle, signal);
           await handle.writeFile(JSON.stringify(record, null, 2) + "\n");
-          await verifyFile();
+          if (durable) {
+            await handle.sync();
+            // Windows keeps file sync and exclusive creation. Namespace
+            // persistence through the Windows Node API is unverified.
+            if (supportsDirectorySync) {
+              await syncDirectory(destination, directory, signal);
+              // Persist the storage directory itself if prepare just made it.
+              await syncDirectory(approvedRoot, parent, signal);
+            }
+          }
+          await verifyFile(filename, handle, signal);
         } finally {
           await handle.close();
         }

@@ -1,0 +1,913 @@
+import { execFileSync } from "node:child_process";
+import {
+  mkdir,
+  mkdtemp,
+  readFile,
+  readdir,
+  realpath,
+  rm,
+} from "node:fs/promises";
+import { hostname, tmpdir, userInfo } from "node:os";
+import { dirname, join } from "node:path";
+import process from "node:process";
+import { fileURLToPath, URL } from "node:url";
+import { nanoDiscoveryProfile, nanoOpenAiModel } from "@handovr/contracts";
+import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
+import {
+  scriptedModel,
+  wireProposal,
+} from "../../../packages/discovery/tests/evaluation/scripted-model.ts";
+import { simulation } from "../../../packages/discovery/tests/evaluation/simulation.ts";
+import { prepareComparisonFixture } from "../scripts/discovery-evaluation.mjs";
+import {
+  nanoApprovalRecordId,
+  runNanoScreen,
+} from "../scripts/discovery-nano-screen.mjs";
+import { qualityRecordStorage } from "../scripts/discovery-quality-storage.mjs";
+import { selectDiscoveryDiagnostic } from "../src/discovery/diagnostic.ts";
+
+const { AbortController, Response } = globalThis;
+const sha = "a".repeat(40);
+const profileArgs = ["--profile", nanoDiscoveryProfile];
+const args = ["--screen-nano", ...profileArgs];
+const signal = () => new AbortController().signal;
+const fixture = { scenario: "complete-process", turn: 1, prompt: "control" };
+const missing = "__missing__";
+
+function approval(overrides = {}) {
+  const now = new Date(Date.now() - 1000).toISOString();
+  return {
+    runId: nanoApprovalRecordId,
+    assignment: "M6-G-LA01",
+    ownerApprovalRef: "synthetic approval",
+    reconciliationRef: "synthetic reconciliation",
+    restrictedEvidenceApproved: true,
+    projectAccessVerified: true,
+    noPendingScreen: true,
+    operator: userInfo().username,
+    observer: "synthetic observer",
+    host: hostname(),
+    sourceSha: sha,
+    profile: nanoDiscoveryProfile,
+    model: nanoOpenAiModel,
+    scenario: fixture.scenario,
+    turn: 1,
+    envelopeSha:
+      "60eaab9fc5033cbc9048ff75c45ec423da98216ce30075984d2e4e1e1fc1e66a",
+    billingBasis: "global-standard",
+    pricingVerifiedAt: now,
+    postedDataCutoff: now,
+    reconciledAt: now,
+    approvedAt: now,
+    observationWindowMs: 20_000,
+    maximumRequests: 1,
+    maximumUsd: "0.00600000",
+    verifiedEstimateUsd: "0.00475000",
+    postedUsd: "0.00340805",
+    heldReservesUsd: "0.05700000",
+    remainingUsd: "0.18959195",
+    ...overrides,
+  };
+}
+
+function memoryStorage(raw) {
+  const entries = new Map();
+  return {
+    prepare: vi.fn(),
+    readApproval: vi.fn(async () => raw),
+    write: vi.fn(async (record) => {
+      if (entries.has(record.runId)) throw new Error("already consumed");
+      entries.set(record.runId, record);
+    }),
+  };
+}
+
+function usage(input, output, details = {}) {
+  return {
+    input_tokens: input,
+    output_tokens: output,
+    total_tokens: input + output,
+    input_tokens_details: { cached_tokens: 0, ...details },
+    output_tokens_details: { reasoning_tokens: 0 },
+  };
+}
+
+async function scriptedResponse(context, overrides = {}, content) {
+  const original = await scriptedModel(fixture.scenario, () => {}).analyzeTurn(
+    context,
+    signal(),
+  );
+  expect(original.ok).toBe(true);
+  return Response.json(
+    {
+      model: nanoOpenAiModel,
+      status: "completed",
+      service_tier: "default",
+      usage: usage(1000, 100, { cache_write_tokens: 0 }),
+      output: [
+        {
+          type: "message",
+          role: "assistant",
+          content: content ?? [
+            {
+              type: "output_text",
+              text: JSON.stringify(wireProposal(original.value)),
+            },
+          ],
+        },
+      ],
+      ...overrides,
+    },
+    { headers: { "x-request-id": "req_syntheticprivate" } },
+  );
+}
+
+function setup({
+  raw = approval(),
+  readCleanSource = () => sha,
+  ...options
+} = {}) {
+  const storage = options.storage ?? memoryStorage(raw);
+  const tokenize = options.tokenize ?? vi.fn(() => ({ counts: [2400] }));
+  const transport =
+    options.transport ??
+    vi.fn(async () => {
+      const { context } = await prepareComparisonFixture(fixture);
+      return scriptedResponse(context);
+    });
+  const run = (input = {}) =>
+    runNanoScreen(
+      {
+        args,
+        signal: signal(),
+        apiKey: "offline-synthetic-key",
+        ...input,
+      },
+      { ...options, transport, storage, tokenize, readCleanSource },
+    );
+  return { run, transport, storage };
+}
+
+beforeEach(() => {
+  vi.stubEnv("CI", "");
+  vi.stubEnv("GITHUB_ACTIONS", "");
+});
+afterEach(() => {
+  vi.useRealTimers();
+  vi.unstubAllEnvs();
+});
+
+describe("M6-G-LA01 operator admission", () => {
+  it("requires the dedicated mode and leaves ordinary Nano admission offline", () => {
+    expect(selectDiscoveryDiagnostic(args).mode).toBe(
+      "nano_one_request_screen",
+    );
+    expect(selectDiscoveryDiagnostic(profileArgs).mode).toBe("offline_dry_run");
+    expect(() =>
+      selectDiscoveryDiagnostic([...profileArgs, "--execute-live"]),
+    ).toThrow(/offline/);
+  });
+
+  it.each([
+    [
+      "wrong profile",
+      ["--screen-nano", "--profile", "openai-6-luna-discovery-v1"],
+    ],
+    ["streaming", [...args, "--stream"]],
+    ["historical mode", [...args, "--prompt", "control"]],
+    ["retention", [...args, "--retain-quality-record"]],
+    ["ordinary live", [...args, "--execute-live"]],
+    ["duplicate argument", [...args, "--screen-nano"]],
+    ["unknown argument", [...args, "--other"]],
+    ["offline", [...args, "--dry-run"]],
+  ])("rejects %s", async (_label, invalidArgs) => {
+    const { run, transport } = setup();
+    await expect(run({ args: invalidArgs })).rejects.toThrow();
+    expect(transport).not.toHaveBeenCalled();
+  });
+
+  it.each([
+    ["owner approval", "ownerApprovalRef", missing],
+    ["reconciliation", "reconciliationRef", missing],
+    ["verified estimate", "verifiedEstimateUsd", missing],
+    ["wrong model", "model", "gpt-5.4-nano"],
+    ["wrong profile", "profile", "openai-6-luna-discovery-v1"],
+    ["wrong fixture", "scenario", "expense-approval"],
+    ["wrong turn", "turn", 2],
+    ["multiple requests", "maximumRequests", 2],
+    ["regional billing", "billingBasis", "regional"],
+    ["different max expenditure", "maximumUsd", "0.00500000"],
+    ["unapproved window", "observationWindowMs", 20001],
+    ["unapproved evidence", "restrictedEvidenceApproved", false],
+    ["uncertain earlier attempt", "noPendingScreen", false],
+    ["stale cutoff", "postedDataCutoff", "2001-01-01T00:00:00Z"],
+    ["unreconciled amounts", "postedUsd", "0.00900000"],
+    ["released historic reserves", "heldReservesUsd", "0.05400000"],
+    ["different operator host", "host", "synthetic-other-host"],
+    ["different source SHA", "sourceSha", "b".repeat(40)],
+  ])("rejects approval with %s", async (_label, key, value) => {
+    const raw = approval({ [key]: value === missing ? undefined : value });
+    const { run, transport, storage } = setup({ raw });
+    await expect(run()).rejects.toThrow();
+    expect(storage.write).not.toHaveBeenCalled();
+    expect(transport).not.toHaveBeenCalled();
+  });
+
+  it.each(["CI", "GITHUB_ACTIONS"])(
+    "rejects %s before touching approval",
+    async (variable) => {
+      vi.stubEnv(variable, "true");
+      const { run, storage, transport } = setup();
+      await expect(run()).rejects.toThrow(/outside CI/);
+      expect(storage.prepare).not.toHaveBeenCalled();
+      expect(transport).not.toHaveBeenCalled();
+    },
+  );
+
+  it.each([undefined, "b".repeat(40)])(
+    "fails closed on a dirty or changed checkout (%s)",
+    async (current) => {
+      const readCleanSource = vi
+        .fn()
+        .mockReturnValueOnce(sha)
+        .mockReturnValue(current);
+      const { run, storage, transport } = setup({ readCleanSource });
+      await expect(run()).rejects.toThrow(/Source changed/);
+      expect(storage.write).not.toHaveBeenCalled();
+      expect(transport).not.toHaveBeenCalled();
+    },
+  );
+
+  it("refuses a different context even when fixture labels match", async () => {
+    const prepared = await prepareComparisonFixture(fixture);
+    prepared.context.data.priorQuestionKeys.push("different-context");
+    const { run, transport } = setup({ prepareFixture: async () => prepared });
+    await expect(run()).rejects.toThrow(/approved envelope/);
+    expect(transport).not.toHaveBeenCalled();
+  });
+
+  it("requires a local tokenizer with room for provider framing", async () => {
+    const { run, transport } = setup({ tokenize: () => ({ counts: [9900] }) });
+    await expect(run()).rejects.toThrow(/padded input budget/);
+    expect(transport).not.toHaveBeenCalled();
+  });
+
+  it("admits only one simultaneous invocation and consumes approval across storage instances", async () => {
+    const root = await realpath(await mkdtemp(join(tmpdir(), "handovr-nano-")));
+    try {
+      const initial = qualityRecordStorage({ root });
+      await initial.prepare();
+      await initial.write(approval());
+      const transport = vi.fn(async () => {
+        const { context } = await prepareComparisonFixture(fixture);
+        return scriptedResponse(context);
+      });
+      const launch = () =>
+        setup({ storage: qualityRecordStorage({ root }), transport }).run();
+      const attempts = await Promise.allSettled([launch(), launch()]);
+      expect(attempts.map(({ status }) => status).sort()).toEqual([
+        "fulfilled",
+        "rejected",
+      ]);
+      // Load the runner and its restricted store again in a fresh process.
+      execFileSync(
+        process.execPath,
+        [
+          "--import",
+          "tsx",
+          "--input-type=module",
+          "-e",
+          `
+          import { runNanoScreen } from "./scripts/discovery-nano-screen.mjs";
+          import { qualityRecordStorage } from "./scripts/discovery-quality-storage.mjs";
+          await runNanoScreen({
+            args: ${JSON.stringify(args)},
+            apiKey: "offline-synthetic-key",
+            signal: new AbortController().signal,
+          }, {
+            transport: () => { throw new Error("replay reached transport"); },
+            readCleanSource: () => "a".repeat(40),
+            storage: qualityRecordStorage({ root: process.argv[1] }),
+            tokenize: () => ({ counts: [2400] }),
+          }).then(
+            () => { throw new Error("replay was accepted"); },
+            (error) => { if (error.code !== "record_exists") throw error; },
+          );
+        `,
+          root,
+        ],
+        {
+          cwd: fileURLToPath(new URL("../", import.meta.url)),
+          stdio: "pipe",
+          timeout: 20_000,
+          windowsHide: true,
+        },
+      );
+      expect(transport).toHaveBeenCalledOnce();
+    } finally {
+      await rm(root, { recursive: true, force: true });
+    }
+  }, 60_000);
+});
+
+describe("R02 marker durability admission", () => {
+  it.each(["write", "file sync", "directory sync"])(
+    "fails closed before entering transport on marker %s failure",
+    async (phase) => {
+      const { run, storage, transport } = setup();
+      storage.write.mockRejectedValueOnce(
+        new Error(`synthetic marker ${phase} failure`),
+      );
+      await expect(run()).rejects.toThrow(`marker ${phase} failure`);
+      expect(storage.write).toHaveBeenCalledExactlyOnceWith(
+        expect.objectContaining({ state: "consumed" }),
+        expect.anything(),
+        { durable: true },
+      );
+      expect(transport).not.toHaveBeenCalled();
+    },
+  );
+
+  it("retains the unconfirmed record when the process exits before late headers", async () => {
+    const temp = await realpath(tmpdir());
+    const root = await mkdtemp(join(temp, "handovr-nano-exit-"));
+    try {
+      const directory = join(root, ".m6-evaluation-records");
+      await mkdir(directory, { mode: 0o700 });
+      const restrictedAcl = {
+        status: "inspected",
+        ownerMatches: true,
+        protected: true,
+        entries: [{ principal: "operator", flags: 3, fullControl: true }],
+      };
+      const storage = qualityRecordStorage({
+        root,
+        windows: async () => restrictedAcl,
+      });
+      await storage.write(approval());
+      execFileSync(
+        process.execPath,
+        [
+          "--import",
+          "tsx",
+          "--input-type=module",
+          "-e",
+          `
+          import { runNanoScreen } from "./scripts/discovery-nano-screen.mjs";
+          import { qualityRecordStorage } from "./scripts/discovery-quality-storage.mjs";
+          const controller = new AbortController();
+          const { report } = await runNanoScreen({
+            args: ${JSON.stringify(args)},
+            apiKey: "offline-synthetic-key",
+            signal: controller.signal,
+          }, {
+            readCleanSource: () => "a".repeat(40),
+            storage: qualityRecordStorage({
+              root: process.argv[1], windows: async () => (${JSON.stringify(restrictedAcl)}),
+            }),
+            tokenize: () => ({ counts: [2400] }),
+            transport: () => {
+              queueMicrotask(() => controller.abort());
+              return new Promise(() => {});
+            },
+          });
+          if (report.outcome !== "cancelled" || report.transportSubmissions !== 1)
+            throw new Error("Expected one interrupted scripted submission.");
+        `,
+          root,
+        ],
+        {
+          cwd: fileURLToPath(new URL("../", import.meta.url)),
+          stdio: "pipe",
+          timeout: 20_000,
+          windowsHide: true,
+        },
+      );
+      const files = await readdir(directory);
+      expect(files).toHaveLength(3);
+      const records = await Promise.all(
+        files.map(async (file) =>
+          JSON.parse(await readFile(join(directory, file), "utf8")),
+        ),
+      );
+      const report = records.find(
+        ({ transportDisposition }) => transportDisposition === "unconfirmed",
+      );
+      expect(report).toMatchObject({
+        outcome: "cancelled",
+        application: null,
+        transportSubmissions: 1,
+      });
+      expect(report).not.toHaveProperty("providerRequestId");
+      expect(records).toContainEqual(
+        expect.objectContaining({
+          runId: report.executionId,
+          state: "consumed",
+        }),
+      );
+      expect(
+        records.some(({ reconciliationStatus }) => reconciliationStatus),
+      ).toBe(false);
+    } finally {
+      expect(dirname(await realpath(root))).toBe(temp);
+      await rm(root, { recursive: true, force: true });
+    }
+  }, 30_000);
+});
+
+describe("M6-G-LA01 receipt and proposal validation", () => {
+  it("applies the validated proposal and keeps provider identity out of the public result", async () => {
+    const { run, transport, storage } = setup();
+    const { report, exitCode } = await run();
+    expect(exitCode).toBe(0);
+    expect(report).toMatchObject({
+      mode: "scripted_transport",
+      transportSubmissions: 1,
+      retryCount: 0,
+      fallbackCount: 0,
+      providerCompleted: true,
+      proposalSchemaValid: true,
+      applicationDeadline: "pass",
+      application: { committed: true },
+      responseAccounting: {
+        returnedModelId: nanoOpenAiModel,
+        usageReceipt: "valid",
+      },
+      pricing: {
+        attribution: "profile_rates",
+        reportedServiceTier: "default",
+        cacheWriteTokens: 0,
+      },
+      usage: { state: "known", totalTokens: 1100, estimatedMicroUsd: 325 },
+    });
+    const marks = Object.values(report.milestonesMsSinceProcessStart);
+    expect(
+      marks.every(
+        (value, i) => value !== null && (!i || value >= marks[i - 1]),
+      ),
+    ).toBe(true);
+    expect(transport).toHaveBeenCalledOnce();
+    expect(JSON.stringify(report)).not.toMatch(
+      /req_syntheticprivate|offline-synthetic-key|proposal":/,
+    );
+    expect(storage.write).toHaveBeenNthCalledWith(
+      2,
+      { ...report, providerRequestId: "req_syntheticprivate" },
+      undefined,
+      { durable: true },
+    );
+  });
+
+  it("keeps valid usage and proposal evidence when both cache-write fields are absent", async () => {
+    const { context } = await prepareComparisonFixture(fixture);
+    const transport = vi.fn(() =>
+      scriptedResponse(context, {
+        usage: usage(1000, 100),
+      }),
+    );
+    const { report, exitCode } = await setup({ transport }).run();
+    expect(exitCode).toBe(1);
+    expect(report).toMatchObject({
+      outcome: "ok",
+      proposalSchemaValid: true,
+      application: { committed: true },
+      responseAccounting: {
+        usageReceipt: "valid",
+        pricingAttribution: "unresolved",
+      },
+      pricing: {
+        attribution: "unresolved",
+        cacheWriteTokens: null,
+        cacheWriteLifetimes: null,
+        reasons: ["cache_write_evidence_missing"],
+      },
+      usage: {
+        state: "known",
+        inputTokens: 1000,
+        outputTokens: 100,
+        totalTokens: 1100,
+      },
+    });
+    expect(report.usage).not.toHaveProperty("estimatedMicroUsd");
+    expect(transport).toHaveBeenCalledOnce();
+  });
+
+  it("accepts complete zero lifetime counts without an aggregate cache-write count", async () => {
+    const { context } = await prepareComparisonFixture(fixture);
+    const transport = vi.fn(() =>
+      scriptedResponse(context, {
+        usage: usage(1000, 100, {
+          cache_write_tokens_details: { ttl_30m_tokens: 0, ttl_12h_tokens: 0 },
+        }),
+      }),
+    );
+    const { report, exitCode } = await setup({ transport }).run();
+    expect(exitCode).toBe(0);
+    expect(report).toMatchObject({
+      pricing: {
+        attribution: "profile_rates",
+        cacheWriteTokens: 0,
+        cacheWriteLifetimes: { minutes30: 0, hours12: 0 },
+      },
+      usage: { state: "known", estimatedMicroUsd: 325 },
+    });
+  });
+
+  it("keeps the attempt consumed if final evidence cannot be flushed", async () => {
+    const { run, storage, transport } = setup();
+    storage.write
+      .mockImplementationOnce(storage.write.getMockImplementation())
+      .mockRejectedValueOnce(new Error("synthetic evidence write failure"));
+    await expect(run()).rejects.toThrow("synthetic evidence write failure");
+    expect(storage.write).toHaveBeenNthCalledWith(
+      2,
+      expect.objectContaining({ providerCompleted: true }),
+      undefined,
+      { durable: true },
+    );
+    await expect(run()).rejects.toThrow("already consumed");
+    expect(transport).toHaveBeenCalledOnce();
+  });
+
+  it.each([
+    ["missing usage", { usage: undefined }, null, "ok"],
+    [
+      "partial usage",
+      { usage: { input_tokens: 20, output_tokens: 10 } },
+      null,
+      "invalid_output",
+    ],
+    [
+      "unrecognized write usage",
+      { usage: usage(20, 10, { cache_creation_tokens: 1 }) },
+      null,
+      "invalid_output",
+    ],
+    ["missing tier", { service_tier: undefined }, null, "ok"],
+    ["unsupported tier", { service_tier: "flex" }, null, "ok"],
+    [
+      "positive cache writes",
+      { usage: usage(20, 10, { cache_write_tokens: 1 }) },
+      null,
+      "ok",
+    ],
+    [
+      "positive lifetime cache writes without an aggregate",
+      {
+        usage: usage(20, 10, {
+          cache_write_tokens_details: { ttl_30m_tokens: 0, ttl_12h_tokens: 1 },
+        }),
+      },
+      null,
+      "ok",
+    ],
+    [
+      "partial cache-write lifetime details",
+      {
+        usage: usage(20, 10, {
+          cache_write_tokens_details: { ttl_30m_tokens: 0 },
+        }),
+      },
+      null,
+      "invalid_output",
+    ],
+    [
+      "aggregate zero contradicted by a positive lifetime",
+      {
+        usage: usage(20, 10, {
+          cache_write_tokens: 0,
+          cache_write_tokens_details: { ttl_30m_tokens: 1, ttl_12h_tokens: 0 },
+        }),
+      },
+      null,
+      "invalid_output",
+    ],
+    [
+      "uncertain cache writes",
+      { usage: usage(20, 10, { cache_write_tokens: "unknown" }) },
+      null,
+      "invalid_output",
+    ],
+    [
+      "over input budget",
+      { usage: usage(10_001, 100, { cache_write_tokens: 0 }) },
+      null,
+      "ok",
+    ],
+    [
+      "over context budget",
+      { usage: usage(400_000, 2_200) },
+      null,
+      "invalid_output",
+    ],
+    ["over output budget", { usage: usage(20, 2_201) }, null, "invalid_output"],
+    [
+      "model identity mismatch",
+      { model: "gpt-6-luna" },
+      null,
+      "invalid_output",
+    ],
+    ["incomplete", { status: "incomplete" }, null, "invalid_output"],
+  ])(
+    "leaves financial attribution unresolved for %s",
+    async (_name, overrides, content, outcome) => {
+      const { context } = await prepareComparisonFixture(fixture);
+      const transport = vi.fn(async () =>
+        scriptedResponse(context, overrides, content),
+      );
+      const { report, exitCode } = await setup({ transport }).run();
+      expect(exitCode).toBe(1);
+      expect(report).toMatchObject({
+        outcome,
+        pricing: { attribution: "unresolved" },
+        transportSubmissions: 1,
+      });
+      expect(report.usage).not.toHaveProperty("estimatedMicroUsd");
+      expect(transport).toHaveBeenCalledOnce();
+    },
+  );
+
+  it.each([
+    [
+      "refusal",
+      [{ type: "refusal", refusal: "synthetic refused" }],
+      "invalid_envelope",
+    ],
+    ["invalid JSON", [{ type: "output_text", text: "{" }], "invalid_proposal"],
+    [
+      "strict-schema failure",
+      [{ type: "output_text", text: "{}" }],
+      "invalid_proposal",
+    ],
+  ])(
+    "rejects %s without applying the proposal",
+    async (_name, content, validity) => {
+      const { context } = await prepareComparisonFixture(fixture);
+      const transport = vi.fn(async () =>
+        scriptedResponse(context, {}, content),
+      );
+      const { report, exitCode } = await setup({ transport }).run();
+      expect(exitCode).toBe(1);
+      expect(report).toMatchObject({
+        responseValidity: validity,
+        application: null,
+        transportSubmissions: 1,
+      });
+    },
+  );
+
+  it("rejects cross-scope evidence after a structurally valid proposal", async () => {
+    const { context } = await prepareComparisonFixture(fixture);
+    const model = await scriptedModel(fixture.scenario, () => {}).analyzeTurn(
+      context,
+      signal(),
+    );
+    const proposal = wireProposal(model.value);
+    const foreign = simulation("nano-screen-foreign-interview");
+    foreign.admit("The other interview starts.");
+    const outside = foreign.admit("Another team checks requests.");
+    proposal.newClaims[0].sourceTurnIds.push(outside.turnId);
+    const content = [{ type: "output_text", text: JSON.stringify(proposal) }];
+    const transport = vi.fn(async () => scriptedResponse(context, {}, content));
+    const { report, exitCode } = await setup({ transport }).run();
+    expect(exitCode).toBe(1);
+    expect(report).toMatchObject({
+      proposalSchemaValid: true,
+      application: { outcome: "failure", committed: false },
+    });
+  });
+});
+
+describe("M6-G-LA01 timing and interruption", () => {
+  it.each([
+    [6400, "pass"],
+    [6600, "fail"],
+  ])(
+    "classifies a %d ms completion against the model deadline",
+    async (delay, expected) => {
+      const prepared = await prepareComparisonFixture(fixture);
+      vi.useFakeTimers({
+        toFake: ["performance", "setTimeout", "clearTimeout"],
+      });
+      const transport = vi.fn(async () => {
+        await new Promise((resolve) => globalThis.setTimeout(resolve, delay));
+        return scriptedResponse(prepared.context);
+      });
+      const pending = setup({
+        transport,
+        prepareFixture: async () => prepared,
+      }).run();
+      await vi.advanceTimersByTimeAsync(delay);
+      const { report } = await pending;
+      expect(report).toMatchObject({
+        outcome: "ok",
+        applicationDeadline: expected,
+        providerCompleted: true,
+      });
+      expect(report.milestonesMsSinceProcessStart.bodyCompleted).toBe(delay);
+      expect(transport).toHaveBeenCalledOnce();
+    },
+  );
+
+  it.each(["timeout", "cancelled"])(
+    "fences late transport completion after %s and prevents retry",
+    async (outcome) => {
+      const prepared = await prepareComparisonFixture(fixture);
+      vi.useFakeTimers({
+        toFake: ["performance", "setTimeout", "clearTimeout"],
+      });
+      const controller = new AbortController();
+      const transport = vi.fn(async () => {
+        await new Promise((resolve) => globalThis.setTimeout(resolve, 21_000));
+        return scriptedResponse(prepared.context);
+      });
+      const { run, storage } = setup({
+        transport,
+        prepareFixture: async () => prepared,
+      });
+      const pending = run({ signal: controller.signal });
+      await vi.advanceTimersByTimeAsync(10);
+      if (outcome === "cancelled") controller.abort();
+      else await vi.advanceTimersByTimeAsync(20_000);
+      const { report, exitCode } = await pending;
+      expect(exitCode).toBe(1);
+      expect(report).toMatchObject({
+        outcome,
+        transportDisposition: "unconfirmed",
+        transportSubmissions: 1,
+        application: null,
+        applicationDeadline: "fail",
+        milestonesMsSinceProcessStart: {
+          headersReceived: null,
+          bodyCompleted: null,
+        },
+      });
+      expect(storage.write).toHaveBeenCalledTimes(2);
+      await vi.advanceTimersByTimeAsync(21_000);
+      expect(storage.write).toHaveBeenNthCalledWith(2, report, undefined, {
+        durable: true,
+      });
+      expect(storage.write.mock.calls[1][0]).not.toHaveProperty(
+        "providerRequestId",
+      );
+      expect(storage.write).toHaveBeenNthCalledWith(
+        3,
+        {
+          runId: expect.any(String),
+          executionId: report.executionId,
+          requestSha256: report.requestSha256,
+          sourceSha: sha,
+          model: nanoOpenAiModel,
+          providerRequestId: "req_syntheticprivate",
+          observedAt: expect.stringMatching(/^\d{4}-\d{2}-\d{2}T/u),
+          originalTransportDisposition: "unconfirmed",
+          reconciliationStatus: "identifier_observed",
+          schemaVersion: 1,
+        },
+        undefined,
+        { durable: true },
+      );
+      expect(storage.write.mock.lastCall[0].runId).not.toBe(report.executionId);
+      expect(JSON.stringify(report)).not.toContain("req_syntheticprivate");
+      expect(report).toMatchObject({
+        outcome,
+        application: null,
+        transportDisposition: "unconfirmed",
+      });
+      await expect(run()).rejects.toThrow(/consumed/);
+      expect(transport).toHaveBeenCalledOnce();
+    },
+  );
+});
+
+describe("R02 late reconciliation", () => {
+  async function startLateTransport({
+    storage = memoryStorage(approval()),
+  } = {}) {
+    const prepared = await prepareComparisonFixture(fixture);
+    vi.useFakeTimers({ toFake: ["performance", "setTimeout", "clearTimeout"] });
+    const reply = Promise.withResolvers();
+    const transport = vi.fn(() => reply.promise);
+    const { run } = setup({
+      storage,
+      transport,
+      prepareFixture: async () => prepared,
+    });
+    const pending = run();
+    await vi.advanceTimersByTimeAsync(20_000);
+    return { pending, reply, run, storage, transport };
+  }
+
+  it.each([undefined, "req_bad/value"])(
+    "keeps the terminal report when late headers provide no valid identifier (%s)",
+    async (id) => {
+      const { pending, reply, storage, transport } = await startLateTransport();
+      const { report } = await pending;
+      reply.resolve(
+        new Response(null, { headers: id ? { "x-request-id": id } : {} }),
+      );
+      await vi.advanceTimersByTimeAsync(0);
+      expect(storage.write).toHaveBeenCalledTimes(2);
+      expect(storage.write.mock.lastCall[0]).toEqual(report);
+      expect(report).toMatchObject({
+        outcome: "timeout",
+        transportDisposition: "unconfirmed",
+        application: null,
+      });
+      expect(transport).toHaveBeenCalledOnce();
+    },
+  );
+
+  it("retains one late identifier when the response is repeated before the terminal write settles", async () => {
+    const storage = memoryStorage(approval());
+    const originalWrite = storage.write.getMockImplementation();
+    const terminalWrite = Promise.withResolvers();
+    storage.write
+      .mockImplementationOnce(originalWrite)
+      .mockImplementationOnce(async (record, ...options) => {
+        await terminalWrite.promise;
+        return originalWrite(record, ...options);
+      });
+    const { pending, reply, transport } = await startLateTransport({ storage });
+    expect(storage.write).toHaveBeenCalledTimes(2);
+    reply.resolve(
+      new Response(null, { headers: { "x-request-id": "req_syntheticfirst" } }),
+    );
+    reply.resolve(
+      new Response(null, {
+        headers: { "x-request-id": "req_syntheticsecond" },
+      }),
+    );
+    await vi.advanceTimersByTimeAsync(0);
+    expect(storage.write).toHaveBeenCalledTimes(2);
+    terminalWrite.resolve();
+    const { report } = await pending;
+    await vi.advanceTimersByTimeAsync(0);
+    expect(storage.write).toHaveBeenCalledTimes(3);
+    expect(storage.write.mock.lastCall[0]).toMatchObject({
+      executionId: report.executionId,
+      providerRequestId: "req_syntheticfirst",
+      reconciliationStatus: "identifier_observed",
+    });
+    expect(transport).toHaveBeenCalledOnce();
+  });
+
+  it.each([false, true])(
+    "keeps the marker consumed when late reconciliation sync fails (failure record also fails: %s)",
+    async (failureRecordFails) => {
+      const log = vi
+        .spyOn(globalThis.console, "error")
+        .mockImplementation(() => {});
+      try {
+        const { pending, reply, run, storage, transport } =
+          await startLateTransport();
+        const { report } = await pending;
+        storage.write.mockRejectedValueOnce(
+          new Error("untrusted req_syntheticlate"),
+        );
+        if (failureRecordFails)
+          storage.write.mockRejectedValueOnce(new Error("write refused"));
+        reply.resolve(
+          new Response(null, {
+            headers: { "x-request-id": "req_syntheticlate" },
+          }),
+        );
+        await vi.advanceTimersByTimeAsync(0);
+        expect(storage.write).toHaveBeenNthCalledWith(2, report, undefined, {
+          durable: true,
+        });
+        expect(storage.write).toHaveBeenNthCalledWith(
+          4,
+          {
+            runId: expect.any(String),
+            executionId: report.executionId,
+            requestSha256: report.requestSha256,
+            sourceSha: sha,
+            model: nanoOpenAiModel,
+            observedAt: expect.any(String),
+            originalTransportDisposition: "unconfirmed",
+            reconciliationStatus: "identifier_retention_unconfirmed",
+            schemaVersion: 1,
+          },
+          undefined,
+          { durable: true },
+        );
+        expect(log).toHaveBeenCalledOnce();
+        expect(log).toHaveBeenCalledWith(
+          expect.stringContaining(
+            failureRecordFails
+              ? "could not be persisted"
+              : "restricted reconciliation failure record",
+          ),
+        );
+        expect(JSON.stringify(log.mock.calls)).not.toContain(
+          "req_syntheticlate",
+        );
+        await expect(run()).rejects.toThrow(/consumed/);
+        expect(transport).toHaveBeenCalledOnce();
+      } finally {
+        log.mockRestore();
+      }
+    },
+  );
+});

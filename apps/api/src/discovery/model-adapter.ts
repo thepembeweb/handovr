@@ -142,7 +142,11 @@ async function readResponse(
 }
 
 export function openAiDiscoveryModel(
-  settings: { apiKey: string; profile?: OpenAiProfileId | undefined },
+  settings: {
+    apiKey: string;
+    profile?: OpenAiProfileId | undefined;
+    requireCompleteUsageReceipt?: boolean;
+  },
   transport: typeof fetch = fetch,
   observePricing?: OpenAiPricingObserver,
 ): DiscoveryAnalysisModel {
@@ -239,6 +243,7 @@ export function openAiDiscoveryModel(
             profile,
             discoveryContextLimits.outputTokens,
             observePricing,
+            settings.requireCompleteUsageReceipt,
           );
         report("response_parsed", { providerCompleted });
         const content = readDiscoveryProposalText(payload, profile);

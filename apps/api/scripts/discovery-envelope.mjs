@@ -18,6 +18,7 @@ import {
 import { comparisonFixtureRevision } from "../src/discovery/diagnostic-comparison.ts";
 import { discoveryStreamingRequestBody } from "../src/discovery/diagnostic-stream.ts";
 import { discoveryRequestBody } from "../src/discovery/model-adapter.ts";
+import { runNanoScreen } from "./discovery-nano-screen.mjs";
 import { readGold } from "../../../packages/discovery/tests/evaluation/evaluation.ts";
 import {
   scriptedModel,
@@ -67,7 +68,7 @@ async function prepareSupplierContext() {
   return context;
 }
 
-if (mode === "authorized_live_provider") {
+if (mode === "authorized_live_provider" || mode === "nano_one_request_screen") {
   const cancellation = new AbortController();
   const interrupt = () => cancellation.abort();
   process.once("SIGINT", interrupt);
@@ -81,7 +82,15 @@ if (mode === "authorized_live_provider") {
       observationMode,
       liveArguments,
     };
-    if (comparison) {
+    if (mode === "nano_one_request_screen") {
+      const { report, exitCode } = await runNanoScreen({
+        args: liveArguments,
+        apiKey: options.apiKey,
+        signal: options.signal,
+      });
+      console.log(JSON.stringify(report, null, 2));
+      process.exitCode = exitCode;
+    } else if (comparison) {
       const { report, exitCode } = await runComparisonDiagnostic({
         ...options,
         comparison,
@@ -101,6 +110,12 @@ if (mode === "authorized_live_provider") {
       )
         process.exitCode = 1;
     }
+  } catch (error) {
+    if (mode !== "nano_one_request_screen") throw error;
+    console.error(
+      "Nano screen stopped. Inspect the protected approval, execution marker and evidence before reconciliation. Do not retry an uncertain attempt.",
+    );
+    process.exitCode = 1;
   } finally {
     process.off("SIGINT", interrupt);
     process.off("SIGTERM", interrupt);

@@ -188,6 +188,7 @@ export const discoveryDiagnosticMeasurementsSchema = z
 
 const diagnosticOptions = {
   "dry-run": { type: "boolean" },
+  "screen-nano": { type: "boolean" },
   profile: { type: "string" },
   stream: { type: "boolean" },
   prompt: { type: "string" },
@@ -229,6 +230,25 @@ export function selectDiscoveryDiagnostic(args: string[]) {
   if (!checked.success)
     throw new Error("Unknown or incompatible discovery profile.");
   const profile = checked.data;
+  if (values["screen-nano"]) {
+    if (
+      profile !== nanoDiscoveryProfile ||
+      args.includes("--") ||
+      Object.keys(values).some(
+        (key) => key !== "screen-nano" && key !== "profile",
+      )
+    )
+      throw new Error(
+        "The Nano screen requires its exact profile and dedicated mode.",
+      );
+    return {
+      mode: "nano_one_request_screen",
+      profile,
+      observationMode: "non_streaming",
+      comparison: undefined,
+      retainQualityRecord: false,
+    } as const;
+  }
   const observationMode = values.stream ? "streaming" : "non_streaming";
   if (observationMode === "streaming" && profile !== lunaDiscoveryProfile)
     throw new Error("Streaming requires the explicit Luna discovery profile.");
@@ -357,8 +377,9 @@ export async function runDiscoveryDiagnostic(options: {
   comparison?: DiagnosticComparison | undefined;
   observeValidatedProposal?: (proposal: AnalyzeTurnResult) => void;
   transport?: typeof fetch | undefined;
+  nanoScreen?: { startedAt: number; observationWindowMs: number };
 }) {
-  const startedAt = performance.now();
+  const startedAt = options.nanoScreen?.startedAt ?? performance.now();
   const profile = options.profile ?? legacyDiscoveryProfile;
   const observationMode = observationModeSchema.parse(
     options.observationMode ?? "non_streaming",
@@ -368,8 +389,22 @@ export async function runDiscoveryDiagnostic(options: {
     options.comparison && diagnosticComparisonSchema.parse(options.comparison);
   if (comparison && !streaming)
     throw new Error("Comparison requires streaming Luna.");
-  if (options.observeValidatedProposal && !comparison)
-    throw new Error("Proposal observation requires an explicit comparison.");
+  if (
+    options.nanoScreen &&
+    (!options.transport ||
+      profile !== nanoDiscoveryProfile ||
+      streaming ||
+      comparison ||
+      !z
+        .number()
+        .int()
+        .positive()
+        .max(diagnosticDeadlineMs)
+        .safeParse(options.nanoScreen.observationWindowMs).success)
+  )
+    throw new Error("Invalid Nano screen diagnostic configuration.");
+  if (options.observeValidatedProposal && !comparison && !options.nanoScreen)
+    throw new Error("Proposal observation requires an explicit evaluation.");
   if (streaming && profile !== lunaDiscoveryProfile)
     throw new Error("Streaming requires the Luna discovery profile.");
   const identity = discoveryDiagnosticIdentity(
@@ -407,7 +442,7 @@ export async function runDiscoveryDiagnostic(options: {
     throw new Error("An operator-provided API key is required.");
   const deadline = createDiscoveryModelDeadline(
     options.signal,
-    diagnosticDeadlineMs,
+    options.nanoScreen?.observationWindowMs ?? diagnosticDeadlineMs,
     discoveryAbort.model_deadline,
     startedAt,
   );
@@ -420,7 +455,11 @@ export async function runDiscoveryDiagnostic(options: {
     if (collecting && deadline.isActive()) pricing = evidence;
   };
   const model = openAiDiscoveryModel(
-    { apiKey: options.apiKey, profile },
+    {
+      apiKey: options.apiKey,
+      profile,
+      requireCompleteUsageReceipt: options.nanoScreen !== undefined,
+    },
     options.transport,
     rememberPricing,
   );
@@ -511,7 +550,10 @@ export async function runDiscoveryDiagnostic(options: {
     return model.analyzeTurn(
       context,
       deadline.signal,
-      record,
+      options.nanoScreen
+        ? (event) =>
+            record({ ...event, elapsedMs: performance.now() - startedAt })
+        : record,
       deadline.isActive,
     );
   };
@@ -658,7 +700,7 @@ export async function runDiscoveryDiagnostic(options: {
         },
     observations,
   });
-  if (comparison && result?.ok && outcome === "ok") {
+  if ((comparison || options.nanoScreen) && result?.ok && outcome === "ok") {
     try {
       options.observeValidatedProposal?.(result.value);
     } catch {

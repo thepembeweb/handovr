@@ -27,6 +27,21 @@ const usageSchema = z.object({
     .optional(),
   output_tokens_details: z.object({ reasoning_tokens: count }).optional(),
 });
+// This screen requires a complete, understood receipt before attributing spend.
+const screeningUsageSchema = usageSchema
+  .extend({
+    input_tokens_details: usageSchema.shape.input_tokens_details
+      .unwrap()
+      .extend({
+        cache_write_tokens_details: cacheWriteDetailsSchema.strict().optional(),
+      })
+      .strict(),
+    output_tokens_details: usageSchema.shape.output_tokens_details
+      .unwrap()
+      .strict(),
+    total_tokens: count,
+  })
+  .strict();
 const serviceTierSchema = z.enum([
   "auto",
   "default",
@@ -89,6 +104,7 @@ const pricingReasonSchema = z.enum([
   "usage_absent",
   "usage_invalid",
   "cache_write_pricing_unresolved",
+  "cache_write_evidence_missing",
   "context_pricing_range_exceeded",
 ]);
 export const openAiPricingEvidenceSchema = z
@@ -155,13 +171,16 @@ function readUsage(
   raw: unknown,
   profile: Profile,
   outputCeiling: number,
+  requireCompleteReceipt: boolean,
 ): UsageReceipt {
   if (raw == null) return { state: "absent" };
   const invalid = (reason: UsageFailure): UsageReceipt => ({
     state: "invalid",
     reason,
   });
-  const parsed = usageSchema.safeParse(raw);
+  const parsed = (
+    requireCompleteReceipt ? screeningUsageSchema : usageSchema
+  ).safeParse(raw);
   if (!parsed.success) {
     const structure = parsed.error.issues.some(
       (issue) =>
@@ -216,6 +235,7 @@ export function readOpenAiResponseAccounting(
   profile: Profile,
   outputCeiling: number,
   observePricing?: OpenAiPricingObserver,
+  requireCompleteReceipt = false,
 ) {
   const fields = responseFields.safeParse(payload).data;
   const rawModel = fields?.model;
@@ -228,13 +248,22 @@ export function readOpenAiResponseAccounting(
         : modelIdentifier.safeParse(rawModel).success
           ? "mismatch"
           : "invalid";
-  const receipt = readUsage(fields?.usage, profile, outputCeiling);
+  const receipt = readUsage(
+    fields?.usage,
+    profile,
+    outputCeiling,
+    requireCompleteReceipt,
+  );
   let usage: DiscoveryUsage | undefined =
     receipt.state === "valid" ? receipt.counts : undefined;
   const rawTier = fields?.service_tier;
   const standardTier = rawTier == null || rawTier === "default";
   const pricedReceipt = receipt.state === "valid" ? receipt : undefined;
   const hasCacheWrites = (pricedReceipt?.cacheWrites ?? 0) > 0;
+  const missingCacheWriteEvidence =
+    requireCompleteReceipt &&
+    pricedReceipt !== undefined &&
+    pricedReceipt.cacheWrites === undefined;
   const inPricingRange =
     pricedReceipt !== undefined &&
     pricedReceipt.counts.inputTokens <=
@@ -243,6 +272,7 @@ export function readOpenAiResponseAccounting(
     modelIdentity === "exact_match" &&
     standardTier &&
     !hasCacheWrites &&
+    !missingCacheWriteEvidence &&
     inPricingRange
       ? "profile_rates"
       : "unresolved";
@@ -271,6 +301,7 @@ export function readOpenAiResponseAccounting(
     if (serviceTierEvidence !== "reported_compatible")
       reasons.push(tierReasons[serviceTierEvidence]);
     if (hasCacheWrites) reasons.push("cache_write_pricing_unresolved");
+    if (missingCacheWriteEvidence) reasons.push("cache_write_evidence_missing");
     if (pricedReceipt && !inPricingRange)
       reasons.push("context_pricing_range_exceeded");
     const writes = pricedReceipt?.writeDetails;

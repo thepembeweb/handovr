@@ -1,10 +1,12 @@
 import assert from "node:assert/strict";
 import { execFileSync } from "node:child_process";
+import { constants } from "node:fs";
 import {
   chmod,
   lstat,
   mkdir,
   mkdtemp,
+  open,
   readFile,
   readdir,
   realpath,
@@ -278,4 +280,110 @@ describe(`R01 native storage policy on ${process.platform}`, () => {
     );
     expect(output.trim()).toBe(name + "/" + runId + ".json");
   });
+});
+
+describe("R02 durable restricted writes", () => {
+  function trackingOpen(synced, fail) {
+    return async (path, flags, mode) => {
+      const handle = await open(path, flags, mode);
+      const phase =
+        flags === "wx" ? "file" : path === root ? "approved root" : "directory";
+      if (phase !== "file")
+        expect(flags).toBe(
+          constants.O_RDONLY | constants.O_DIRECTORY | constants.O_NOFOLLOW,
+        );
+      return {
+        stat: () => handle.stat(),
+        writeFile: async (...args) => {
+          if (fail === "write") throw new Error("synthetic disk write failure");
+          return handle.writeFile(...args);
+        },
+        sync: async () => {
+          synced.push(phase);
+          if (fail === phase) throw new Error("synthetic disk sync failure");
+          return handle.sync();
+        },
+        close: () => handle.close(),
+      };
+    };
+  }
+
+  it.skipIf(process.platform !== "linux")(
+    "flushes the file, record directory and approved root in order",
+    async () => {
+      const synced = [];
+      const store = qualityRecordStorage({
+        root,
+        openHandle: trackingOpen(synced),
+      });
+      await store.prepare();
+      await store.write(record, undefined, { durable: true });
+      expect(synced).toEqual(["file", "directory", "approved root"]);
+      expect(
+        JSON.parse(await readFile(join(root, name, runId + ".json"), "utf8")),
+      ).toEqual(record);
+    },
+  );
+
+  it("flushes the file and preserves exclusivity under the Windows ACL policy", async () => {
+    const synced = [];
+    await mkdir(join(root, name), { mode: 0o700 });
+    const store = qualityRecordStorage({
+      root,
+      windows: async () => protectedEvidence,
+      openHandle: trackingOpen(synced),
+    });
+    await store.prepare();
+    await store.write(record, undefined, { durable: true });
+    expect(synced).toEqual(["file"]);
+    await expect(
+      store.write(record, undefined, { durable: true }),
+    ).rejects.toMatchObject({ code: "record_exists" });
+    expect(
+      JSON.parse(await readFile(join(root, name, runId + ".json"), "utf8")),
+    ).toEqual(record);
+  });
+
+  it.each(["write", "file"])(
+    "fails closed and retains the claimed path on %s failure",
+    async (phase) => {
+      const synced = [];
+      await mkdir(join(root, name), { mode: 0o700 });
+      const store = qualityRecordStorage({
+        root,
+        windows: async () => protectedEvidence,
+        openHandle: trackingOpen(synced, phase),
+      });
+      await expect(
+        store.write(record, undefined, { durable: true }),
+      ).rejects.toMatchObject({ code: "record_write_failed" });
+      expect(synced).toEqual(phase === "file" ? ["file"] : []);
+      await expect(
+        store.write(record, undefined, { durable: true }),
+      ).rejects.toMatchObject({ code: "record_exists" });
+    },
+  );
+
+  it.skipIf(process.platform !== "linux").each(["directory", "approved root"])(
+    "fails closed and retains the claimed path if syncing the %s fails",
+    async (phase) => {
+      const synced = [];
+      const store = qualityRecordStorage({
+        root,
+        openHandle: trackingOpen(synced, phase),
+      });
+      await store.prepare();
+      await expect(
+        store.write(record, undefined, { durable: true }),
+      ).rejects.toMatchObject({ code: "record_write_failed" });
+      expect(synced).toEqual(
+        phase === "directory"
+          ? ["file", "directory"]
+          : ["file", "directory", "approved root"],
+      );
+      await expect(
+        store.write(record, undefined, { durable: true }),
+      ).rejects.toMatchObject({ code: "record_exists" });
+    },
+  );
 });
