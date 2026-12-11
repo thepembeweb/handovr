@@ -1,7 +1,9 @@
 import {
   legacyArtifactProfile,
   legacyOpenAiModel,
+  lunaArtifactProfile,
   lunaDiscoveryProfile,
+  miniDiscoveryProfile,
   nanoDiscoveryProfile,
   resolveOpenAiProfile,
 } from "@handovr/contracts";
@@ -17,6 +19,107 @@ const legacy = resolveOpenAiProfile("artifact", legacyArtifactProfile);
 const counts = { input_tokens: 100, output_tokens: 50 };
 const read = (usage: unknown) =>
   readOpenAiResponseAccounting({ model: luna.modelId, usage }, luna, 2200);
+
+describe("release pilot receipts", () => {
+  const discovery = resolveOpenAiProfile("discovery", miniDiscoveryProfile);
+  const artifact = resolveOpenAiProfile("artifact", lunaArtifactProfile);
+  const complete = {
+    ...counts,
+    total_tokens: 150,
+    input_tokens_details: { cached_tokens: 0, cache_write_tokens: 0 },
+    output_tokens_details: { reasoning_tokens: 0 },
+  };
+
+  it.each([
+    [discovery, 2200, 300],
+    [artifact, 8000, 35],
+  ] as const)(
+    "prices a complete Standard receipt for $id",
+    (profile, outputLimit, estimate) => {
+      const result = readOpenAiResponseAccounting(
+        { model: profile.modelId, service_tier: "default", usage: complete },
+        profile,
+        outputLimit,
+      );
+      expect(result).toMatchObject({
+        acceptsMetadata: true,
+        accounting: {
+          modelIdentity: "exact_match",
+          pricingAttribution: "profile_rates",
+        },
+        usage: { estimatedMicroUsd: estimate },
+      });
+    },
+  );
+
+  it.each([
+    ["no reported tier", discovery, { service_tier: undefined }],
+    ["a non-Standard tier", artifact, { service_tier: "flex" }],
+    ["an absent receipt", discovery, { usage: undefined }],
+    ["an incomplete receipt", artifact, { usage: counts }],
+    ["a different model", discovery, { model: luna.modelId }],
+    [
+      "an oversized discovery input",
+      discovery,
+      {
+        usage: { ...complete, input_tokens: 5001, total_tokens: 5051 },
+      },
+    ],
+    [
+      "an oversized artifact input",
+      artifact,
+      {
+        usage: { ...complete, input_tokens: 110001, total_tokens: 110051 },
+      },
+    ],
+    [
+      "an unverified cache write",
+      artifact,
+      {
+        usage: { ...complete, input_tokens_details: { cached_tokens: 0 } },
+      },
+    ],
+    [
+      "a positive cache write",
+      artifact,
+      {
+        usage: {
+          ...complete,
+          input_tokens_details: { cached_tokens: 0, cache_write_tokens: 1 },
+        },
+      },
+    ],
+    [
+      "a positive cache read in the cache-free slot",
+      artifact,
+      {
+        usage: {
+          ...complete,
+          input_tokens_details: { cached_tokens: 1, cache_write_tokens: 0 },
+        },
+      },
+    ],
+  ] as const)(
+    "rejects %s without assigning a price",
+    (_label, profile, overrides) => {
+      const result = readOpenAiResponseAccounting(
+        {
+          model: profile.modelId,
+          service_tier: "default",
+          usage: complete,
+          ...overrides,
+        },
+        profile,
+        8000,
+      );
+      expect(result).toMatchObject({
+        acceptsMetadata: false,
+        accounting: { pricingAttribution: "unresolved" },
+      });
+      expect(result.usage?.estimatedMicroUsd).toBeUndefined();
+    },
+  );
+});
 
 describe("operator Responses pricing evidence", () => {
   function inspect(fields: Record<string, unknown>) {

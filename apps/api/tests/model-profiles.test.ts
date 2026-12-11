@@ -5,6 +5,8 @@ import {
   legacyOpenAiModel,
   lunaArtifactProfile,
   lunaDiscoveryProfile,
+  miniDiscoveryProfile,
+  miniOpenAiModel,
   nanoDiscoveryProfile,
   nanoOpenAiModel,
   openAiModelIdSchema,
@@ -23,6 +25,35 @@ import {
 import { config } from "./voice-fixtures.js";
 
 describe("allowlisted OpenAI profiles", () => {
+  it("registers the pinned Mini as discovery-only and evaluation-only", () => {
+    const profile = resolveOpenAiProfile("discovery", miniDiscoveryProfile);
+    expect(profile).toMatchObject({
+      modelId: miniOpenAiModel,
+      workload: "discovery",
+      acceptance: "evaluation_only",
+      reasoningEffort: "none",
+      model: {
+        snapshot: miniOpenAiModel,
+        pricing: {
+          uncachedInputPerMillion: 0.75,
+          cachedInputPerMillion: 0.075,
+          outputPerMillion: 4.5,
+        },
+      },
+    });
+    expect(openAiModelIdSchema.safeParse("gpt-5.4-mini").success).toBe(false);
+    expect(() =>
+      resolveOpenAiProfile("artifact", miniDiscoveryProfile),
+    ).toThrow();
+    expect(
+      openAiReleaseReadiness(profile, {
+        today: "2026-12-12",
+        supportThrough: "2027-02-17",
+        verifiedSince: "2026-12-12",
+      }),
+    ).toMatchObject({ ready: false, conflictsWithHorizon: false });
+  });
+
   it("resolves both workloads with one set of verified model prices", () => {
     const discovery = resolveOpenAiProfile("discovery", lunaDiscoveryProfile);
     const artifact = resolveOpenAiProfile("artifact", lunaArtifactProfile);
@@ -419,41 +450,44 @@ it("does not admit a non-scripted diagnostic without explicit live preflight", a
   expect(prepare).not.toHaveBeenCalled();
 });
 
-it("blocks Nano before preparation or native transport even with complete live attestations", async () => {
-  const prepare =
-    vi.fn<Parameters<typeof runDiscoveryDiagnostic>[0]["prepare"]>();
-  const transport = vi.fn<typeof fetch>();
-  vi.stubGlobal("fetch", transport);
-  vi.stubEnv("CI", "");
-  vi.stubEnv("GITHUB_ACTIONS", "");
-  try {
-    await expect(
-      runDiscoveryDiagnostic({
-        apiKey: "synthetic",
-        profile: nanoDiscoveryProfile,
-        sourceSha: "a".repeat(40),
-        liveArguments: [
-          "--execute-live",
-          "--profile",
-          nanoDiscoveryProfile,
-          "--confirm-owner-approval",
-          "--confirm-usage-reconciled",
-          "--remaining-usd",
-          "0.02",
-          "--verified-estimate-usd",
-          "0.00475",
-        ],
-        signal: new AbortController().signal,
-        prepare,
-      }),
-    ).rejects.toThrow(/restricted to offline diagnostics/);
-    expect(prepare).not.toHaveBeenCalled();
-    expect(transport).not.toHaveBeenCalled();
-  } finally {
-    vi.unstubAllEnvs();
-    vi.unstubAllGlobals();
-  }
-});
+it.each([miniDiscoveryProfile, nanoDiscoveryProfile] as const)(
+  "blocks %s before preparation or native transport even with complete diagnostic attestations",
+  async (profile) => {
+    const prepare =
+      vi.fn<Parameters<typeof runDiscoveryDiagnostic>[0]["prepare"]>();
+    const transport = vi.fn<typeof fetch>();
+    vi.stubGlobal("fetch", transport);
+    vi.stubEnv("CI", "");
+    vi.stubEnv("GITHUB_ACTIONS", "");
+    try {
+      await expect(
+        runDiscoveryDiagnostic({
+          apiKey: "synthetic",
+          profile,
+          sourceSha: "a".repeat(40),
+          liveArguments: [
+            "--execute-live",
+            "--profile",
+            profile,
+            "--confirm-owner-approval",
+            "--confirm-usage-reconciled",
+            "--remaining-usd",
+            "0.02",
+            "--verified-estimate-usd",
+            "0.00475",
+          ],
+          signal: new AbortController().signal,
+          prepare,
+        }),
+      ).rejects.toThrow(/restricted to offline diagnostics/);
+      expect(prepare).not.toHaveBeenCalled();
+      expect(transport).not.toHaveBeenCalled();
+    } finally {
+      vi.unstubAllEnvs();
+      vi.unstubAllGlobals();
+    }
+  },
+);
 
 it("blocks live diagnostic dispatch in CI even with candidate preflight and a key", async () => {
   const transport = vi.fn<typeof fetch>();

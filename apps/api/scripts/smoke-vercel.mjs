@@ -27,18 +27,39 @@ if (durableUrl) {
     const request = JSON.parse(init.body);
     assert.equal(
       request.model,
-      candidate ? "gpt-6-luna" : "gpt-4.1-mini-2025-04-14",
+      candidate
+        ? request.text.format.name === "knowledge_artifacts"
+          ? "gpt-6-luna"
+          : "gpt-5.4-mini-2026-03-17"
+        : "gpt-4.1-mini-2025-04-14",
     );
     assert.deepEqual(
       request.reasoning,
       candidate ? { effort: "none" } : undefined,
     );
+    assert.equal(request.service_tier, candidate ? "default" : undefined);
+    const standardReceipt = candidate
+      ? {
+          service_tier: "default",
+          usage: {
+            input_tokens: 100,
+            output_tokens: 50,
+            total_tokens: 150,
+            input_tokens_details: { cached_tokens: 0, cache_write_tokens: 0 },
+            output_tokens_details: { reasoning_tokens: 0 },
+          },
+        }
+      : {};
     const reasoning = candidate ? [{ type: "reasoning", summary: [] }] : [];
     const context = JSON.parse(request.input[0].content);
     if (request.text.format.name === "knowledge_artifacts") {
       artifactCalls++;
       assert.equal(request.text.format.strict, true);
       assert.equal(request.store, false);
+      assert.deepEqual(
+        request.prompt_cache_options,
+        candidate ? { mode: "explicit" } : undefined,
+      );
       const claim = context.eligibleClaims[0];
       return Response.json({
         status: "completed",
@@ -77,9 +98,11 @@ if (durableUrl) {
           },
         ],
         usage: { input_tokens: 100, output_tokens: 50 },
+        ...standardReceipt,
       });
     }
     modelCalls++;
+    assert.equal(request.prompt_cache_options, undefined);
     const { currentTurn } = context;
     const proposal = {
       newClaims: [
@@ -119,6 +142,7 @@ if (durableUrl) {
           content: [{ type: "output_text", text: JSON.stringify(proposal) }],
         },
       ],
+      ...standardReceipt,
     });
   };
 }
@@ -274,7 +298,7 @@ delete process.env.OPENAI_DISCOVERY_PROFILE;
 delete process.env.OPENAI_ARTIFACT_PROFILE;
 if (candidate) {
   delete process.env.OPENAI_MODEL;
-  process.env.OPENAI_DISCOVERY_PROFILE = "openai-6-luna-discovery-v1";
+  process.env.OPENAI_DISCOVERY_PROFILE = "openai-5.4-mini-discovery-v1";
   process.env.OPENAI_ARTIFACT_PROFILE = "openai-6-luna-artifact-v1";
 } else {
   process.env.OPENAI_MODEL = "gpt-4.1-mini-2025-04-14";

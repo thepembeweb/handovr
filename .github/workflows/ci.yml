@@ -60,6 +60,7 @@ jobs:
           pnpm --filter @handovr/api discovery:envelope --profile openai-6-luna-discovery-v1 --stream --prompt control --scenario expense-approval --turn 1
       - run: pnpm --filter @handovr/api discovery:compaction
       - run: pnpm --filter @handovr/api discovery:quality-manifest
+      - run: pnpm --filter @handovr/api model:release-pilot
       - run: pnpm --silent artifacts:evaluate
       - run: pnpm build
       - name: Package Studio after refreshing compiler metadata

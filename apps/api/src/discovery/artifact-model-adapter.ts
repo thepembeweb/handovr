@@ -91,6 +91,30 @@ async function readBoundedResponse(response: Response): Promise<unknown> {
   }
 }
 
+export function artifactRequestBody(
+  context: Parameters<ArtifactGenerationModel["generate"]>[0],
+  profile: ReturnType<typeof resolveOpenAiProfile>,
+  outputCeiling: number = artifactLimits.outputTokens,
+) {
+  return JSON.stringify({
+    model: profile.modelId,
+    store: false,
+    tools: [],
+    instructions: artifactInstructions,
+    input: [{ role: "user", content: context.json }],
+    max_output_tokens: outputCeiling,
+    ...openAiProfileRequestOptions(profile),
+    text: {
+      format: {
+        type: "json_schema",
+        name: "knowledge_artifacts",
+        strict: true,
+        schema: wireSchema,
+      },
+    },
+  });
+}
+
 export function openAiArtifactModel(
   settings: {
     apiKey: string;
@@ -131,23 +155,7 @@ export function openAiArtifactModel(
               authorization: "Bearer " + settings.apiKey,
               "content-type": "application/json",
             },
-            body: JSON.stringify({
-              model: profile.modelId,
-              store: false,
-              tools: [],
-              instructions: artifactInstructions,
-              input: [{ role: "user", content: context.json }],
-              max_output_tokens: outputCeiling,
-              ...openAiProfileRequestOptions(profile),
-              text: {
-                format: {
-                  type: "json_schema",
-                  name: "knowledge_artifacts",
-                  strict: true,
-                  schema: wireSchema,
-                },
-              },
-            }),
+            body: artifactRequestBody(context, profile, outputCeiling),
           },
         );
         if (signal.aborted) return aborted();

@@ -4,6 +4,8 @@ import {
   legacyArtifactProfile,
   legacyOpenAiModel,
   lunaDiscoveryProfile,
+  miniDiscoveryProfile,
+  miniOpenAiModel,
   nanoDiscoveryProfile,
   nanoOpenAiModel,
 } from "@handovr/contracts";
@@ -411,6 +413,51 @@ it("changes only the exact model and reasoning across the three discovery envelo
     tools: [],
   });
   expect(nano).not.toHaveProperty("stream");
+});
+
+it("validates the Mini pilot proposal through the Standard non-streaming adapter", async () => {
+  const transport = vi.fn<typeof fetch>().mockResolvedValue(
+    Response.json({
+      status: "completed",
+      model: miniOpenAiModel,
+      service_tier: "default",
+      output: [
+        {
+          type: "message",
+          role: "assistant",
+          content: [{ type: "output_text", text: JSON.stringify(proposal) }],
+        },
+      ],
+      usage: {
+        input_tokens: 100,
+        output_tokens: 50,
+        total_tokens: 150,
+        input_tokens_details: { cached_tokens: 20 },
+        output_tokens_details: { reasoning_tokens: 0 },
+      },
+    }),
+  );
+  const model = openAiDiscoveryModel(
+    { apiKey: "fixture", profile: miniDiscoveryProfile },
+    transport,
+  );
+  const result = await model.analyzeTurn(context, new AbortController().signal);
+  expect(result).toMatchObject({
+    ok: true,
+    accounting: {
+      returnedModelId: miniOpenAiModel,
+      modelIdentity: "exact_match",
+      pricingAttribution: "profile_rates",
+    },
+    usage: { inputTokens: 100, outputTokens: 50, estimatedMicroUsd: 286.5 },
+  });
+  expect(transport).toHaveBeenCalledOnce();
+  const request = JSON.parse(String(transport.mock.calls[0]?.[1]?.body));
+  expect(request).toEqual({
+    ...JSON.parse(discoveryRequestBody(context, lunaDiscoveryProfile)),
+    model: miniOpenAiModel,
+    service_tier: "default",
+  });
 });
 
 describe("structured OpenAI discovery adapter", () => {

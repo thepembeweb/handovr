@@ -455,6 +455,7 @@ describe("M4 structured Responses transport", () => {
       Response.json({
         ...baseline,
         model: "gpt-6-luna",
+        service_tier: "default",
         output: [
           {
             type: "reasoning",
@@ -464,6 +465,8 @@ describe("M4 structured Responses transport", () => {
         ],
         usage: {
           ...baseline.usage,
+          total_tokens: 300,
+          input_tokens_details: { cached_tokens: 0, cache_write_tokens: 0 },
           output_tokens_details: { reasoning_tokens: 12 },
         },
       }),
@@ -480,9 +483,9 @@ describe("M4 structured Responses transport", () => {
     expect(result).toMatchObject({
       ok: true,
       usage: {
-        cachedInputTokens: 100,
+        cachedInputTokens: 0,
         reasoningTokens: 12,
-        estimatedMicroUsd: 61,
+        estimatedMicroUsd: 70,
       },
     });
     expect(JSON.stringify(result)).not.toContain(privateReasoning);
@@ -500,6 +503,8 @@ describe("M4 structured Responses transport", () => {
     ).toMatchObject({
       model: "gpt-6-luna",
       reasoning: { effort: "none" },
+      service_tier: "default",
+      prompt_cache_options: { mode: "explicit" },
       max_output_tokens: 8000,
       tools: [],
       store: false,
