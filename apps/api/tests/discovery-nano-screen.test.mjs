@@ -23,7 +23,14 @@ import {
   nanoApprovalRecordId,
   runNanoScreen,
 } from "../scripts/discovery-nano-screen.mjs";
+import {
+  snapshotBaselineRecordId,
+  snapshotPolicyStatusRecordId,
+  snapshotReconciliationMode,
+  snapshotRecordSha256,
+} from "../scripts/discovery-nano-snapshot-policy.mjs";
 import { qualityRecordStorage } from "../scripts/discovery-quality-storage.mjs";
+import { formatUsdNano, parseUsdNano } from "../scripts/financial-decimal.mjs";
 import { selectDiscoveryDiagnostic } from "../src/discovery/diagnostic.ts";
 
 const { AbortController, Response } = globalThis;
@@ -576,6 +583,784 @@ describe("Nano financial admission", () => {
     await expect(run()).rejects.toThrow(`restricted ${recordName}`);
     expect(storage.write).not.toHaveBeenCalled();
     expect(transport).not.toHaveBeenCalled();
+  });
+});
+
+describe("owner-approved snapshot reconciliation", () => {
+  const policyRef = "https://github.com/thepembeweb/handovr/pull/33";
+  const policyMerge = {
+    sha: "b".repeat(40),
+    mergedAt: "2026-12-11T14:00:00.000Z",
+  };
+  const expiryAt = Date.parse(policyMerge.mergedAt) + 7 * 86_400_000;
+  const snapshotIds = [
+    "6138f24d-7e89-43fa-b1bd-36b46cfb08b3",
+    "7138f24d-7e89-43fa-b1bd-36b46cfb08b3",
+    "8138f24d-7e89-43fa-b1bd-36b46cfb08b3",
+  ];
+
+  beforeEach(() => {
+    vi.useFakeTimers({ toFake: ["Date"] });
+    vi.setSystemTime(new Date("2026-12-13T10:00:00Z"));
+  });
+
+  function snapshotScreen({
+    history = [{}],
+    approvalOverrides = {},
+    bindSnapshots = (bindings) => bindings,
+    storedRecords = (records) => records,
+    buildProvenance = (records) => records,
+    readSnapshotPolicyMerge = () => policyMerge,
+    ...options
+  } = {}) {
+    const approved = approval();
+    delete approved.postedDataCutoff;
+    delete approved.remainingUsd;
+    const identity = {
+      reconciliationMode: snapshotReconciliationMode,
+      policyVersion: "M6-G-LA01-OWNER-R02",
+      ownerPolicyApprovalRef: policyRef,
+      policyEffectiveAt: policyMerge.mergedAt,
+      residualReportingRiskAcknowledged: true,
+      policyMergeSha: policyMerge.sha,
+    };
+    const reportingPeriodStart = "2026-12-01T00:00:00Z";
+    const records = history.map(
+      ({ postedUsd = "0.004476235", ...changes }, index) => {
+        const observedAt = Date.now() - (history.length - index) * 3600_000;
+        const bucketEnd = "2026-12-11T00:00:00Z";
+        return {
+          ...identity,
+          runId: snapshotIds[index],
+          assignment: approved.assignment,
+          initialReconciliationRef: snapshotIds[0],
+          previousReconciliationRef: snapshotIds[index - 1] ?? null,
+          sourceProjectScope: approved.sourceProjectScope,
+          sourceExportSha256: String(index + 1).repeat(64),
+          reportingPeriodStart,
+          reportingPeriodEnd: new Date(
+            (Math.floor(observedAt / 86_400_000) + 1) * 86_400_000,
+          ).toISOString(),
+          lastPopulatedBucketEnd: bucketEnd,
+          exportRequestedAt: new Date(observedAt).toISOString(),
+          exportGeneratedAt: null,
+          downloadedAt: new Date(observedAt + 1000).toISOString(),
+          reconciledAt: new Date(observedAt + 2000).toISOString(),
+          cutoffStatus: "unavailable",
+          providerPostingCutoff: null,
+          postingCutoffEvidence: null,
+          delayedPostingStatus: "unresolved",
+          exposureEvidenceRef: "synthetic restricted cost review",
+          heldReservesUsd: approved.heldReservesUsd,
+          knownHeldUnpostedUsd: "0.003000000",
+          knownAdditionalUnpostedUsd: "0.000000000",
+          otherUnreservedCommitmentsUsd: "0.000000000",
+          costRows: [
+            {
+              ...approved.sourceProjectScope,
+              lineItem: "synthetic cost",
+              bucketEnd,
+              currency: "USD",
+              amountUsd: postedUsd,
+            },
+          ],
+          ...changes,
+        };
+      },
+    );
+    const last = records.at(-1);
+    const provenance = buildProvenance(
+      records.map((record, index) => {
+        const exportRef = "synthetic original export " + index;
+        return {
+          ...identity,
+          runId:
+            "10000000-0000-4000-8000-" + String(index + 1).padStart(12, "0"),
+          sourceProjectScope: record.sourceProjectScope,
+          reconciliationRef: record.runId,
+          reconciliationSha256: snapshotRecordSha256(record),
+          sourceExportSha256: record.sourceExportSha256,
+          captureEvidenceRef: "synthetic verified export capture " + index,
+          observer: approved.observer,
+          verifiedAt: record.reconciledAt,
+          generatedAt: record.exportGeneratedAt,
+          request:
+            record.exportRequestedAt === null
+              ? null
+              : {
+                  exportRef,
+                  observedAt: record.exportRequestedAt,
+                },
+          download: {
+            exportRef,
+            observedAt: record.downloadedAt,
+            archiveRef:
+              "20000000-0000-4000-8000-" + String(index + 1).padStart(12, "0"),
+          },
+        };
+      }),
+    );
+    const bindings = records.map((record, index) => ({
+      reconciliationRef: record.runId,
+      sourceExportSha256: record.sourceExportSha256,
+      reconciliationSha256: snapshotRecordSha256(record),
+      provenanceRef: provenance[index].runId,
+      provenanceSha256: snapshotRecordSha256(provenance[index]),
+    }));
+    const seal = {
+      ...identity,
+      runId: snapshotBaselineRecordId,
+      sourceProjectScope: approved.sourceProjectScope,
+      ownerBaselineApprovalRef: "synthetic independent baseline decision",
+      sealedAt: records[0].reconciledAt,
+      initialSnapshot: bindings[0],
+    };
+    const status = {
+      ...identity,
+      runId: snapshotPolicyStatusRecordId,
+      sourceProjectScope: approved.sourceProjectScope,
+      ownerStatusRef: "synthetic current owner policy decision",
+      statusAt: approved.approvedAt,
+      state: "active",
+      baselineSha256: snapshotRecordSha256(seal),
+    };
+    const postedUsd = history.at(-1).postedUsd ?? "0.004476235";
+    const remaining =
+      250_000_000n -
+      parseUsdNano(postedUsd) -
+      parseUsdNano(last.heldReservesUsd) -
+      70_000_000n -
+      6_000_000n;
+    const raw = {
+      ...approved,
+      ...identity,
+      reconciliationRef: last.runId,
+      initialReconciliationRef: records[0].runId,
+      reportingPeriodStart,
+      reconciledAt: last.reconciledAt,
+      postedUsd,
+      heldReservesUsd: last.heldReservesUsd,
+      dailyUnpostedExposureLimitUsd: "0.010000000",
+      postingExposureWindowDays: 7,
+      snapshotFreshnessHours: 24,
+      delayedPostingExposureReserveUsd: "0.070000000",
+      remainingAfterReservationsUsd: formatUsdNano(
+        remaining < 0n ? 0n : remaining,
+      ),
+      snapshotBindings: bindSnapshots(bindings),
+      ...approvalOverrides,
+    };
+    const storage = memoryStorage(raw);
+    const byId = new Map(
+      [...storedRecords(records), ...provenance, seal, status].map((record) => [
+        record.runId,
+        record,
+      ]),
+    );
+    const archives = new Map(
+      provenance.map(({ download, sourceExportSha256 }) => [
+        download.archiveRef,
+        sourceExportSha256,
+      ]),
+    );
+    storage.hashCostExport = vi.fn(async (ref) => {
+      if (!archives.has(ref)) throw new Error("synthetic archive missing");
+      return archives.get(ref);
+    });
+    storage.readReconciliation.mockImplementation(async (ref) => {
+      if (!byId.has(ref)) throw new Error("synthetic snapshot missing");
+      return byId.get(ref);
+    });
+    return {
+      ...setup({ raw, storage, readSnapshotPolicyMerge, ...options }),
+      records,
+      raw,
+      seal,
+      status,
+      provenance,
+      archives,
+      byId,
+    };
+  }
+
+  async function expectBlocked(screen, reason) {
+    await expect(screen.run()).rejects.toThrow(reason);
+    expect(screen.storage.write).not.toHaveBeenCalled();
+    expect(screen.transport).not.toHaveBeenCalled();
+  }
+
+  it("admits one scripted request at the historical balance and consumes the same execution slot", async () => {
+    const screen = snapshotScreen();
+    expect(screen.raw.remainingAfterReservationsUsd).toBe("0.112523765");
+    await expect(screen.run()).resolves.toMatchObject({
+      report: { mode: "scripted_transport", transportSubmissions: 1 },
+    });
+    await expect(screen.run()).rejects.toThrow(/already consumed/);
+    expect(screen.transport).toHaveBeenCalledOnce();
+  });
+
+  it.each([
+    ["0.117000000", "0.000000000", true],
+    ["0.117000001", "0.000000000", false],
+    ["0.250000001", "0.000000000", false],
+  ])(
+    "enforces an exact balance when posted expenditure is %s",
+    async (postedUsd, balance, allowed) => {
+      const screen = snapshotScreen({ history: [{ postedUsd }] });
+      expect(screen.raw.remainingAfterReservationsUsd).toBe(balance);
+      if (allowed)
+        await expect(screen.run()).resolves.toMatchObject({ exitCode: 0 });
+      else
+        await expectBlocked(screen, /within the approved snapshot allowance/);
+    },
+  );
+
+  it.each([
+    [
+      "daily limit absent",
+      { dailyUnpostedExposureLimitUsd: undefined },
+      /financial preflight/,
+    ],
+    [
+      "daily limit changed",
+      { dailyUnpostedExposureLimitUsd: "0.009999999" },
+      /financial preflight/,
+    ],
+    [
+      "daily limit wrong precision",
+      { dailyUnpostedExposureLimitUsd: "0.01" },
+      /financial preflight/,
+    ],
+    [
+      "window absent",
+      { postingExposureWindowDays: undefined },
+      /financial preflight/,
+    ],
+    ["window zero", { postingExposureWindowDays: 0 }, /financial preflight/],
+    [
+      "window excessive",
+      { postingExposureWindowDays: 8 },
+      /financial preflight/,
+    ],
+    [
+      "wrong policy mode",
+      { reconciliationMode: "unapproved" },
+      /financial preflight/,
+    ],
+    [
+      "missing residual risk acceptance",
+      { residualReportingRiskAcknowledged: undefined },
+      /financial preflight/,
+    ],
+    [
+      "unapproved freshness",
+      { snapshotFreshnessHours: 25 },
+      /financial preflight/,
+    ],
+    [
+      "policy reference absent",
+      { ownerPolicyApprovalRef: undefined },
+      /financial preflight/,
+    ],
+    [
+      "policy reference substituted",
+      {
+        ownerPolicyApprovalRef:
+          "https://github.com/thepembeweb/handovr/pull/32",
+      },
+      /financial preflight/,
+    ],
+    [
+      "absence of separate execution approval",
+      { ownerApprovalRef: policyRef },
+      /separate screening approval/,
+    ],
+    [
+      "missing execution approval",
+      { ownerApprovalRef: undefined },
+      /financial preflight/,
+    ],
+    [
+      "earlier attempt uncertain",
+      { noPendingScreen: false },
+      /financial preflight/,
+    ],
+    [
+      "policy merge changed",
+      { policyMergeSha: "c".repeat(40) },
+      /verified PR #33/,
+    ],
+    [
+      "activation moved forward",
+      { policyEffectiveAt: "2026-12-12T09:00:00Z" },
+      /verified PR #33/,
+    ],
+    [
+      "daily product changed",
+      { delayedPostingExposureReserveUsd: "0.069999999" },
+      /exact reservations/,
+    ],
+    [
+      "remaining after cap overstated",
+      { remainingAfterReservationsUsd: "0.112523766" },
+      /exact reservations/,
+    ],
+    [
+      "remaining after cap negative",
+      { remainingAfterReservationsUsd: "-0.000000001" },
+      /financial preflight/,
+    ],
+    [
+      "historical hold reduced",
+      { heldReservesUsd: "0.056999999" },
+      /including all held reserves/,
+    ],
+    [
+      "project changed",
+      {
+        sourceProjectScope: {
+          organizationId: "org-Synthetic",
+          projectId: "proj_Other",
+        },
+      },
+      /original, independently sealed reconciliation baseline/,
+    ],
+    [
+      "reporting period origin changed",
+      { reportingPeriodStart: "2026-12-02T00:00:00Z" },
+      /Handovr snapshot history/,
+    ],
+  ])("blocks %s", async (_label, approvalOverrides, error) => {
+    await expectBlocked(snapshotScreen({ approvalOverrides }), error);
+  });
+
+  it("fails closed when the execution source lacks verified PR #33 merge ancestry", async () => {
+    const screen = snapshotScreen();
+    // The real ancestry reader cannot attest the synthetic source SHA.
+    const run = () =>
+      runNanoScreen(
+        { args, apiKey: "offline-synthetic-key", signal: signal() },
+        {
+          transport: screen.transport,
+          storage: screen.storage,
+          readCleanSource: () => sha,
+        },
+      );
+    await expectBlocked({ ...screen, run }, /active, verified PR #33/);
+    expect(screen.storage.readReconciliation).not.toHaveBeenCalled();
+  });
+
+  it("expires at the seventh day boundary measured from the policy merge", async () => {
+    vi.setSystemTime(expiryAt - 1);
+    await expect(snapshotScreen().run()).resolves.toMatchObject({
+      exitCode: 0,
+    });
+    vi.setSystemTime(expiryAt);
+    const expired = snapshotScreen();
+    await expectBlocked(expired, /verified PR #33/);
+    expect(expired.storage.readReconciliation).not.toHaveBeenCalled();
+  });
+
+  it("rejects a snapshot with an unresolved amount above the contingency", async () => {
+    await expectBlocked(
+      snapshotScreen({
+        history: [{ knownAdditionalUnpostedUsd: "0.070000001" }],
+      }),
+      /delayed-posting contingency/,
+    );
+  });
+
+  it("binds later snapshots to the original reconciliation and adds backfilled charges", async () => {
+    const screen = snapshotScreen({
+      history: [{}, { postedUsd: "0.034476235" }, { postedUsd: "0.074476235" }],
+    });
+    await expect(screen.run()).resolves.toMatchObject({ exitCode: 0 });
+    expect(
+      screen.storage.readReconciliation.mock.calls
+        .map(([ref]) => ref)
+        .filter((ref) => snapshotIds.includes(ref)),
+    ).toEqual(snapshotIds);
+    await expectBlocked(
+      snapshotScreen({
+        history: [
+          {},
+          { postedUsd: "0.034476235" },
+          { postedUsd: "0.074476236" },
+        ],
+      }),
+      /delayed-posting contingency/,
+    );
+  });
+
+  it.each([
+    [
+      "unposted plus observed charges exceed the contingency",
+      [
+        {},
+        { postedUsd: "0.044476235", knownAdditionalUnpostedUsd: "0.030000001" },
+      ],
+      /delayed-posting contingency/,
+    ],
+    [
+      "a correction would reduce already counted charges",
+      [{}, { postedUsd: "0.044476235" }, { postedUsd: "0.034476235" }],
+      /changed or missing cost rows/,
+    ],
+    [
+      "the previous snapshot was omitted",
+      [{}, { previousReconciliationRef: null }],
+      /ordered Handovr snapshot history/,
+    ],
+    [
+      "the protected hold was reduced on refresh",
+      [{ heldReservesUsd: "0.058000000" }, {}],
+      /preservation of all held reserves/,
+    ],
+    [
+      "charges attributed to existing holds exceed those holds",
+      [{ knownHeldUnpostedUsd: "0.057000001" }],
+      /preservation of all held reserves/,
+    ],
+    [
+      "other known commitments have no reserve",
+      [{ otherUnreservedCommitmentsUsd: "0.000000001" }],
+      /known commitments/,
+    ],
+    [
+      "visible expenditure omits part of the retained cumulative ledger",
+      [{ postedUsd: "0.004476234" }],
+      /coverage of the retained Handovr ledger/,
+    ],
+    [
+      "no verified generation or export request timestamp is present",
+      [{ exportRequestedAt: null }],
+      /fresh and ordered Handovr snapshot/,
+    ],
+    [
+      "an old export was copied at a newer download time",
+      [{ exportGeneratedAt: "2026-12-10T08:00:00Z" }],
+      /fresh and ordered Handovr snapshot/,
+    ],
+    [
+      "a provider completeness claim was inserted",
+      [{ providerPostingCutoff: "2026-12-12T00:00:00Z" }],
+      /complete restricted snapshot/,
+    ],
+  ])("blocks when %s", async (_description, history, error) => {
+    await expectBlocked(snapshotScreen({ history }), error);
+  });
+
+  it("rejects new costs that would otherwise conceal omitted historical expenditure", async () => {
+    const [record] = snapshotScreen().records;
+    const [retainedRow] = record.costRows;
+    const newBucketEnd = "2026-12-13T00:00:00Z";
+    await expectBlocked(
+      snapshotScreen({
+        history: [
+          {
+            postedUsd: "0.004476235",
+            costRows: [{ ...retainedRow, bucketEnd: newBucketEnd }],
+            lastPopulatedBucketEnd: newBucketEnd,
+          },
+        ],
+      }),
+      /coverage of the retained Handovr ledger/,
+    );
+  });
+
+  it("does not allow a live invocation to inject a policy merge", async () => {
+    await expect(
+      runNanoScreen(
+        { args, apiKey: "offline-synthetic-key", signal: signal() },
+        { readSnapshotPolicyMerge: () => policyMerge },
+      ),
+    ).rejects.toThrow(/test dependencies require an injected transport/);
+  });
+  it("rejects cross-project rows, wrong currency, and duplicate cost rows", async () => {
+    const [record] = snapshotScreen().records;
+    const [row] = record.costRows;
+    for (const costRows of [
+      [{ ...row, projectId: "proj_Other" }],
+      [{ ...row, organizationId: "org-Other" }],
+      [{ ...row, currency: "EUR" }],
+      [row, row],
+    ]) {
+      await expectBlocked(
+        snapshotScreen({ history: [{ costRows }] }),
+        /scoped USD cost rows|restricted snapshot evidence/,
+      );
+    }
+  });
+
+  it("rejects a duplicate record, tampered export digest, and edits to bound snapshot data", async () => {
+    await expectBlocked(
+      snapshotScreen({ bindSnapshots: ([first]) => [first, first] }),
+      /distinct reconciliation records/,
+    );
+    await expectBlocked(
+      snapshotScreen({
+        bindSnapshots: ([first]) => [
+          { ...first, sourceExportSha256: "0".repeat(64) },
+        ],
+      }),
+      /original, independently sealed reconciliation baseline/,
+    );
+    await expectBlocked(
+      snapshotScreen({
+        storedRecords: ([record]) => [
+          {
+            ...record,
+            knownAdditionalUnpostedUsd: "0.000000001",
+          },
+        ],
+      }),
+      /matching, fresh and ordered/,
+    );
+  });
+
+  it("blocks a fresh approval that substitutes a later snapshot for the sealed baseline", async () => {
+    const original = snapshotScreen();
+    const later = snapshotScreen({
+      history: [
+        {
+          runId: snapshotIds[1],
+          initialReconciliationRef: snapshotIds[1],
+          postedUsd: "0.074476236",
+        },
+      ],
+      approvalOverrides: { initialReconciliationRef: snapshotIds[1] },
+    });
+    later.byId.set(snapshotBaselineRecordId, original.seal);
+    later.byId.set(snapshotPolicyStatusRecordId, original.status);
+    await expectBlocked(
+      later,
+      /original, independently sealed reconciliation baseline/,
+    );
+  });
+
+  it("requires the independently sealed baseline even with a valid screening approval", async () => {
+    const screen = snapshotScreen();
+    screen.byId.delete(snapshotBaselineRecordId);
+    await expectBlocked(screen, /restricted reconciliation record/);
+
+    const changed = snapshotScreen();
+    changed.byId.set(snapshotBaselineRecordId, {
+      ...changed.seal,
+      ownerBaselineApprovalRef: "changed baseline decision",
+    });
+    await expectBlocked(
+      changed,
+      /active policy authorization for the sealed baseline/,
+    );
+  });
+
+  it.each(["missing", "revoked", "invalid"])(
+    "blocks %s policy status before creating the marker",
+    async (state) => {
+      const screen = snapshotScreen();
+      if (state === "missing") screen.byId.delete(snapshotPolicyStatusRecordId);
+      else
+        screen.byId.set(snapshotPolicyStatusRecordId, {
+          ...screen.status,
+          state,
+        });
+      await expectBlocked(
+        screen,
+        /current policy authorization|active policy authorization/,
+      );
+    },
+  );
+
+  it("rechecks owner policy revocation after preparation and before creating the marker", async () => {
+    const screen = snapshotScreen({
+      tokenize: () => {
+        screen.byId.set(snapshotPolicyStatusRecordId, {
+          ...screen.status,
+          state: "revoked",
+        });
+        return { counts: [2400] };
+      },
+    });
+    await expectBlocked(screen, /active policy authorization/);
+  });
+
+  it.each([
+    "policy revoked",
+    "status unavailable",
+    "screening withdrawn",
+    "screening replaced",
+  ])(
+    "keeps the marker consumed and blocks final submission when %s",
+    async (change) => {
+      const screen = snapshotScreen();
+      const ensureWrite = screen.storage.write.getMockImplementation();
+      screen.storage.write.mockImplementationOnce(async (...args) => {
+        await ensureWrite(...args);
+        if (change === "policy revoked") {
+          screen.byId.set(snapshotPolicyStatusRecordId, {
+            ...screen.status,
+            state: "revoked",
+          });
+        } else if (change === "status unavailable") {
+          screen.byId.delete(snapshotPolicyStatusRecordId);
+        } else if (change === "screening withdrawn") {
+          screen.storage.readApproval.mockRejectedValueOnce(
+            new Error("synthetic withdrawal"),
+          );
+        } else {
+          screen.storage.readApproval.mockResolvedValueOnce({
+            ...screen.raw,
+            ownerApprovalRef: "different screening approval",
+          });
+        }
+      });
+      await expect(screen.run()).resolves.toMatchObject({
+        exitCode: 1,
+        report: {
+          transportSubmissions: 0,
+          transportDisposition: "not_submitted",
+        },
+      });
+      expect(screen.storage.write.mock.calls[0][0]).toMatchObject({
+        state: "consumed",
+      });
+      expect(screen.transport).not.toHaveBeenCalled();
+    },
+  );
+
+  it("rechecks freshness after waiting for authorization at transport admission", async () => {
+    const screen = snapshotScreen();
+    const readRecord =
+      screen.storage.readReconciliation.getMockImplementation();
+    let statusChecks = 0;
+    screen.storage.readReconciliation.mockImplementation(async (ref) => {
+      if (ref === snapshotPolicyStatusRecordId && ++statusChecks === 3)
+        vi.setSystemTime(
+          Date.parse(screen.records[0].exportRequestedAt) + 86_400_001,
+        );
+      return readRecord(ref);
+    });
+    await expect(screen.run()).resolves.toMatchObject({
+      exitCode: 1,
+      report: {
+        transportSubmissions: 0,
+        transportDisposition: "not_submitted",
+      },
+    });
+    expect(statusChecks).toBe(3);
+    expect(screen.storage.write.mock.calls[0][0]).toMatchObject({
+      state: "consumed",
+    });
+    expect(screen.transport).not.toHaveBeenCalled();
+  });
+
+  it("fails closed when the original download has no verified request pair", async () => {
+    await expectBlocked(
+      snapshotScreen({
+        buildProvenance: ([first]) => [{ ...first, request: null }],
+      }),
+      /original Cost export provenance to match/,
+    );
+    await expectBlocked(
+      snapshotScreen({
+        buildProvenance: ([first]) => [
+          {
+            ...first,
+            request: {
+              ...first.request,
+              exportRef: "different attested export",
+            },
+          },
+        ],
+      }),
+      /original Cost export provenance to match/,
+    );
+  });
+
+  it("requires original download evidence even when provider generation time is known", async () => {
+    const generatedAt = "2026-12-13T08:59:30.000Z";
+    await expect(
+      snapshotScreen({
+        history: [{ exportGeneratedAt: generatedAt, exportRequestedAt: null }],
+      }).run(),
+    ).resolves.toMatchObject({ exitCode: 0 });
+    const missing = snapshotScreen({
+      history: [{ exportGeneratedAt: generatedAt, exportRequestedAt: null }],
+    });
+    missing.byId.delete(missing.provenance[0].runId);
+    await expectBlocked(missing, /restricted reconciliation record/);
+  });
+
+  it("rejects changed provenance, missing archives, and archived bytes with the wrong digest", async () => {
+    const changed = snapshotScreen();
+    const [provenance] = changed.provenance;
+    changed.byId.set(provenance.runId, {
+      ...provenance,
+      captureEvidenceRef: "changed capture evidence",
+    });
+    await expectBlocked(changed, /original Cost export provenance to match/);
+
+    const missing = snapshotScreen();
+    missing.archives.clear();
+    await expectBlocked(missing, /protected original Cost export archive/);
+
+    const mismatch = snapshotScreen();
+    mismatch.archives.set(
+      mismatch.provenance[0].download.archiveRef,
+      "0".repeat(64),
+    );
+    await expectBlocked(mismatch, /original Cost export bytes to match/);
+  });
+
+  it("requires a new original export even when independently observed snapshots have identical bytes", async () => {
+    const history = [{}, { sourceExportSha256: "1".repeat(64) }];
+    await expect(snapshotScreen({ history }).run()).resolves.toMatchObject({
+      exitCode: 0,
+    });
+    const replay = snapshotScreen({
+      history,
+      buildProvenance: ([first, last]) => [
+        first,
+        {
+          ...last,
+          request: { ...last.request, exportRef: first.download.exportRef },
+          download: { ...last.download, exportRef: first.download.exportRef },
+        },
+      ],
+    });
+    await expectBlocked(replay, /distinct original Cost export/);
+  });
+
+  it("measures 24-hour freshness from observation and rechecks it immediately before the marker", async () => {
+    const screen = snapshotScreen({
+      tokenize: () => {
+        vi.setSystemTime(
+          Date.parse(screen.records[0].exportRequestedAt) + 86_400_001,
+        );
+        return { counts: [2400] };
+      },
+    });
+    vi.setSystemTime(
+      Date.parse(screen.records[0].exportRequestedAt) + 86_400_000,
+    );
+    await expectBlocked(screen, /snapshot freshness/);
+  });
+
+  it("keeps the marker consumed and sends nothing if freshness expires during its durable write", async () => {
+    const screen = snapshotScreen();
+    const ensureWrite = screen.storage.write.getMockImplementation();
+    screen.storage.write.mockImplementationOnce(async (...args) => {
+      await ensureWrite(...args);
+      vi.setSystemTime(
+        Date.parse(screen.records[0].exportRequestedAt) + 86_400_001,
+      );
+    });
+    await expect(screen.run()).rejects.toThrow(/snapshot freshness/);
+    expect(screen.storage.write).toHaveBeenCalledTimes(1);
+    expect(screen.storage.write.mock.calls[0][0]).toMatchObject({
+      state: "consumed",
+    });
+    expect(screen.transport).not.toHaveBeenCalled();
   });
 });
 

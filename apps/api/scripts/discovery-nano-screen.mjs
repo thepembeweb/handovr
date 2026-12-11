@@ -27,15 +27,30 @@ import {
   prepareComparisonFixture,
 } from "./discovery-evaluation.mjs";
 import {
+  acceptanceCeiling,
   evidenceDate,
   evidenceRef,
   financialEvidenceRef,
+  minimumHeldReserves,
+  sourceCommitSha,
   sourceProjectScope,
   verifyReconciliation,
 } from "./discovery-nano-reconciliation.mjs";
+import {
+  approvedSnapshotPolicyMerge,
+  snapshotApprovalFields,
+  snapshotBaselineRecordId,
+  snapshotPolicyStatusRecordId,
+  snapshotRecordSha256,
+  verifySnapshotApproval,
+  verifySnapshotBaseline,
+  verifySnapshotHistory,
+  verifySnapshotPolicyStatus,
+  verifySnapshotWindow,
+} from "./discovery-nano-snapshot-policy.mjs";
 import { qualityRecordStorage } from "./discovery-quality-storage.mjs";
 import { countLocalTokens } from "./discovery-tokenizer.mjs";
-import { parseUsdNano, usdNano } from "./financial-decimal.mjs";
+import { usdNano } from "./financial-decimal.mjs";
 
 export const nanoApprovalRecordId = "a7f2be75-53f4-4d55-837d-8f64a6355d81";
 const executionId = "624e08ed-93ed-48b0-83fd-69d391a08f01";
@@ -48,46 +63,54 @@ const envelopeSha =
   "60eaab9fc5033cbc9048ff75c45ec423da98216ce30075984d2e4e1e1fc1e66a";
 const maximumUsd = "0.006000000";
 const estimateUsd = "0.004750000";
-const acceptanceCeiling = parseUsdNano("0.250000000");
-const minimumHeldReserves = parseUsdNano("0.057000000");
 const inputTokenBudget = 10_000;
 const framingTokenAllowance = 1_000;
 const financeFreshnessMs = 24 * 60 * 60 * 1000;
-const sha = z.string().regex(/^[a-f0-9]{40}$/u);
-const approvalSchema = z
-  .object({
-    runId: z.literal(nanoApprovalRecordId),
-    assignment: z.literal("M6-G-LA01"),
-    ownerApprovalRef: evidenceRef,
-    reconciliationRef: financialEvidenceRef,
-    sourceProjectScope,
-    restrictedEvidenceApproved: z.literal(true),
-    projectAccessVerified: z.literal(true),
-    noPendingScreen: z.literal(true),
-    operator: evidenceRef,
-    observer: evidenceRef,
-    host: evidenceRef,
-    sourceSha: sha,
-    profile: z.literal(nanoDiscoveryProfile),
-    model: z.literal(nanoOpenAiModel),
-    scenario: z.literal(fixture.scenario),
-    turn: z.literal(1),
-    envelopeSha: z.literal(envelopeSha),
-    billingBasis: z.literal("global-standard"),
-    pricingVerifiedAt: evidenceDate,
-    pricingEvidenceRef: evidenceRef,
-    postedDataCutoff: evidenceDate,
-    reconciledAt: evidenceDate,
-    approvedAt: evidenceDate,
-    observationWindowMs: z.number().int().min(1).max(diagnosticDeadlineMs),
-    maximumRequests: z.literal(1),
-    maximumUsd: z.literal(maximumUsd).pipe(usdNano),
-    verifiedEstimateUsd: z.literal(estimateUsd).pipe(usdNano),
-    postedUsd: usdNano,
-    heldReservesUsd: usdNano,
-    remainingUsd: usdNano,
-  })
-  .strict();
+const approvalFields = {
+  runId: z.literal(nanoApprovalRecordId),
+  assignment: z.literal("M6-G-LA01"),
+  ownerApprovalRef: evidenceRef,
+  reconciliationRef: financialEvidenceRef,
+  sourceProjectScope,
+  restrictedEvidenceApproved: z.literal(true),
+  projectAccessVerified: z.literal(true),
+  noPendingScreen: z.literal(true),
+  operator: evidenceRef,
+  observer: evidenceRef,
+  host: evidenceRef,
+  sourceSha: sourceCommitSha,
+  profile: z.literal(nanoDiscoveryProfile),
+  model: z.literal(nanoOpenAiModel),
+  scenario: z.literal(fixture.scenario),
+  turn: z.literal(1),
+  envelopeSha: z.literal(envelopeSha),
+  billingBasis: z.literal("global-standard"),
+  pricingVerifiedAt: evidenceDate,
+  pricingEvidenceRef: evidenceRef,
+  reconciledAt: evidenceDate,
+  approvedAt: evidenceDate,
+  observationWindowMs: z.number().int().min(1).max(diagnosticDeadlineMs),
+  maximumRequests: z.literal(1),
+  maximumUsd: z.literal(maximumUsd).pipe(usdNano),
+  verifiedEstimateUsd: z.literal(estimateUsd).pipe(usdNano),
+  postedUsd: usdNano,
+  heldReservesUsd: usdNano,
+};
+const approvalSchema = z.union([
+  z
+    .object({
+      ...approvalFields,
+      postedDataCutoff: evidenceDate,
+      remainingUsd: usdNano,
+    })
+    .strict(),
+  z
+    .object({
+      ...approvalFields,
+      ...snapshotApprovalFields,
+    })
+    .strict(),
+]);
 
 function parseApproval(raw, { sourceSha, operator, host }) {
   const checked = approvalSchema.safeParse(raw);
@@ -105,15 +128,26 @@ function parseApproval(raw, { sourceSha, operator, host }) {
   return a;
 }
 
-function verifyApprovalFinance(a, now) {
+function verifyApprovalFinance(a, now, policyMerge) {
   if (
-    a.postedDataCutoff < now - financeFreshnessMs ||
     a.pricingVerifiedAt < now - financeFreshnessMs ||
-    a.postedDataCutoff > a.reconciledAt ||
     a.reconciledAt > a.approvedAt ||
     a.pricingVerifiedAt > a.approvedAt ||
     a.approvedAt > now ||
-    a.heldReservesUsd < minimumHeldReserves ||
+    a.heldReservesUsd < minimumHeldReserves
+  )
+    throw new Error(
+      "Nano requires fresh pricing and a reconciled allowance including all held reserves.",
+    );
+
+  if ("reconciliationMode" in a) {
+    verifySnapshotApproval(a, policyMerge, now);
+    return;
+  }
+
+  if (
+    a.postedDataCutoff < now - financeFreshnessMs ||
+    a.postedDataCutoff > a.reconciledAt ||
     a.remainingUsd !== acceptanceCeiling - a.postedUsd - a.heldReservesUsd ||
     a.remainingUsd < a.maximumUsd
   )
@@ -181,8 +215,8 @@ function screenAccounting(report) {
   };
 }
 
-function readCleanNanoSource() {
-  const options = {
+function nanoGit(args) {
+  return execFileSync("git", ["--no-replace-objects", ...args], {
     cwd: fileURLToPath(new URL("../../../", import.meta.url)),
     env: Object.fromEntries(
       Object.entries(process.env).filter(([key]) => !/^GIT_/iu.test(key)),
@@ -190,16 +224,24 @@ function readCleanNanoSource() {
     encoding: "utf8",
     timeout: 1500,
     stdio: ["ignore", "pipe", "ignore"],
-  };
-  if (
-    execFileSync(
-      "git",
-      ["status", "--porcelain=v1", "--untracked-files=all"],
-      options,
-    )
-  )
+  });
+}
+
+function readCleanNanoSource() {
+  if (nanoGit(["status", "--porcelain=v1", "--untracked-files=all"]))
     throw new Error("The Nano screen requires a clean exact source SHA.");
-  return execFileSync("git", ["rev-parse", "HEAD"], options).trim();
+  return nanoGit(["rev-parse", "HEAD"]).trim();
+}
+
+function readVerifiedSnapshotPolicyMerge(sourceSha) {
+  const merge = approvedSnapshotPolicyMerge;
+  if (!merge) return null;
+  try {
+    nanoGit(["merge-base", "--is-ancestor", merge.sha, sourceSha]);
+    return merge;
+  } catch {
+    return null;
+  }
 }
 
 export async function runNanoScreen(
@@ -210,6 +252,7 @@ export async function runNanoScreen(
     prepareFixture = prepareComparisonFixture,
     storage,
     readCleanSource = readCleanNanoSource,
+    readSnapshotPolicyMerge = readVerifiedSnapshotPolicyMerge,
   } = {},
 ) {
   if (
@@ -217,14 +260,15 @@ export async function runNanoScreen(
     (storage ||
       tokenize !== countLocalTokens ||
       prepareFixture !== prepareComparisonFixture ||
-      readCleanSource !== readCleanNanoSource)
+      readCleanSource !== readCleanNanoSource ||
+      readSnapshotPolicyMerge !== readVerifiedSnapshotPolicyMerge)
   )
     throw new Error("Nano test dependencies require an injected transport.");
   if (process.env.CI || process.env.GITHUB_ACTIONS)
     throw new Error("The Nano screen requires an operator outside CI.");
   if (selectDiscoveryDiagnostic(args).mode !== "nano_one_request_screen")
     throw new Error("Use the Nano screen's explicit invocation.");
-  const sourceSha = sha.parse(readCleanSource());
+  const sourceSha = sourceCommitSha.parse(readCleanSource());
   const profile = resolveOpenAiProfile("discovery", nanoDiscoveryProfile);
   if (
     profile.id !== nanoDiscoveryProfile ||
@@ -264,17 +308,86 @@ export async function runNanoScreen(
     operator: osUser.username,
     host: hostname(),
   });
-  verifyApprovalFinance(approval, Date.now());
-  let rawReconciliation;
-  try {
-    rawReconciliation = await records.readReconciliation(
-      approval.reconciliationRef,
-      signal,
-    );
-  } catch {
-    throw new Error("Nano requires the restricted reconciliation record.");
+  const usesSnapshot = "reconciliationMode" in approval;
+  const policyMerge = usesSnapshot ? readSnapshotPolicyMerge(sourceSha) : null;
+  verifyApprovalFinance(approval, Date.now(), policyMerge);
+
+  async function readReconciliation(ref) {
+    try {
+      return await records.readReconciliation(ref, signal);
+    } catch {
+      throw new Error("Nano requires the restricted reconciliation record.");
+    }
   }
-  verifyReconciliation(rawReconciliation, approval);
+
+  async function hashCostExport(ref) {
+    try {
+      return await records.hashCostExport(ref, signal);
+    } catch {
+      throw new Error(
+        "Nano requires the protected original Cost export archive.",
+      );
+    }
+  }
+
+  async function readCurrentPolicyStatus(readSignal) {
+    try {
+      return await records.readReconciliation(
+        snapshotPolicyStatusRecordId,
+        readSignal,
+      );
+    } catch {
+      throw new Error("Nano could not verify current policy authorization.");
+    }
+  }
+
+  let snapshotHistory;
+  let baseline;
+  const approvalDigest = usesSnapshot
+    ? snapshotRecordSha256(rawApproval)
+    : null;
+  if (usesSnapshot) {
+    const [rawBaseline, status] = await Promise.all([
+      readReconciliation(snapshotBaselineRecordId),
+      readCurrentPolicyStatus(signal),
+    ]);
+    baseline = verifySnapshotBaseline(rawBaseline, approval);
+    verifySnapshotPolicyStatus(status, approval, baseline, Date.now());
+    snapshotHistory = await verifySnapshotHistory(approval, baseline, {
+      readReconciliation,
+      hashCostExport,
+    });
+  } else {
+    verifyReconciliation(
+      await readReconciliation(approval.reconciliationRef),
+      approval,
+    );
+  }
+
+  async function verifyCurrentSnapshotAuthorization(admissionSignal) {
+    const [currentApproval, status] = await Promise.all([
+      records
+        .readApproval(nanoApprovalRecordId, admissionSignal)
+        .catch(() => null),
+      readCurrentPolicyStatus(admissionSignal),
+    ]);
+    if (
+      !currentApproval ||
+      snapshotRecordSha256(currentApproval) !== approvalDigest
+    )
+      throw new Error(
+        "Nano screening approval is unavailable, withdrawn, or changed.",
+      );
+    verifySnapshotPolicyStatus(status, approval, baseline, Date.now());
+  }
+
+  function verifyCurrentFinance() {
+    const now = Date.now();
+    verifyApprovalFinance(approval, now, policyMerge);
+    if (snapshotHistory) verifySnapshotWindow(snapshotHistory, now);
+  }
+
+  if (snapshotHistory) verifyCurrentFinance();
   const prepared = await prepareFixture(fixture);
   if (
     prepared.scenario.id !== fixture.scenario ||
@@ -294,7 +407,8 @@ export async function runNanoScreen(
     );
   if (readCleanSource() !== sourceSha)
     throw new Error("Source changed during Nano preflight.");
-  verifyApprovalFinance(approval, Date.now());
+  if (snapshotHistory) await verifyCurrentSnapshotAuthorization(signal);
+  verifyCurrentFinance();
   signal.throwIfAborted();
   // The fixed exclusive file is consumed before any request. Never remove it,
   // including when interruption leaves transport disposition unknown.
@@ -312,7 +426,7 @@ export async function runNanoScreen(
 
   if (readCleanSource() !== sourceSha)
     throw new Error("Source changed before the authorized Nano submission.");
-  verifyApprovalFinance(approval, Date.now());
+  verifyCurrentFinance();
   const startedAt = performance.now();
   let serializedAt = null;
   let submittedAt = null;
@@ -402,8 +516,14 @@ export async function runNanoScreen(
       serializedAt = performance.now();
       assertEnvelope(request.body);
       request.signal.throwIfAborted();
+      if (snapshotHistory)
+        await verifyCurrentSnapshotAuthorization(request.signal);
+      request.signal.throwIfAborted();
       if (performance.now() >= startedAt + approval.observationWindowMs)
         throw new Error("Nano observation window has expired.");
+      if (submittedAt !== null)
+        throw new Error("Nano transport refused repeated submission.");
+      if (snapshotHistory) verifyCurrentFinance();
       submittedAt = performance.now();
       const response = await (transport ?? fetch)(url, request);
       const id = response.headers.get("x-request-id");

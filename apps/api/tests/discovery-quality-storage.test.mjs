@@ -1,5 +1,7 @@
 import assert from "node:assert/strict";
+import { Buffer } from "node:buffer";
 import { execFileSync } from "node:child_process";
+import { createHash } from "node:crypto";
 import { constants } from "node:fs";
 import {
   chmod,
@@ -163,6 +165,37 @@ describe("R01 Windows ACL evidence with synthetic inspection", () => {
       code: "unsafe_permissions",
     });
     expect(await readFile(join(directory, runId + ".json"), "utf8")).toBe("");
+  });
+});
+
+describe("protected Cost export archives", () => {
+  it("hashes the original bytes and rejects unavailable protected evidence", async () => {
+    const directory = join(root, name);
+    await mkdir(directory, { mode: 0o700 });
+    const windows = vi.fn(async () => protectedEvidence);
+    const storage = qualityRecordStorage({ root, windows });
+    await storage.prepare();
+
+    const bytes = Buffer.from(
+      "day,line,usd\r\n2026-12-11,synthetic,0.004476235\r\n",
+    );
+    const archive = join(directory, runId + ".cost-export");
+    await expect(storage.hashCostExport(runId)).rejects.toThrow();
+    await writeFile(archive, bytes, { mode: 0o600, flag: "wx" });
+    await expect(storage.hashCostExport(runId)).resolves.toBe(
+      createHash("sha256").update(bytes).digest("hex"),
+    );
+    expect(windows).toHaveBeenCalledWith({
+      path: archive,
+      operation: "record",
+      signal: undefined,
+    });
+    windows
+      .mockResolvedValueOnce(protectedEvidence)
+      .mockResolvedValueOnce({ status: "unsafe_permissions" });
+    await expect(storage.hashCostExport(runId)).rejects.toMatchObject({
+      code: "unsafe_permissions",
+    });
   });
 });
 

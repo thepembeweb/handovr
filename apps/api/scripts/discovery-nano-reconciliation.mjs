@@ -1,5 +1,10 @@
 import { z } from "zod";
-import { usdNano } from "./financial-decimal.mjs";
+import { parseUsdNano, usdNano } from "./financial-decimal.mjs";
+
+export const acceptanceCeiling = parseUsdNano("0.250000000");
+export const minimumHeldReserves = parseUsdNano("0.057000000");
+export const sourceCommitSha = z.string().regex(/^[a-f0-9]{40}$/u);
+export const sha256Digest = z.string().regex(/^[a-f0-9]{64}$/u);
 
 export const financialEvidenceRef = z.string().uuid();
 export const evidenceRef = z.string().trim().min(1).max(256);
@@ -11,10 +16,10 @@ export const sourceProjectScope = z
   })
   .strict();
 
-const evidenceFields = {
+export const reconciliationEvidenceFields = {
   runId: financialEvidenceRef,
   assignment: z.literal("M6-G-LA01"),
-  sourceExportSha256: z.string().regex(/^[a-f0-9]{64}$/u),
+  sourceExportSha256: sha256Digest,
   sourceProjectScope,
   reportingPeriodStart: evidenceDate,
   reportingPeriodEnd: evidenceDate,
@@ -40,7 +45,7 @@ const evidenceFields = {
 const reconciliationEvidence = z.discriminatedUnion("cutoffStatus", [
   z
     .object({
-      ...evidenceFields,
+      ...reconciliationEvidenceFields,
       cutoffStatus: z.literal("unavailable"),
       providerPostingCutoff: z.null(),
       postingCutoffEvidence: z.null(),
@@ -48,7 +53,7 @@ const reconciliationEvidence = z.discriminatedUnion("cutoffStatus", [
     .strict(),
   z
     .object({
-      ...evidenceFields,
+      ...reconciliationEvidenceFields,
       cutoffStatus: z.literal("verified"),
       providerPostingCutoff: evidenceDate,
       postingCutoffEvidence: z
