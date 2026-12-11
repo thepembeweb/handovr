@@ -9,6 +9,7 @@ import {
   reconciliationEvidenceFields,
   sha256Digest,
   sourceCommitSha,
+  sourceProjectScope,
 } from "./discovery-nano-reconciliation.mjs";
 import { parseUsdNano, usdNano } from "./financial-decimal.mjs";
 
@@ -27,6 +28,9 @@ const lastKnownPopulatedBucketEnd = Date.parse("2026-12-11T00:00:00Z");
 
 export const snapshotReconciliationMode =
   "owner_approved_snapshot_with_exposure_reserve";
+export const snapshotBaselineRecordId = "9f363467-6df6-4b5e-8eb8-3b7573d416f5";
+export const snapshotPolicyStatusRecordId =
+  "a4e1ebdb-8122-4cf3-916d-b8a9db2261ae";
 
 // GitHub PR #33 merge into main. The 168-hour validity is measured from mergedAt.
 export const approvedSnapshotPolicyMerge = Object.freeze({
@@ -50,6 +54,63 @@ const mergeEvidence = z
   })
   .strict();
 
+const snapshotBinding = z
+  .object({
+    reconciliationRef: financialEvidenceRef,
+    sourceExportSha256: sha256Digest,
+    reconciliationSha256: sha256Digest,
+    provenanceRef: financialEvidenceRef,
+    provenanceSha256: sha256Digest,
+  })
+  .strict();
+
+const snapshotBaseline = z
+  .object({
+    ...policyIdentity,
+    runId: z.literal(snapshotBaselineRecordId),
+    sourceProjectScope,
+    ownerBaselineApprovalRef: evidenceRef,
+    sealedAt: evidenceDate,
+    initialSnapshot: snapshotBinding,
+  })
+  .strict();
+
+const snapshotPolicyStatus = z
+  .object({
+    ...policyIdentity,
+    runId: z.literal(snapshotPolicyStatusRecordId),
+    sourceProjectScope,
+    ownerStatusRef: evidenceRef,
+    statusAt: evidenceDate,
+    state: z.enum(["active", "revoked"]),
+    baselineSha256: sha256Digest,
+  })
+  .strict();
+
+const exportEvent = z
+  .object({
+    exportRef: evidenceRef,
+    observedAt: evidenceDate,
+  })
+  .strict();
+
+const exportProvenance = z
+  .object({
+    ...policyIdentity,
+    runId: financialEvidenceRef,
+    sourceProjectScope,
+    reconciliationRef: financialEvidenceRef,
+    reconciliationSha256: sha256Digest,
+    sourceExportSha256: sha256Digest,
+    captureEvidenceRef: evidenceRef,
+    observer: evidenceRef,
+    verifiedAt: evidenceDate,
+    generatedAt: evidenceDate.nullable(),
+    request: exportEvent.nullable(),
+    download: exportEvent.extend({ archiveRef: financialEvidenceRef }),
+  })
+  .strict();
+
 export const snapshotApprovalFields = {
   ...policyIdentity,
   dailyUnpostedExposureLimitUsd: z.literal(dailyLimitUsd).pipe(usdNano),
@@ -59,17 +120,7 @@ export const snapshotApprovalFields = {
   remainingAfterReservationsUsd: usdNano,
   reportingPeriodStart: evidenceDate,
   initialReconciliationRef: financialEvidenceRef,
-  snapshotBindings: z
-    .array(
-      z
-        .object({
-          reconciliationRef: financialEvidenceRef,
-          sourceExportSha256: sha256Digest,
-          reconciliationSha256: sha256Digest,
-        })
-        .strict(),
-    )
-    .nonempty(),
+  snapshotBindings: z.array(snapshotBinding).nonempty(),
 };
 
 const snapshotEvidence = z
@@ -91,7 +142,7 @@ const snapshotEvidence = z
   })
   .strict();
 
-// Hash the restricted JSON record as read, separately from the original Cost export.
+// Hash the parsed restricted record separately from the original Cost export bytes.
 export function snapshotRecordSha256(record) {
   return createHash("sha256").update(JSON.stringify(record)).digest("hex");
 }
@@ -127,6 +178,56 @@ export function verifySnapshotApproval(approval, verifiedMerge, now) {
     );
 }
 
+function matchesPolicyScope(record, approval) {
+  return (
+    record.policyMergeSha === approval.policyMergeSha &&
+    record.policyEffectiveAt === approval.policyEffectiveAt &&
+    record.sourceProjectScope.organizationId ===
+      approval.sourceProjectScope.organizationId &&
+    record.sourceProjectScope.projectId ===
+      approval.sourceProjectScope.projectId
+  );
+}
+
+export function verifySnapshotBaseline(raw, approval) {
+  const result = snapshotBaseline.safeParse(raw);
+  if (!result.success)
+    throw new Error(
+      "Nano requires an independently sealed reconciliation baseline.",
+    );
+  const baseline = result.data;
+  if (
+    !matchesPolicyScope(baseline, approval) ||
+    baseline.ownerBaselineApprovalRef === approval.ownerApprovalRef ||
+    baseline.ownerBaselineApprovalRef === policyApprovalRef ||
+    baseline.sealedAt < approval.policyEffectiveAt ||
+    baseline.sealedAt > approval.reconciledAt ||
+    baseline.initialSnapshot.reconciliationRef !==
+      approval.initialReconciliationRef ||
+    snapshotRecordSha256(baseline.initialSnapshot) !==
+      snapshotRecordSha256(approval.snapshotBindings[0])
+  )
+    throw new Error(
+      "Nano requires the original, independently sealed reconciliation baseline.",
+    );
+  return { sealedAt: baseline.sealedAt, digest: snapshotRecordSha256(raw) };
+}
+
+export function verifySnapshotPolicyStatus(raw, approval, baseline, now) {
+  const result = snapshotPolicyStatus.safeParse(raw);
+  if (
+    !result.success ||
+    result.data.state !== "active" ||
+    !matchesPolicyScope(result.data, approval) ||
+    result.data.baselineSha256 !== baseline.digest ||
+    result.data.statusAt < baseline.sealedAt ||
+    result.data.statusAt > now
+  )
+    throw new Error(
+      "Nano requires current, active policy authorization for the sealed baseline.",
+    );
+}
+
 function analyzeSnapshot(raw, binding, approval, previous) {
   const parsed = snapshotEvidence.safeParse(raw);
   if (!parsed.success)
@@ -138,10 +239,7 @@ function analyzeSnapshot(raw, binding, approval, previous) {
     evidence.runId !== binding.reconciliationRef ||
     evidence.sourceExportSha256 !== binding.sourceExportSha256 ||
     snapshotRecordSha256(raw) !== binding.reconciliationSha256 ||
-    evidence.sourceProjectScope.organizationId !== scope.organizationId ||
-    evidence.sourceProjectScope.projectId !== scope.projectId ||
-    evidence.policyMergeSha !== approval.policyMergeSha ||
-    evidence.policyEffectiveAt !== approval.policyEffectiveAt ||
+    !matchesPolicyScope(evidence, approval) ||
     evidence.initialReconciliationRef !== approval.initialReconciliationRef ||
     evidence.previousReconciliationRef !== (previous?.evidence.runId ?? null) ||
     evidence.reportingPeriodStart !== approval.reportingPeriodStart ||
@@ -233,12 +331,55 @@ function analyzeSnapshot(raw, binding, approval, previous) {
     rows,
     posted,
     initialPosted,
-    exposureWindowStartedAt:
-      previous?.exposureWindowStartedAt ?? evidence.reconciledAt,
   };
 }
 
-export async function verifySnapshotHistory(approval, readReconciliation) {
+async function verifyOriginalExport(
+  raw,
+  binding,
+  evidence,
+  approval,
+  hashCostExport,
+) {
+  const result = exportProvenance.safeParse(raw);
+  if (!result.success)
+    throw new Error("Nano requires verified original Cost export provenance.");
+  const provenance = result.data;
+  if (
+    provenance.runId !== binding.provenanceRef ||
+    snapshotRecordSha256(raw) !== binding.provenanceSha256 ||
+    !matchesPolicyScope(provenance, approval) ||
+    provenance.observer !== approval.observer ||
+    provenance.reconciliationRef !== evidence.runId ||
+    provenance.reconciliationSha256 !== binding.reconciliationSha256 ||
+    provenance.sourceExportSha256 !== evidence.sourceExportSha256 ||
+    provenance.generatedAt !== evidence.exportGeneratedAt ||
+    (provenance.request?.observedAt ?? null) !== evidence.exportRequestedAt ||
+    provenance.download.observedAt !== evidence.downloadedAt ||
+    provenance.verifiedAt < evidence.downloadedAt ||
+    provenance.verifiedAt > evidence.reconciledAt ||
+    (provenance.request &&
+      provenance.request.exportRef !== provenance.download.exportRef) ||
+    (!provenance.request && provenance.generatedAt === null)
+  )
+    throw new Error(
+      "Nano requires the original Cost export provenance to match the approved snapshot.",
+    );
+
+  const digest = await hashCostExport(provenance.download.archiveRef);
+  if (digest !== provenance.sourceExportSha256)
+    throw new Error(
+      "Nano requires the original Cost export bytes to match the verified digest.",
+    );
+
+  return provenance.download;
+}
+
+export async function verifySnapshotHistory(
+  approval,
+  baseline,
+  { readReconciliation, hashCostExport },
+) {
   const bindings = approval.snapshotBindings;
   if (
     bindings[0].reconciliationRef !== approval.initialReconciliationRef ||
@@ -250,10 +391,31 @@ export async function verifySnapshotHistory(approval, readReconciliation) {
       "Nano requires distinct reconciliation records from the fixed initial snapshot.",
     );
 
+  const exportRefs = new Set();
+  const archiveRefs = new Set();
   let current;
   for (const binding of bindings) {
     const raw = await readReconciliation(binding.reconciliationRef);
-    current = analyzeSnapshot(raw, binding, approval, current);
+    const next = analyzeSnapshot(raw, binding, approval, current);
+    if (!current && next.evidence.reconciledAt !== baseline.sealedAt)
+      throw new Error(
+        "Nano requires the original reconciliation time to match the sealed baseline.",
+      );
+    current = next;
+    const provenance = await readReconciliation(binding.provenanceRef);
+    const { exportRef, archiveRef } = await verifyOriginalExport(
+      provenance,
+      binding,
+      current.evidence,
+      approval,
+      hashCostExport,
+    );
+    if (exportRefs.has(exportRef) || archiveRefs.has(archiveRef))
+      throw new Error(
+        "Nano requires a distinct original Cost export for each snapshot.",
+      );
+    exportRefs.add(exportRef);
+    archiveRefs.add(archiveRef);
   }
   if (
     current.posted !== approval.postedUsd ||
@@ -266,7 +428,7 @@ export async function verifySnapshotHistory(approval, readReconciliation) {
 
   return {
     observedAt: current.observedAt,
-    exposureWindowStartedAt: current.exposureWindowStartedAt,
+    exposureWindowStartedAt: baseline.sealedAt,
   };
 }
 

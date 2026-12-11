@@ -39,8 +39,13 @@ import {
 import {
   approvedSnapshotPolicyMerge,
   snapshotApprovalFields,
+  snapshotBaselineRecordId,
+  snapshotPolicyStatusRecordId,
+  snapshotRecordSha256,
   verifySnapshotApproval,
+  verifySnapshotBaseline,
   verifySnapshotHistory,
+  verifySnapshotPolicyStatus,
   verifySnapshotWindow,
 } from "./discovery-nano-snapshot-policy.mjs";
 import { qualityRecordStorage } from "./discovery-quality-storage.mjs";
@@ -315,14 +320,66 @@ export async function runNanoScreen(
     }
   }
 
+  async function hashCostExport(ref) {
+    try {
+      return await records.hashCostExport(ref, signal);
+    } catch {
+      throw new Error(
+        "Nano requires the protected original Cost export archive.",
+      );
+    }
+  }
+
+  async function readCurrentPolicyStatus(readSignal) {
+    try {
+      return await records.readReconciliation(
+        snapshotPolicyStatusRecordId,
+        readSignal,
+      );
+    } catch {
+      throw new Error("Nano could not verify current policy authorization.");
+    }
+  }
+
   let snapshotHistory;
-  if (usesSnapshot)
-    snapshotHistory = await verifySnapshotHistory(approval, readReconciliation);
-  else
+  let baseline;
+  const approvalDigest = usesSnapshot
+    ? snapshotRecordSha256(rawApproval)
+    : null;
+  if (usesSnapshot) {
+    const [rawBaseline, status] = await Promise.all([
+      readReconciliation(snapshotBaselineRecordId),
+      readCurrentPolicyStatus(signal),
+    ]);
+    baseline = verifySnapshotBaseline(rawBaseline, approval);
+    verifySnapshotPolicyStatus(status, approval, baseline, Date.now());
+    snapshotHistory = await verifySnapshotHistory(approval, baseline, {
+      readReconciliation,
+      hashCostExport,
+    });
+  } else {
     verifyReconciliation(
       await readReconciliation(approval.reconciliationRef),
       approval,
     );
+  }
+
+  async function verifyCurrentSnapshotAuthorization(admissionSignal) {
+    const [currentApproval, status] = await Promise.all([
+      records
+        .readApproval(nanoApprovalRecordId, admissionSignal)
+        .catch(() => null),
+      readCurrentPolicyStatus(admissionSignal),
+    ]);
+    if (
+      !currentApproval ||
+      snapshotRecordSha256(currentApproval) !== approvalDigest
+    )
+      throw new Error(
+        "Nano screening approval is unavailable, withdrawn, or changed.",
+      );
+    verifySnapshotPolicyStatus(status, approval, baseline, Date.now());
+  }
 
   function verifyCurrentFinance() {
     const now = Date.now();
@@ -350,6 +407,7 @@ export async function runNanoScreen(
     );
   if (readCleanSource() !== sourceSha)
     throw new Error("Source changed during Nano preflight.");
+  if (snapshotHistory) await verifyCurrentSnapshotAuthorization(signal);
   verifyCurrentFinance();
   signal.throwIfAborted();
   // The fixed exclusive file is consumed before any request. Never remove it,
@@ -458,8 +516,13 @@ export async function runNanoScreen(
       serializedAt = performance.now();
       assertEnvelope(request.body);
       request.signal.throwIfAborted();
+      if (snapshotHistory)
+        await verifyCurrentSnapshotAuthorization(request.signal);
+      request.signal.throwIfAborted();
       if (performance.now() >= startedAt + approval.observationWindowMs)
         throw new Error("Nano observation window has expired.");
+      if (submittedAt !== null)
+        throw new Error("Nano transport refused repeated submission.");
       if (snapshotHistory) verifyCurrentFinance();
       submittedAt = performance.now();
       const response = await (transport ?? fetch)(url, request);
