@@ -28,10 +28,11 @@ const lastKnownPopulatedBucketEnd = Date.parse("2026-12-11T00:00:00Z");
 export const snapshotReconciliationMode =
   "owner_approved_snapshot_with_exposure_reserve";
 
-// Pin the independently verified GitHub PR #33 merge SHA and mergedAt here
-// before accepting this implementation. An unmerged PR has no activation pin.
-/** @type {{sha: string, mergedAt: string} | null} */
-export const approvedSnapshotPolicyMerge = null;
+// GitHub PR #33 merge into main. The 168-hour validity is measured from mergedAt.
+export const approvedSnapshotPolicyMerge = Object.freeze({
+  sha: "d7dd31b16d343095f76287e2e4e2d839d9240249",
+  mergedAt: "2026-12-11T15:20:24Z",
+});
 
 const policyIdentity = {
   reconciliationMode: z.literal(snapshotReconciliationMode),

@@ -864,9 +864,9 @@ describe("owner-approved snapshot reconciliation", () => {
     await expectBlocked(snapshotScreen({ approvalOverrides }), error);
   });
 
-  it("fails closed when the runner has no verified PR #33 merge pin", async () => {
+  it("fails closed when the execution source lacks verified PR #33 merge ancestry", async () => {
     const screen = snapshotScreen();
-    // Explicitly use the production reader, whose pin remains unset in this draft.
+    // The real ancestry reader cannot attest the synthetic source SHA.
     const run = () =>
       runNanoScreen(
         { args, apiKey: "offline-synthetic-key", signal: signal() },
