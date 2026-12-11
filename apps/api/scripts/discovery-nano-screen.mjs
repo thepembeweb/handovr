@@ -128,8 +128,13 @@ function screenAccounting(report) {
     reasons.push(usage.state === "invalid" ? "usage_invalid" : "usage_absent");
   if (pricing?.serviceTierEvidence !== "reported_compatible")
     reasons.push("compatible_service_tier_unverified");
-  if ((pricing?.cacheWriteTokens ?? 0) > 0)
-    reasons.push("cache_write_pricing_unresolved");
+  for (const reason of pricing?.reasons ?? []) {
+    if (
+      reason === "cache_write_pricing_unresolved" ||
+      reason === "cache_write_evidence_missing"
+    )
+      reasons.push(reason);
+  }
   if (usage.state === "known" && usage.inputTokens > inputTokenBudget)
     reasons.push("approved_input_budget_exceeded");
   if (!reasons.length && pricing?.confidence !== "reported_compatible_rates")
@@ -409,11 +414,13 @@ export async function runNanoScreen(
           : "unconfirmed",
     application,
   };
-  // The provider request identifier stays in the protected operator record.
-  await records.write({
-    ...redacted,
-    ...(providerRequestId && { providerRequestId }),
-  });
+  // Keep the provider request identifier restricted and flush the result even
+  // when the observation was cancelled.
+  await records.write(
+    { ...redacted, ...(providerRequestId && { providerRequestId }) },
+    undefined,
+    { durable: true },
+  );
   const passed =
     deadlinePassed &&
     accounting.pricing.attribution === "profile_rates" &&

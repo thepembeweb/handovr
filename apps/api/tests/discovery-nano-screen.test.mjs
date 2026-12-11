@@ -96,7 +96,7 @@ async function scriptedResponse(context, overrides = {}, content) {
       model: nanoOpenAiModel,
       status: "completed",
       service_tier: "default",
-      usage: usage(1000, 100),
+      usage: usage(1000, 100, { cache_write_tokens: 0 }),
       output: [
         {
           type: "message",
@@ -321,7 +321,11 @@ describe("M6-G-LA01 receipt and proposal validation", () => {
         returnedModelId: nanoOpenAiModel,
         usageReceipt: "valid",
       },
-      pricing: { attribution: "profile_rates", reportedServiceTier: "default" },
+      pricing: {
+        attribution: "profile_rates",
+        reportedServiceTier: "default",
+        cacheWriteTokens: 0,
+      },
       usage: { state: "known", totalTokens: 1100, estimatedMicroUsd: 325 },
     });
     const marks = Object.values(report.milestonesMsSinceProcessStart);
@@ -334,9 +338,83 @@ describe("M6-G-LA01 receipt and proposal validation", () => {
     expect(JSON.stringify(report)).not.toMatch(
       /req_syntheticprivate|offline-synthetic-key|proposal":/,
     );
-    expect(storage.write.mock.lastCall[0].providerRequestId).toBe(
-      "req_syntheticprivate",
+    expect(storage.write).toHaveBeenNthCalledWith(
+      2,
+      { ...report, providerRequestId: "req_syntheticprivate" },
+      undefined,
+      { durable: true },
     );
+  });
+
+  it("keeps valid usage and proposal evidence when both cache-write fields are absent", async () => {
+    const { context } = await prepareComparisonFixture(fixture);
+    const transport = vi.fn(() =>
+      scriptedResponse(context, {
+        usage: usage(1000, 100),
+      }),
+    );
+    const { report, exitCode } = await setup({ transport }).run();
+    expect(exitCode).toBe(1);
+    expect(report).toMatchObject({
+      outcome: "ok",
+      proposalSchemaValid: true,
+      application: { committed: true },
+      responseAccounting: {
+        usageReceipt: "valid",
+        pricingAttribution: "unresolved",
+      },
+      pricing: {
+        attribution: "unresolved",
+        cacheWriteTokens: null,
+        cacheWriteLifetimes: null,
+        reasons: ["cache_write_evidence_missing"],
+      },
+      usage: {
+        state: "known",
+        inputTokens: 1000,
+        outputTokens: 100,
+        totalTokens: 1100,
+      },
+    });
+    expect(report.usage).not.toHaveProperty("estimatedMicroUsd");
+    expect(transport).toHaveBeenCalledOnce();
+  });
+
+  it("accepts complete zero lifetime counts without an aggregate cache-write count", async () => {
+    const { context } = await prepareComparisonFixture(fixture);
+    const transport = vi.fn(() =>
+      scriptedResponse(context, {
+        usage: usage(1000, 100, {
+          cache_write_tokens_details: { ttl_30m_tokens: 0, ttl_12h_tokens: 0 },
+        }),
+      }),
+    );
+    const { report, exitCode } = await setup({ transport }).run();
+    expect(exitCode).toBe(0);
+    expect(report).toMatchObject({
+      pricing: {
+        attribution: "profile_rates",
+        cacheWriteTokens: 0,
+        cacheWriteLifetimes: { minutes30: 0, hours12: 0 },
+      },
+      usage: { state: "known", estimatedMicroUsd: 325 },
+    });
+  });
+
+  it("keeps the attempt consumed if final evidence cannot be flushed", async () => {
+    const { run, storage, transport } = setup();
+    storage.write
+      .mockImplementationOnce(storage.write.getMockImplementation())
+      .mockRejectedValueOnce(new Error("synthetic evidence write failure"));
+    await expect(run()).rejects.toThrow("synthetic evidence write failure");
+    expect(storage.write).toHaveBeenNthCalledWith(
+      2,
+      expect.objectContaining({ providerCompleted: true }),
+      undefined,
+      { durable: true },
+    );
+    await expect(run()).rejects.toThrow("already consumed");
+    expect(transport).toHaveBeenCalledOnce();
   });
 
   it.each([
@@ -362,12 +440,48 @@ describe("M6-G-LA01 receipt and proposal validation", () => {
       "ok",
     ],
     [
+      "positive lifetime cache writes without an aggregate",
+      {
+        usage: usage(20, 10, {
+          cache_write_tokens_details: { ttl_30m_tokens: 0, ttl_12h_tokens: 1 },
+        }),
+      },
+      null,
+      "ok",
+    ],
+    [
+      "partial cache-write lifetime details",
+      {
+        usage: usage(20, 10, {
+          cache_write_tokens_details: { ttl_30m_tokens: 0 },
+        }),
+      },
+      null,
+      "invalid_output",
+    ],
+    [
+      "aggregate zero contradicted by a positive lifetime",
+      {
+        usage: usage(20, 10, {
+          cache_write_tokens: 0,
+          cache_write_tokens_details: { ttl_30m_tokens: 1, ttl_12h_tokens: 0 },
+        }),
+      },
+      null,
+      "invalid_output",
+    ],
+    [
       "uncertain cache writes",
       { usage: usage(20, 10, { cache_write_tokens: "unknown" }) },
       null,
       "invalid_output",
     ],
-    ["over input budget", { usage: usage(10_001, 100) }, null, "ok"],
+    [
+      "over input budget",
+      { usage: usage(10_001, 100, { cache_write_tokens: 0 }) },
+      null,
+      "ok",
+    ],
     [
       "over context budget",
       { usage: usage(400_000, 2_200) },
@@ -517,6 +631,9 @@ describe("M6-G-LA01 timing and interruption", () => {
         },
       });
       await vi.advanceTimersByTimeAsync(21_000);
+      expect(storage.write).toHaveBeenNthCalledWith(2, report, undefined, {
+        durable: true,
+      });
       expect(storage.write.mock.lastCall[0]).not.toHaveProperty(
         "providerRequestId",
       );

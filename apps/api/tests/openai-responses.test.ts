@@ -446,6 +446,39 @@ describe("Nano Responses accounting", () => {
     },
   );
 
+  it("keeps valid Nano screen counts but suppresses pricing when cache-write evidence is missing", () => {
+    const observe = vi.fn();
+    const result = readOpenAiResponseAccounting(
+      {
+        model: nano.modelId,
+        status: "completed",
+        service_tier: "default",
+        usage,
+      },
+      nano,
+      2200,
+      observe,
+      true,
+    );
+    expect(result).toMatchObject({
+      acceptsMetadata: true,
+      accounting: { usageReceipt: "valid", pricingAttribution: "unresolved" },
+    });
+    expect(result.usage).toEqual({
+      inputTokens: 100,
+      outputTokens: 50,
+      cachedInputTokens: 20,
+      reasoningTokens: 12,
+    });
+    expect(observe).toHaveBeenCalledExactlyOnceWith(
+      expect.objectContaining({
+        confidence: "unresolved",
+        cacheWriteTokens: null,
+        reasons: ["cache_write_evidence_missing"],
+      }),
+    );
+  });
+
   it.each([
     { service_tier: "flex" },
     { service_tier: "priority" },

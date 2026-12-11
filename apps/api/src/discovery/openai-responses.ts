@@ -104,6 +104,7 @@ const pricingReasonSchema = z.enum([
   "usage_absent",
   "usage_invalid",
   "cache_write_pricing_unresolved",
+  "cache_write_evidence_missing",
   "context_pricing_range_exceeded",
 ]);
 export const openAiPricingEvidenceSchema = z
@@ -259,6 +260,10 @@ export function readOpenAiResponseAccounting(
   const standardTier = rawTier == null || rawTier === "default";
   const pricedReceipt = receipt.state === "valid" ? receipt : undefined;
   const hasCacheWrites = (pricedReceipt?.cacheWrites ?? 0) > 0;
+  const missingCacheWriteEvidence =
+    requireCompleteReceipt &&
+    pricedReceipt !== undefined &&
+    pricedReceipt.cacheWrites === undefined;
   const inPricingRange =
     pricedReceipt !== undefined &&
     pricedReceipt.counts.inputTokens <=
@@ -267,6 +272,7 @@ export function readOpenAiResponseAccounting(
     modelIdentity === "exact_match" &&
     standardTier &&
     !hasCacheWrites &&
+    !missingCacheWriteEvidence &&
     inPricingRange
       ? "profile_rates"
       : "unresolved";
@@ -295,6 +301,7 @@ export function readOpenAiResponseAccounting(
     if (serviceTierEvidence !== "reported_compatible")
       reasons.push(tierReasons[serviceTierEvidence]);
     if (hasCacheWrites) reasons.push("cache_write_pricing_unresolved");
+    if (missingCacheWriteEvidence) reasons.push("cache_write_evidence_missing");
     if (pricedReceipt && !inPricingRange)
       reasons.push("context_pricing_range_exceeded");
     const writes = pricedReceipt?.writeDetails;
