@@ -27,6 +27,21 @@ const usageSchema = z.object({
     .optional(),
   output_tokens_details: z.object({ reasoning_tokens: count }).optional(),
 });
+// This screen requires a complete, understood receipt before attributing spend.
+const screeningUsageSchema = usageSchema
+  .extend({
+    input_tokens_details: usageSchema.shape.input_tokens_details
+      .unwrap()
+      .extend({
+        cache_write_tokens_details: cacheWriteDetailsSchema.strict().optional(),
+      })
+      .strict(),
+    output_tokens_details: usageSchema.shape.output_tokens_details
+      .unwrap()
+      .strict(),
+    total_tokens: count,
+  })
+  .strict();
 const serviceTierSchema = z.enum([
   "auto",
   "default",
@@ -155,13 +170,16 @@ function readUsage(
   raw: unknown,
   profile: Profile,
   outputCeiling: number,
+  requireCompleteReceipt: boolean,
 ): UsageReceipt {
   if (raw == null) return { state: "absent" };
   const invalid = (reason: UsageFailure): UsageReceipt => ({
     state: "invalid",
     reason,
   });
-  const parsed = usageSchema.safeParse(raw);
+  const parsed = (
+    requireCompleteReceipt ? screeningUsageSchema : usageSchema
+  ).safeParse(raw);
   if (!parsed.success) {
     const structure = parsed.error.issues.some(
       (issue) =>
@@ -216,6 +234,7 @@ export function readOpenAiResponseAccounting(
   profile: Profile,
   outputCeiling: number,
   observePricing?: OpenAiPricingObserver,
+  requireCompleteReceipt = false,
 ) {
   const fields = responseFields.safeParse(payload).data;
   const rawModel = fields?.model;
@@ -228,7 +247,12 @@ export function readOpenAiResponseAccounting(
         : modelIdentifier.safeParse(rawModel).success
           ? "mismatch"
           : "invalid";
-  const receipt = readUsage(fields?.usage, profile, outputCeiling);
+  const receipt = readUsage(
+    fields?.usage,
+    profile,
+    outputCeiling,
+    requireCompleteReceipt,
+  );
   let usage: DiscoveryUsage | undefined =
     receipt.state === "valid" ? receipt.counts : undefined;
   const rawTier = fields?.service_tier;

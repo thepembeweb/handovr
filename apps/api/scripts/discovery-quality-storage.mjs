@@ -261,6 +261,23 @@ export function qualityRecordStorage({
     signal?.throwIfAborted();
   }
 
+  async function verifyFile(filename, handle, signal) {
+    const [entry, opened] = await Promise.all([
+      pathInfo(filename, false),
+      handle.stat(),
+    ]);
+    if (
+      entry.ino !== opened.ino ||
+      entry.dev !== opened.dev ||
+      opened.nlink !== 1
+    )
+      throw new StorageFailure("unsafe_path");
+    if (windows) await verifyWindows(windows, filename, "record", signal);
+    else verifyUnix(opened, 0o600);
+    signal?.throwIfAborted();
+    return opened;
+  }
+
   return {
     async prepare(signal) {
       try {
@@ -277,7 +294,28 @@ export function qualityRecordStorage({
         throw new StorageFailure("verification_unavailable");
       }
     },
-    async write(record, signal) {
+    async readApproval(runId, signal) {
+      if (!runIdentifier.test(runId))
+        throw new StorageFailure("invalid_run_id");
+      const filename = join(destination, runId + ".json");
+      await verifyDirectory("directory", signal);
+      await pathInfo(filename, false);
+      const handle = await open(filename, "r");
+      try {
+        const { size } = await verifyFile(filename, handle, signal);
+        const bytes = Buffer.alloc(8193);
+        if (size >= bytes.length)
+          throw new StorageFailure("verification_unavailable");
+        const { bytesRead } = await handle.read(bytes, 0, bytes.length, 0);
+        await verifyFile(filename, handle, signal);
+        if (bytesRead !== size)
+          throw new StorageFailure("verification_unavailable");
+        return JSON.parse(bytes.toString("utf8", 0, bytesRead));
+      } finally {
+        await handle.close();
+      }
+    },
+    async write(record, signal, { durable = false } = {}) {
       if (typeof record.runId !== "string" || !runIdentifier.test(record.runId))
         throw new StorageFailure("invalid_run_id");
       const filename = join(destination, record.runId + ".json");
@@ -285,25 +323,10 @@ export function qualityRecordStorage({
         await verifyDirectory("directory", signal);
         const handle = await open(filename, "wx", 0o600);
         try {
-          const verifyFile = async () => {
-            const [entry, opened] = await Promise.all([
-              pathInfo(filename, false),
-              handle.stat(),
-            ]);
-            if (
-              entry.ino !== opened.ino ||
-              entry.dev !== opened.dev ||
-              opened.nlink !== 1
-            )
-              throw new StorageFailure("unsafe_path");
-            if (windows)
-              await verifyWindows(windows, filename, "record", signal);
-            else verifyUnix(opened, 0o600);
-            signal?.throwIfAborted();
-          };
-          await verifyFile();
+          await verifyFile(filename, handle, signal);
           await handle.writeFile(JSON.stringify(record, null, 2) + "\n");
-          await verifyFile();
+          if (durable) await handle.sync();
+          await verifyFile(filename, handle, signal);
         } finally {
           await handle.close();
         }

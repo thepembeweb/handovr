@@ -6,7 +6,8 @@
       "m6-e-release-submission-preparation": false,
       "m6-f-release-decision-public-candidate": false,
       "m6-f-la01-owner-release-decisions": false,
-      "m6-g-nano-discovery-candidate": false
+      "m6-g-nano-discovery-candidate": false,
+      "m6-g-la01-nano-discovery-screen": false
     }
   }
 }

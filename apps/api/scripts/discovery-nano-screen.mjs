@@ -1,0 +1,423 @@
+import { execFileSync } from "node:child_process";
+import { fileURLToPath } from "node:url";
+import { createHash } from "node:crypto";
+import { hostname, userInfo } from "node:os";
+import {
+  nanoDiscoveryProfile,
+  nanoOpenAiModel,
+  resolveOpenAiProfile,
+} from "@handovr/contracts";
+import {
+  discoveryContextLimits,
+  discoveryPromptVersion,
+} from "@handovr/discovery/runtime";
+import { z } from "zod";
+import {
+  comparisonFixtureRevision,
+  comparisonGoldRubric,
+} from "../src/discovery/diagnostic-comparison.ts";
+import {
+  diagnosticDeadlineMs,
+  runDiscoveryDiagnostic,
+  selectDiscoveryDiagnostic,
+} from "../src/discovery/diagnostic.ts";
+import { discoveryRequestBody } from "../src/discovery/model-adapter.ts";
+import {
+  applyComparisonProposal,
+  prepareComparisonFixture,
+} from "./discovery-evaluation.mjs";
+import { qualityRecordStorage } from "./discovery-quality-storage.mjs";
+import { countLocalTokens } from "./discovery-tokenizer.mjs";
+
+export const nanoApprovalRecordId = "a7f2be75-53f4-4d55-837d-8f64a6355d81";
+const executionId = "624e08ed-93ed-48b0-83fd-69d391a08f01";
+const fixture = { scenario: "complete-process", turn: 1, prompt: "control" };
+const applicationDeadlineMs = 6500;
+const envelopeSha =
+  "60eaab9fc5033cbc9048ff75c45ec423da98216ce30075984d2e4e1e1fc1e66a";
+const maximumUsd = "0.00600000";
+const estimateUsd = "0.00475000";
+const inputTokenBudget = 10_000;
+const framingTokenAllowance = 1_000;
+const financeFreshnessMs = 24 * 60 * 60 * 1000;
+const sha = z.string().regex(/^[a-f0-9]{40}$/u);
+const usd = z
+  .string()
+  .regex(/^0\.\d{8}$/u)
+  .transform((value) => Number(value.slice(2)));
+const reference = z.string().trim().min(1).max(256);
+const date = z.string().datetime().transform(Date.parse);
+const approvalSchema = z
+  .object({
+    runId: z.literal(nanoApprovalRecordId),
+    assignment: z.literal("M6-G-LA01"),
+    ownerApprovalRef: reference,
+    reconciliationRef: reference,
+    restrictedEvidenceApproved: z.literal(true),
+    projectAccessVerified: z.literal(true),
+    noPendingScreen: z.literal(true),
+    operator: reference,
+    observer: reference,
+    host: reference,
+    sourceSha: sha,
+    profile: z.literal(nanoDiscoveryProfile),
+    model: z.literal(nanoOpenAiModel),
+    scenario: z.literal(fixture.scenario),
+    turn: z.literal(1),
+    envelopeSha: z.literal(envelopeSha),
+    billingBasis: z.literal("global-standard"),
+    pricingVerifiedAt: date,
+    postedDataCutoff: date,
+    reconciledAt: date,
+    approvedAt: date,
+    observationWindowMs: z.number().int().min(1).max(diagnosticDeadlineMs),
+    maximumRequests: z.literal(1),
+    maximumUsd: z.literal(maximumUsd),
+    verifiedEstimateUsd: z.literal(estimateUsd),
+    postedUsd: usd,
+    heldReservesUsd: usd,
+    remainingUsd: usd,
+  })
+  .strict();
+
+function verifyApproval(raw, { sourceSha, operator, host, now }) {
+  const checked = approvalSchema.safeParse(raw);
+  if (!checked.success)
+    throw new Error(
+      "Nano requires a complete restricted owner approval and financial preflight.",
+    );
+  const a = checked.data;
+  if (a.sourceSha !== sourceSha || a.operator !== operator || a.host !== host)
+    throw new Error(
+      "Nano approval must match the clean source and designated operator host.",
+    );
+  if (
+    a.postedDataCutoff < now - financeFreshnessMs ||
+    a.pricingVerifiedAt < now - financeFreshnessMs ||
+    a.postedDataCutoff > a.reconciledAt ||
+    a.reconciledAt > a.approvedAt ||
+    a.pricingVerifiedAt > a.approvedAt ||
+    a.approvedAt > now ||
+    a.heldReservesUsd < 5_700_000 ||
+    a.remainingUsd !== 25_000_000 - a.postedUsd - a.heldReservesUsd ||
+    a.remainingUsd < 600_000
+  )
+    throw new Error(
+      "Nano requires fresh pricing and a reconciled allowance including all held reserves.",
+    );
+  return a;
+}
+
+function assertEnvelope(body) {
+  if (
+    typeof body !== "string" ||
+    Buffer.byteLength(body) !== 7879 ||
+    createHash("sha256").update(body).digest("hex") !== envelopeSha
+  )
+    throw new Error("Nano request differs from the exact approved envelope.");
+}
+
+function screenAccounting(report) {
+  const { usage, pricing, responseAccounting } = report;
+  const reasons = [];
+  if (!report.providerCompleted)
+    reasons.push("provider_completion_unconfirmed");
+  if (responseAccounting?.modelIdentity !== "exact_match")
+    reasons.push("identity_unverified");
+  if (usage.state !== "known")
+    reasons.push(usage.state === "invalid" ? "usage_invalid" : "usage_absent");
+  if (pricing?.serviceTierEvidence !== "reported_compatible")
+    reasons.push("compatible_service_tier_unverified");
+  if ((pricing?.cacheWriteTokens ?? 0) > 0)
+    reasons.push("cache_write_pricing_unresolved");
+  if (usage.state === "known" && usage.inputTokens > inputTokenBudget)
+    reasons.push("approved_input_budget_exceeded");
+  if (!reasons.length && pricing?.confidence !== "reported_compatible_rates")
+    reasons.push("profile_rates_unverified");
+  const attribution = reasons.length ? "unresolved" : "profile_rates";
+  const { estimatedMicroUsd, ...counts } = usage;
+  return {
+    responseAccounting: responseAccounting && {
+      ...responseAccounting,
+      pricingAttribution: attribution,
+    },
+    pricing: {
+      attribution,
+      ...(pricing && {
+        serviceTierEvidence: pricing.serviceTierEvidence,
+        reportedServiceTier: pricing.reportedServiceTier,
+        cacheWriteTokens: pricing.cacheWriteTokens,
+        cacheWriteLifetimes: pricing.cacheWriteLifetimes,
+      }),
+      reasons,
+    },
+    usage:
+      usage.state !== "known"
+        ? usage
+        : {
+            ...counts,
+            totalTokens: usage.inputTokens + usage.outputTokens,
+            ...(attribution === "profile_rates" && { estimatedMicroUsd }),
+          },
+  };
+}
+
+function readCleanNanoSource() {
+  const options = {
+    cwd: fileURLToPath(new URL("../../../", import.meta.url)),
+    env: Object.fromEntries(
+      Object.entries(process.env).filter(([key]) => !/^GIT_/iu.test(key)),
+    ),
+    encoding: "utf8",
+    timeout: 1500,
+    stdio: ["ignore", "pipe", "ignore"],
+  };
+  if (
+    execFileSync(
+      "git",
+      ["status", "--porcelain=v1", "--untracked-files=all"],
+      options,
+    )
+  )
+    throw new Error("The Nano screen requires a clean exact source SHA.");
+  return execFileSync("git", ["rev-parse", "HEAD"], options).trim();
+}
+
+export async function runNanoScreen(
+  { args, apiKey, signal },
+  {
+    transport,
+    tokenize = countLocalTokens,
+    prepareFixture = prepareComparisonFixture,
+    storage,
+    readCleanSource = readCleanNanoSource,
+  } = {},
+) {
+  if (
+    !transport &&
+    (storage ||
+      tokenize !== countLocalTokens ||
+      prepareFixture !== prepareComparisonFixture ||
+      readCleanSource !== readCleanNanoSource)
+  )
+    throw new Error("Nano test dependencies require an injected transport.");
+  if (process.env.CI || process.env.GITHUB_ACTIONS)
+    throw new Error("The Nano screen requires an operator outside CI.");
+  if (selectDiscoveryDiagnostic(args).mode !== "nano_one_request_screen")
+    throw new Error("Use the Nano screen's explicit invocation.");
+  const sourceSha = sha.parse(readCleanSource());
+  const profile = resolveOpenAiProfile("discovery", nanoDiscoveryProfile);
+  if (
+    profile.id !== nanoDiscoveryProfile ||
+    profile.modelId !== nanoOpenAiModel ||
+    profile.model.snapshot !== nanoOpenAiModel ||
+    profile.acceptance !== "evaluation_only" ||
+    profile.reasoningEffort !== "none" ||
+    discoveryPromptVersion !== "business-process-analysis-v3" ||
+    discoveryContextLimits.outputTokens !== 2200 ||
+    profile.model.pricing.uncachedInputPerMillion !== 0.2 ||
+    profile.model.pricing.cachedInputPerMillion !== 0.02 ||
+    profile.model.pricing.outputPerMillion !== 1.25 ||
+    !profile.model.lifecycle.shutdownDate ||
+    profile.model.lifecycle.shutdownDate <=
+      new Date().toISOString().slice(0, 10)
+  )
+    throw new Error(
+      "The Nano screen model, pricing or workload contract has changed.",
+    );
+  if (!apiKey.trim())
+    throw new Error(
+      "Nano requires the approved project key in the environment.",
+    );
+  signal.throwIfAborted();
+  const osUser = userInfo();
+  // One protected slot per designated operator host, independent of checkout.
+  const records = storage ?? qualityRecordStorage({ root: osUser.homedir });
+  await records.prepare(signal);
+  let rawApproval;
+  try {
+    rawApproval = await records.readApproval(nanoApprovalRecordId, signal);
+  } catch {
+    throw new Error("Nano requires the restricted approval deposit.");
+  }
+  const approvalInputs = {
+    sourceSha,
+    operator: osUser.username,
+    host: hostname(),
+  };
+  const approval = verifyApproval(rawApproval, {
+    ...approvalInputs,
+    now: Date.now(),
+  });
+  const prepared = await prepareFixture(fixture);
+  if (
+    prepared.scenario.id !== fixture.scenario ||
+    prepared.turn !== fixture.turn
+  )
+    throw new Error("Nano requires the pinned supplier fixture and turn.");
+  const body = discoveryRequestBody(prepared.context, nanoDiscoveryProfile);
+  assertEnvelope(body);
+  const inputTokens = tokenize([body])?.counts[0];
+  if (
+    !Number.isInteger(inputTokens) ||
+    inputTokens < 1 ||
+    inputTokens + framingTokenAllowance > inputTokenBudget
+  )
+    throw new Error(
+      "The local tokenizer must confirm the approved padded input budget.",
+    );
+  if (readCleanSource() !== sourceSha)
+    throw new Error("Source changed during Nano preflight.");
+  verifyApproval(rawApproval, { ...approvalInputs, now: Date.now() });
+  signal.throwIfAborted();
+  // The fixed exclusive file is consumed before any request. Never remove it,
+  // including when interruption leaves transport disposition unknown.
+  await records.write(
+    {
+      runId: executionId,
+      sourceSha,
+      requestSha256: envelopeSha,
+      claimedAt: new Date().toISOString(),
+      state: "consumed",
+    },
+    signal,
+    { durable: true },
+  );
+
+  if (readCleanSource() !== sourceSha)
+    throw new Error("Source changed before the authorized Nano submission.");
+  verifyApproval(rawApproval, { ...approvalInputs, now: Date.now() });
+  const startedAt = performance.now();
+  let serializedAt = null;
+  let submittedAt = null;
+  let providerRequestId;
+  let observing = true;
+  let proposal;
+  const report = await runDiscoveryDiagnostic({
+    apiKey,
+    profile: nanoDiscoveryProfile,
+    signal,
+    sourceSha,
+    nanoScreen: {
+      startedAt,
+      observationWindowMs: approval.observationWindowMs,
+    },
+    prepare: () => prepared.context,
+    observeValidatedProposal(value) {
+      proposal = value;
+    },
+    async transport(url, request) {
+      if (
+        submittedAt !== null ||
+        url !== "https://api.openai.com/v1/responses" ||
+        request?.method !== "POST" ||
+        request.redirect !== "error"
+      )
+        throw new Error(
+          "Nano transport refused unexpected or repeated submission.",
+        );
+      serializedAt = performance.now();
+      assertEnvelope(request.body);
+      request.signal.throwIfAborted();
+      if (performance.now() >= startedAt + approval.observationWindowMs)
+        throw new Error("Nano observation window has expired.");
+      submittedAt = performance.now();
+      const response = await (transport ?? fetch)(url, request);
+      const id = response.headers.get("x-request-id");
+      if (
+        observing &&
+        !request.signal.aborted &&
+        performance.now() < startedAt + approval.observationWindowMs &&
+        /^req_[a-zA-Z0-9]{1,100}$/u.test(id ?? "")
+      )
+        providerRequestId = id;
+      return response;
+    },
+  });
+  observing = false;
+  let application = null;
+  let applicationCompletedAt = null;
+  if (proposal && !signal.aborted) {
+    try {
+      const result = await applyComparisonProposal(
+        prepared,
+        proposal,
+        nanoOpenAiModel,
+        signal,
+      );
+      const { outcome, reason, qualification, committed } = result.application;
+      application = { outcome, reason, qualification, committed };
+    } catch {
+      application = {
+        outcome: "failure",
+        reason: "synthetic_application_failed",
+        qualification: null,
+        committed: false,
+      };
+    }
+    applicationCompletedAt = performance.now();
+  }
+
+  const observedAt = (stage) => {
+    const event = report.observations.find(({ event }) => event === stage);
+    return event ? startedAt + event.elapsedMs : null;
+  };
+  const milestonesMsSinceProcessStart = {
+    processStart: 0,
+    modelDeadlineStart: startedAt,
+    requestSerialized: serializedAt,
+    httpSubmitted: submittedAt,
+    headersReceived: observedAt("http_headers"),
+    firstNonemptyBodyChunk: observedAt("http_body_started"),
+    bodyCompleted: observedAt("http_body_completed"),
+    providerCompletionConfirmed: report.providerCompleted
+      ? observedAt("response_parsed")
+      : null,
+    strictSchemaChecked: observedAt("proposal_schema_checked"),
+    deterministicApplicationCompleted: applicationCompletedAt,
+  };
+  const schemaAt = milestonesMsSinceProcessStart.strictSchemaChecked;
+  const deadlinePassed =
+    report.outcome === "ok" &&
+    schemaAt !== null &&
+    schemaAt - startedAt <= applicationDeadlineMs;
+  const accounting = screenAccounting(report);
+  const redacted = {
+    ...report,
+    ...accounting,
+    mode: transport ? "scripted_transport" : "authorized_live_provider",
+    executionId,
+    deadlineMs: approval.observationWindowMs,
+    applicationDeadlineMs,
+    applicationDeadline: deadlinePassed ? "pass" : "fail",
+    milestonesMsSinceProcessStart,
+    turn: fixture.turn,
+    fixtureRevision: comparisonGoldRubric,
+    fixtureDigest: comparisonFixtureRevision,
+    requestSha256: envelopeSha,
+    maximumUsd,
+    localEnvelopeTokens: inputTokens,
+    framingTokenAllowance,
+    fallbackCount: 0,
+    transportSubmissions: Number(submittedAt !== null),
+    transportEntered: submittedAt !== null,
+    transportDisposition:
+      submittedAt === null
+        ? "not_submitted"
+        : report.providerCompleted
+          ? "completed"
+          : "unconfirmed",
+    application,
+  };
+  // The provider request identifier stays in the protected operator record.
+  await records.write({
+    ...redacted,
+    ...(providerRequestId && { providerRequestId }),
+  });
+  const passed =
+    deadlinePassed &&
+    accounting.pricing.attribution === "profile_rates" &&
+    application?.committed &&
+    !["failure", "cancelled"].includes(application.outcome);
+  return { report: redacted, exitCode: passed ? 0 : 1 };
+}
