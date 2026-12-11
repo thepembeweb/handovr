@@ -3,6 +3,7 @@ import { createHash } from "node:crypto";
 import {
   legacyDiscoveryProfile,
   lunaDiscoveryProfile,
+  nanoDiscoveryProfile,
   resolveOpenAiProfile,
 } from "@handovr/contracts";
 import {
@@ -42,9 +43,11 @@ const samples = [
   [primary, "explicit-termination", 1, "caller_stop"],
   [primary, "consent-and-scope", 1, "consent_required"],
 ];
-const profiles = [legacyDiscoveryProfile, lunaDiscoveryProfile].map((id) =>
-  resolveOpenAiProfile("discovery", id),
-);
+const profiles = [
+  legacyDiscoveryProfile,
+  lunaDiscoveryProfile,
+  nanoDiscoveryProfile,
+].map((id) => resolveOpenAiProfile("discovery", id));
 
 const entries = [];
 for (const [{ gold, revision }, id, turn, control] of samples) {

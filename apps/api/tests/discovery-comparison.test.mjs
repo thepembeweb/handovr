@@ -6,6 +6,7 @@ import { dirname, join, relative } from "node:path";
 import {
   legacyDiscoveryProfile,
   lunaDiscoveryProfile,
+  nanoDiscoveryProfile,
 } from "@handovr/contracts";
 import {
   discoveryInstructions,
@@ -170,6 +171,17 @@ describe("M6-B4 matched prompt admission", () => {
       "wrong model",
       ["--profile", legacyDiscoveryProfile, "--stream", ...flags()],
     ],
+    [
+      "Nano streaming slot",
+      [
+        "--profile",
+        nanoDiscoveryProfile,
+        "--stream",
+        ...flags(),
+        ...authorized,
+      ],
+    ],
+    ["Nano nonstreaming slot", ["--profile", nanoDiscoveryProfile, ...flags()]],
     ["nonstreaming", base.slice(0, -1).concat(flags())],
     ["external input", [...base, ...flags(), "--input", "user-file.json"]],
     ["duplicate options", [...base, ...flags(), "--prompt", "control"]],

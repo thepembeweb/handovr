@@ -6,6 +6,7 @@ import {
   estimateOpenAiMicroUsd,
   legacyDiscoveryProfile,
   lunaDiscoveryProfile,
+  nanoDiscoveryProfile,
   openAiResponseAccountingSchema,
   resolveOpenAiProfile,
 } from "@handovr/contracts";
@@ -63,7 +64,12 @@ function diagnosticCostPlan(
     discoveryContextLimits.outputTokens,
   );
   return {
-    reserveUsd: profile.acceptance === "legacy" ? 0.008 : 0.003,
+    reserveUsd:
+      profile.id === nanoDiscoveryProfile
+        ? 0.006
+        : profile.acceptance === "legacy"
+          ? 0.008
+          : 0.003,
     estimatedMaximumUsd: (estimatedMicroUsd + cacheWriteSurcharge) / 1_000_000,
     inputTokenAllowance,
     cachedInputAssumption: 0,
@@ -260,6 +266,10 @@ export function selectDiscoveryDiagnostic(args: string[]) {
       observationMode,
       ...evaluation,
     } as const;
+  if (profile !== legacyDiscoveryProfile && profile !== lunaDiscoveryProfile)
+    throw new Error(
+      "This discovery profile is restricted to offline diagnostics.",
+    );
   const plan = diagnosticCostPlan(
     resolveOpenAiProfile("discovery", profile),
     observationMode,

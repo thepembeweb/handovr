@@ -5,10 +5,14 @@ import {
   legacyOpenAiModel,
   lunaArtifactProfile,
   lunaDiscoveryProfile,
+  nanoDiscoveryProfile,
+  nanoOpenAiModel,
+  openAiModelIdSchema,
   openAiReleaseReadiness,
   resolveOpenAiProfile,
 } from "@handovr/contracts";
 import { describe, expect, it, vi } from "vitest";
+import { loadEnvironment } from "../src/config.js";
 import { runDiscoveryDiagnostic } from "../src/discovery/diagnostic.js";
 import { generationTraceSchema } from "../src/discovery/generation-trace.js";
 import { readOpenAiResponseAccounting } from "../src/discovery/openai-responses.js";
@@ -33,7 +37,47 @@ describe("allowlisted OpenAI profiles", () => {
     expect(artifact.workload).toBe("artifact");
   });
 
-  it.each(["gpt-6-luna", lunaArtifactProfile, "unlisted"])(
+  it("pins the official Nano snapshot for discovery evaluation only", () => {
+    const profile = resolveOpenAiProfile("discovery", nanoDiscoveryProfile);
+    expect(profile).toMatchObject({
+      id: "openai-5.4-nano-discovery-v1",
+      version: 1,
+      workload: "discovery",
+      modelId: "gpt-5.4-nano-2026-03-17",
+      acceptance: "evaluation_only",
+      reasoningEffort: "none",
+      model: {
+        provider: "openai",
+        snapshot: "gpt-5.4-nano-2026-03-17",
+        responsesApi: true,
+        strictStructuredOutputs: true,
+        contextTokens: 400_000,
+        outputTokens: 128_000,
+        reasoning: {
+          efforts: ["none", "low", "medium", "high", "xhigh"],
+          default: "none",
+        },
+        lifecycle: {
+          status: "deprecated",
+          verifiedOn: "2026-12-11",
+          shutdownDate: "2027-04-01",
+        },
+        pricing: {
+          currency: "USD",
+          verifiedOn: "2026-12-11",
+          uncachedInputPerMillion: 0.2,
+          cachedInputPerMillion: 0.02,
+          outputPerMillion: 1.25,
+        },
+      },
+    });
+    expect(openAiModelIdSchema.safeParse("gpt-5.4-nano").success).toBe(false);
+    expect(() =>
+      resolveOpenAiProfile("artifact", nanoDiscoveryProfile),
+    ).toThrow();
+  });
+
+  it.each(["gpt-6-luna", nanoOpenAiModel, lunaArtifactProfile, "unlisted"])(
     "rejects a discovery selection of %s",
     (profile) => {
       expect(() => resolveOpenAiProfile("discovery", profile)).toThrow();
@@ -58,6 +102,53 @@ describe("allowlisted OpenAI profiles", () => {
     ).toBe(true);
     expect(
       resolveOpenAiProfile("discovery", legacyDiscoveryProfile).modelId,
+    ).toBe(legacyOpenAiModel);
+  });
+
+  it("accepts an explicit durable Nano selection through local and packaged config", () => {
+    const env = Object.fromEntries(
+      Object.entries({
+        ...config,
+        OPENAI_MODEL: undefined,
+        VOICE_ENABLED: "true",
+        VOICE_DISCOVERY_MODE: "durable",
+        OPENAI_DISCOVERY_PROFILE: nanoDiscoveryProfile,
+        OPENAI_ARTIFACT_PROFILE: lunaArtifactProfile,
+        DATABASE_URL:
+          "postgres://example-pooler.region.neon.tech/fixture?sslmode=verify-full",
+      }).map(([key, value]) => [
+        key,
+        value === undefined ? value : String(value),
+      ]),
+    );
+    for (const VERCEL of ["0", "1"]) {
+      const loaded = loadEnvironment({ ...env, VERCEL });
+      expect(loaded.voice).toMatchObject({
+        OPENAI_DISCOVERY_PROFILE: nanoDiscoveryProfile,
+        OPENAI_ARTIFACT_PROFILE: lunaArtifactProfile,
+        OPENAI_TIMEOUT_MS: 6500,
+      });
+      const defaults = loadEnvironment({
+        ...env,
+        VERCEL,
+        OPENAI_DISCOVERY_PROFILE: undefined,
+        OPENAI_ARTIFACT_PROFILE: undefined,
+      });
+      expect(defaults.voice?.OPENAI_DISCOVERY_PROFILE).toBeUndefined();
+      expect(defaults.voice?.OPENAI_ARTIFACT_PROFILE).toBeUndefined();
+    }
+    for (const overrides of [
+      { OPENAI_ARTIFACT_PROFILE: nanoDiscoveryProfile },
+      { VOICE_DISCOVERY_MODE: "m1" },
+      { OPENAI_MODEL: legacyOpenAiModel },
+      { OPENAI_MODEL: nanoOpenAiModel, OPENAI_DISCOVERY_PROFILE: undefined },
+    ]) {
+      expect(
+        openAiDeploymentSchema.safeParse({ ...env, ...overrides }).success,
+      ).toBe(false);
+    }
+    expect(
+      resolveOpenAiProfile("artifact", legacyArtifactProfile).modelId,
     ).toBe(legacyOpenAiModel);
   });
 
@@ -158,6 +249,42 @@ describe("offline release readiness", () => {
       });
     },
   );
+
+  it("assesses Nano against the release horizon while keeping it evaluation-only", () => {
+    const profile = resolveOpenAiProfile("discovery", nanoDiscoveryProfile);
+    const current = {
+      ...dates,
+      today: "2026-12-11",
+      verifiedSince: "2026-12-11",
+    };
+    expect(openAiReleaseReadiness(profile, current)).toEqual({
+      availability: "deprecated",
+      lifecycleCurrent: true,
+      conflictsWithHorizon: false,
+      acceptance: "evaluation_only",
+      ready: false,
+    });
+    expect(
+      openAiReleaseReadiness(profile, {
+        ...current,
+        today: "2026-12-12",
+        verifiedSince: "2026-12-12",
+      }),
+    ).toMatchObject({ lifecycleCurrent: false, ready: false });
+    expect(
+      openAiReleaseReadiness(profile, {
+        today: "2027-04-02",
+        supportThrough: "2027-04-02",
+        verifiedSince: "2026-12-11",
+      }),
+    ).toMatchObject({ availability: "retired", ready: false });
+    for (const shutdownDate of ["2027-02-16", current.supportThrough]) {
+      const lifecycle = { ...profile.model.lifecycle, shutdownDate };
+      expect(
+        openAiReleaseReadiness({ ...profile, model: { lifecycle } }, current),
+      ).toMatchObject({ conflictsWithHorizon: true, ready: false });
+    }
+  });
 
   it("rejects an incomplete deprecation and shutdown on the horizon itself", () => {
     const approved = {
@@ -290,6 +417,42 @@ it("does not admit a non-scripted diagnostic without explicit live preflight", a
     }),
   ).rejects.toThrow(/matching preflight/);
   expect(prepare).not.toHaveBeenCalled();
+});
+
+it("blocks Nano before preparation or native transport even with complete live attestations", async () => {
+  const prepare =
+    vi.fn<Parameters<typeof runDiscoveryDiagnostic>[0]["prepare"]>();
+  const transport = vi.fn<typeof fetch>();
+  vi.stubGlobal("fetch", transport);
+  vi.stubEnv("CI", "");
+  vi.stubEnv("GITHUB_ACTIONS", "");
+  try {
+    await expect(
+      runDiscoveryDiagnostic({
+        apiKey: "synthetic",
+        profile: nanoDiscoveryProfile,
+        sourceSha: "a".repeat(40),
+        liveArguments: [
+          "--execute-live",
+          "--profile",
+          nanoDiscoveryProfile,
+          "--confirm-owner-approval",
+          "--confirm-usage-reconciled",
+          "--remaining-usd",
+          "0.02",
+          "--verified-estimate-usd",
+          "0.00475",
+        ],
+        signal: new AbortController().signal,
+        prepare,
+      }),
+    ).rejects.toThrow(/restricted to offline diagnostics/);
+    expect(prepare).not.toHaveBeenCalled();
+    expect(transport).not.toHaveBeenCalled();
+  } finally {
+    vi.unstubAllEnvs();
+    vi.unstubAllGlobals();
+  }
 });
 
 it("blocks live diagnostic dispatch in CI even with candidate preflight and a key", async () => {

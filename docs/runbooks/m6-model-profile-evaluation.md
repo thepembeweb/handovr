@@ -11,10 +11,12 @@ Run the legacy and candidate envelopes from the worktree under review.
 ```powershell
 pnpm --filter @handovr/api discovery:envelope
 pnpm --filter @handovr/api discovery:envelope --profile openai-6-luna-discovery-v1
+pnpm --filter @handovr/api discovery:envelope --profile openai-5.4-nano-discovery-v1
+pnpm --filter @handovr/api discovery:quality-manifest
 pnpm --filter @handovr/api exec vitest run tests/model-profiles.test.ts tests/discovery-model.test.ts tests/artifact-generation.test.ts
 ```
 
-Both envelope commands run offline by default, including when a key is set. They use the first `complete-process` supplier-onboarding turn from LA01, the same `business-process-analysis-v3` prompt and the 2,200-token output ceiling. The legacy envelope is 7,849 bytes and the Luna envelope is 7,866 bytes. The wire difference is the provider ID and the explicit Luna reasoning effort. Scripted compatibility tests use synthetic Responses envelopes and scoped domain fixtures. Both modes make zero provider submissions.
+The three envelope commands run offline by default, including when a key is set. They use the first `complete-process` supplier-onboarding turn from LA01, the same `business-process-analysis-v3` prompt and the 2,200-token output ceiling. The legacy, Luna and Nano envelopes are 7,849, 7,866 and 7,879 bytes. The bodies differ by model ID and the `none` reasoning option shared by Luna and Nano. The argument-free quality manifest fingerprints the three envelopes per eligible turn. Scripted compatibility tests use synthetic Responses envelopes and scoped domain fixtures. These checks make zero provider submissions.
 
 Discovery and artifact profile settings are independent. Unset selectors retain legacy behavior. To select a candidate for a separately authorized durable evaluation, unset `OPENAI_MODEL`, use `VOICE_DISCOVERY_MODE=durable` and set the intended `OPENAI_DISCOVERY_PROFILE` or `OPENAI_ARTIFACT_PROFILE`. The initial candidate IDs are `openai-6-luna-discovery-v1` and `openai-6-luna-artifact-v1`. The legacy IDs are `openai-4.1-mini-discovery-v1` and `openai-4.1-mini-artifact-v1`. `OPENAI_MODEL=gpt-4.1-mini-2025-04-14` remains compatible with existing M1 and explicit legacy profiles.
 
@@ -24,7 +26,9 @@ Run the release check with the date since which official lifecycle evidence must
 pnpm --filter @handovr/api model:readiness --verified-since 2026-12-09
 ```
 
-## Initial screening proposal
+Nano is discovery-only and evaluation-only. Its selector fits the existing durable configuration, while paid diagnostic admission is disabled for Nano in the current source. M6-G-LA01 specifies a separately reviewed one-request screen and requires owner authorization and financial reconciliation. The Luna procedure below retains its historical scope. [M6-G preparation and future screening plan](../acceptance/M6-G-nano-discovery-candidate-preparation.md#future-m6-g-la01-representative-screen)
+
+## Initial Luna screening proposal
 
 | Profile and provider ID                     | Configuration                                                                                                       | Max requests | Complete local deadline | Maximum token estimate | Planning reserve |
 | ------------------------------------------- | ------------------------------------------------------------------------------------------------------------------- | -----------: | ----------------------: | ---------------------: | ---------------: |
