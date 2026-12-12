@@ -2,6 +2,7 @@ import {
   estimateOpenAiMicroUsd,
   legacyOpenAiModel,
   openAiModelIdSchema,
+  type OpenAiProfileId,
   type OpenAiResponseAccounting,
   type resolveOpenAiProfile,
 } from "@handovr/contracts";
@@ -12,6 +13,19 @@ import {
   releaseModelPilot,
   releaseModelPilotSlot,
 } from "./release-model-pilot.js";
+
+export function resolveOpenAiTransport(
+  profileId: OpenAiProfileId,
+  transport: typeof fetch | undefined,
+): typeof fetch {
+  if (
+    releaseModelPilotSlot(profileId) &&
+    (transport === undefined || transport === globalThis.fetch)
+  ) {
+    throw new Error("OpenAI profile " + profileId + " is offline-only");
+  }
+  return transport ?? globalThis.fetch;
+}
 
 type Profile = ReturnType<typeof resolveOpenAiProfile>;
 const count = z.number().int().nonnegative().safe();

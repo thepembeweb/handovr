@@ -6,6 +6,7 @@ import {
   legacyOpenAiModel,
 } from "@handovr/contracts";
 import { z } from "zod";
+import { releaseModelPilotSlot } from "../discovery/release-model-pilot.js";
 
 export const callSid = z.string().regex(/^CA[0-9a-f]{32}$/i);
 export const accountSid = z.string().regex(/^AC[0-9a-f]{32}$/i);
@@ -136,6 +137,18 @@ export const voiceSettingsSchema = z
   })
   .superRefine((value, ctx) => {
     validateOpenAiDeployment(value, ctx);
+    for (const key of [
+      "OPENAI_DISCOVERY_PROFILE",
+      "OPENAI_ARTIFACT_PROFILE",
+    ] as const) {
+      const profile = value[key];
+      if (profile !== undefined && releaseModelPilotSlot(profile))
+        ctx.addIssue({
+          code: z.ZodIssueCode.custom,
+          path: [key],
+          message: "OpenAI profile " + profile + " is offline-only",
+        });
+    }
     if (
       value.ARTIFACT_MAX_RUNTIME_MS !== undefined &&
       value.ARTIFACT_MODEL_TIMEOUT_MS !== undefined &&

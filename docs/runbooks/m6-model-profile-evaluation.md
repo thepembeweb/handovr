@@ -30,7 +30,7 @@ Nano is discovery-only and evaluation-only. Its selector fits the existing durab
 
 ### Offline release-model pilot
 
-The owner approved preparing the GPT-5.4 mini discovery and GPT-6 Luna artifact candidates and a USD 0.051000000 ceiling on 12 December 2026 SAST. Both profiles remain evaluation-only. The approval covers offline preparation. Paid execution requires separately authorized, independently reviewed evidence for the exact source, serialized requests, token ceilings, ledger, rates, operator and observation window. The baseline seal and Nano screen are deferred until after release.
+The owner approved preparing the GPT-5.4 mini discovery and GPT-6 Luna artifact candidates and a USD 0.051000000 ceiling on 12 December 2026 SAST. Both profiles remain evaluation-only. Durable voice startup rejects either pilot profile, and the adapters require explicit scripted transport for offline fixtures. The approval covers offline preparation. Paid execution requires separately authorized, independently reviewed evidence for the exact source, serialized requests, token ceilings, ledger, rates, operator and observation window. The baseline seal and Nano screen are deferred until after release.
 
 | Workload           | Synthetic fixture                                               | Profile                                                    | Input / output ceiling | Standard estimate |         Reserve |
 | ------------------ | --------------------------------------------------------------- | ---------------------------------------------------------- | ---------------------- | ----------------: | --------------: |

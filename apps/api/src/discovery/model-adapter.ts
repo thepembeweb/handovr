@@ -18,6 +18,7 @@ import {
   openAiProfileRequestOptions,
   openAiStructuredEnvelope,
   readOpenAiResponseAccounting,
+  resolveOpenAiTransport,
   type OpenAiPricingObserver,
 } from "./openai-responses.js";
 
@@ -147,13 +148,14 @@ export function openAiDiscoveryModel(
     profile?: OpenAiProfileId | undefined;
     requireCompleteUsageReceipt?: boolean;
   },
-  transport: typeof fetch = fetch,
+  transport?: typeof fetch,
   observePricing?: OpenAiPricingObserver,
 ): DiscoveryAnalysisModel {
   const profile = resolveOpenAiProfile(
     "discovery",
     settings.profile === undefined ? legacyDiscoveryProfile : settings.profile,
   );
+  const send = resolveOpenAiTransport(profile.id, transport);
   return {
     modelId: profile.modelId,
     modelProfileId: profile.id,
@@ -203,10 +205,7 @@ export function openAiDiscoveryModel(
           body: buildRequest(context, profile),
         };
         if (!isActive()) return aborted();
-        const pending = transport(
-          "https://api.openai.com/v1/responses",
-          request,
-        );
+        const pending = send("https://api.openai.com/v1/responses", request);
         report("http_submitted");
         const response = await pending;
         if (!isActive()) {
