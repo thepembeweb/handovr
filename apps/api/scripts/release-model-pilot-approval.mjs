@@ -161,11 +161,13 @@ export function verifyPilotApproval(raw, { sourceSha, operator, host, slots }) {
       "Pilot approval must match the clean source, operator host, and independent reviewer.",
     );
   const protection = a.sharedAuthority;
-  // GitHub stamps rule revisions to the second. Review a closed second so
-  // an edit made after the no-bypass observation cannot share its timestamp.
+  // Keep the independent observation after the revision's UTC second,
+  // including when GitHub supplies only whole-second precision.
+  const revisionSecond = Math.floor(
+    Date.parse(protection.rulesetUpdatedAtUtc) / 1000,
+  );
   if (
-    protection.protectionReviewedAtUtc <
-      Date.parse(protection.rulesetUpdatedAtUtc) + 1000 ||
+    protection.protectionReviewedAtUtc < (revisionSecond + 1) * 1000 ||
     protection.protectionReviewedAtUtc > a.approvedAtUtc
   )
     throw new Error(

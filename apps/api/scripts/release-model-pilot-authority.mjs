@@ -7,7 +7,21 @@ const refs = {
   artifact: "refs/tags/handovr-release-pilot-v1-artifact",
 };
 
-export const pilotRulesetUpdatedAt = z.string().datetime({ precision: 0 });
+const revisionTimestamp =
+  /^(\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2})(?:\.(\d+))?(Z|[+-](?:[01]\d|2[0-3]):[0-5]\d)$/u;
+
+export const pilotRulesetUpdatedAt = z
+  .string()
+  .datetime({ offset: true })
+  .regex(revisionTimestamp)
+  .transform((timestamp) => {
+    const [, second, fraction = "", offset] = revisionTimestamp.exec(timestamp);
+    // Date can convert the UTC second. Keep all fractional digits outside
+    // Date so different revisions in the same millisecond stay distinct.
+    const utcSecond = new Date(second + offset).toISOString().slice(0, -5);
+    const digits = fraction.replace(/0+$/u, "");
+    return utcSecond + (digits ? "." + digits : "") + "Z";
+  });
 
 const rulesetSchema = z.object({
   id: z.number().int().positive().safe(),
@@ -55,10 +69,12 @@ export function releasePilotAuthority({ token, send }) {
   }
 
   async function verifyProtection({ rulesetId, rulesetUpdatedAtUtc }, signal) {
+    const reviewedRevision =
+      pilotRulesetUpdatedAt.safeParse(rulesetUpdatedAtUtc);
     if (
       !Number.isSafeInteger(rulesetId) ||
       rulesetId <= 0 ||
-      !pilotRulesetUpdatedAt.safeParse(rulesetUpdatedAtUtc).success
+      !reviewedRevision.success
     )
       throw new Error("Invalid reviewed pilot ruleset revision.");
 
@@ -72,7 +88,7 @@ export function releasePilotAuthority({ token, send }) {
     if (
       !parsed.success ||
       parsed.data.id !== rulesetId ||
-      parsed.data.updated_at !== rulesetUpdatedAtUtc ||
+      parsed.data.updated_at !== reviewedRevision.data ||
       !Object.values(refs).every((name) =>
         parsed.data.conditions.ref_name.include.includes(name),
       ) ||
