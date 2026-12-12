@@ -30,6 +30,7 @@ const identity = { operator: "operator-fixture", host: "local-fixture" };
 const instant = Date.parse("2026-12-12T03:00:00Z");
 const iso = (delta) => new Date(instant + delta).toISOString();
 const tokenCounts = { discovery: 1218, artifact: 1988 };
+const reviewedRulesetUpdatedAt = "2026-12-12T02:55:00Z";
 let prepared;
 
 beforeAll(async () => {
@@ -66,12 +67,14 @@ function sharedAuthority() {
     source_type: "Repository",
     target: "tag",
     enforcement: "active",
+    updated_at: reviewedRulesetUpdatedAt,
     bypass_actors: [],
     conditions: { ref_name: { include: refs, exclude: [] } },
     rules: [{ type: "deletion" }, { type: "update" }],
   };
   const send = vi.fn(async (url, request) => {
     expect(request.redirect).toBe("error");
+    expect(request.cache).toBe("no-store");
     expect(request.headers.authorization).toBe("Bearer synthetic-authority");
     if (request.method === "GET") {
       expect(url).toBe(repositoryApi + "/rulesets/42");
@@ -178,6 +181,8 @@ function approvedCase({
     executionReviewRef: "test-reviewed-execution",
     sharedAuthority: {
       rulesetId: 42,
+      rulesetUpdatedAtUtc: reviewedRulesetUpdatedAt,
+      protectionReviewedAtUtc: iso(-120_000),
       protectionReviewRef: "test-tag-protection",
       noBypassReviewed: true,
     },
@@ -672,6 +677,12 @@ describe("authorized release model pilot with scripted transport", () => {
         rule.conditions.ref_name.include = ["refs/tags/other"];
       },
     ],
+    [
+      "unversioned",
+      (rule) => {
+        delete rule.updated_at;
+      },
+    ],
   ])(
     "blocks an %s shared authority protection before a claim",
     async (_, change) => {
@@ -688,6 +699,74 @@ describe("authorized release model pilot with scripted transport", () => {
       expect(fixture.send).not.toHaveBeenCalled();
     },
   );
+
+  it("blocks replay when a hidden bypass change could have removed a consumed tag", async () => {
+    const shared = sharedAuthority();
+    // Metadata-only ruleset access can legitimately omit the bypass list.
+    delete shared.rule.bypass_actors;
+    const first = approvedCase({ shared });
+    await expect(first.run("discovery")).resolves.toMatchObject({
+      outcome: "accepted",
+      requests: 1,
+      retries: 0,
+    });
+
+    // A subsequent admin edit retains the ruleset ID. Simulate the tag
+    // disappearing and a second operator receiving the still-valid old pin.
+    shared.rule.updated_at = iso(-180_000).replace(".000Z", "Z");
+    expect(shared.claimed.delete(refs[0])).toBe(true);
+    const recovered = approvedCase({
+      shared,
+      designation: { operator: "new-operator", host: "new-host" },
+    });
+    await expect(recovered.run("discovery")).resolves.toMatchObject({
+      outcome: "stopped",
+      reason: "shared_claim_unconfirmed",
+      requests: 0,
+      retries: 0,
+    });
+    expect(
+      shared.send.mock.calls.filter(([, request]) => request.method === "POST"),
+    ).toHaveLength(1);
+    expect(recovered.send).not.toHaveBeenCalled();
+  });
+
+  it("checks the reviewed revision again after the claim and fences model transport on drift", async () => {
+    const fixture = approvedCase();
+    const respond = fixture.shared.send.getMockImplementation();
+    fixture.shared.send.mockImplementation(async (...args) => {
+      const response = await respond(...args);
+      if (response.status === 201) {
+        fixture.shared.rule.updated_at = iso(-90_000).replace(".000Z", "Z");
+        delete fixture.shared.rule.bypass_actors;
+      }
+      return response;
+    });
+    await expect(fixture.run("discovery")).resolves.toMatchObject({
+      outcome: "stopped",
+      reason: "admission_unavailable",
+      requests: 0,
+      retries: 0,
+    });
+    expect(
+      fixture.shared.send.mock.calls.map(([, request]) => request.method),
+    ).toEqual(["GET", "POST", "GET"]);
+    expect(fixture.shared.claimed.size).toBe(1);
+    expect(fixture.send).not.toHaveBeenCalled();
+  });
+
+  it("rejects an approval whose no-bypass review occurred during the ruleset revision second", async () => {
+    const fixture = approvedCase();
+    fixture.approval.sharedAuthority.protectionReviewedAtUtc = new Date(
+      Date.parse(reviewedRulesetUpdatedAt) + 999,
+    ).toISOString();
+    await expect(fixture.run("discovery")).rejects.toThrow(
+      "completed independent review",
+    );
+    expect(fixture.entries.has(pilotRecords.discovery.marker)).toBe(false);
+    expect(fixture.shared.send).not.toHaveBeenCalled();
+    expect(fixture.send).not.toHaveBeenCalled();
+  });
 
   it("honors withdrawal after the shared claim", async () => {
     const fixture = approvedCase();

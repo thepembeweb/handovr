@@ -1,5 +1,6 @@
 import { z } from "zod";
 import { usdNano } from "./financial-decimal.mjs";
+import { pilotRulesetUpdatedAt } from "./release-model-pilot-authority.mjs";
 import {
   pilotSha256,
   pilotWorkloads,
@@ -63,6 +64,8 @@ const approvalSchema = z
     sharedAuthority: z
       .object({
         rulesetId: z.number().int().positive().safe(),
+        rulesetUpdatedAtUtc: pilotRulesetUpdatedAt,
+        protectionReviewedAtUtc: instant,
         protectionReviewRef: reference,
         noBypassReviewed: z.literal(true),
       })
@@ -156,6 +159,17 @@ export function verifyPilotApproval(raw, { sourceSha, operator, host, slots }) {
   )
     throw new Error(
       "Pilot approval must match the clean source, operator host, and independent reviewer.",
+    );
+  const protection = a.sharedAuthority;
+  // GitHub stamps rule revisions to the second. Review a closed second so
+  // an edit made after the no-bypass observation cannot share its timestamp.
+  if (
+    protection.protectionReviewedAtUtc <
+      Date.parse(protection.rulesetUpdatedAtUtc) + 1000 ||
+    protection.protectionReviewedAtUtc > a.approvedAtUtc
+  )
+    throw new Error(
+      "Pilot requires a completed independent review of the ruleset revision before approval.",
     );
   for (const workload of pilotWorkloads) {
     const approved = a.slots[workload];

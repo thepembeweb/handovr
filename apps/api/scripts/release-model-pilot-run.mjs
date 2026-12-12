@@ -120,6 +120,7 @@ export async function runReleasePilotSlot(
   if (
     typeof send !== "function" ||
     typeof authority?.claim !== "function" ||
+    typeof authority.verifyProtection !== "function" ||
     !apiKey?.trim()
   )
     throw new Error(
@@ -145,10 +146,12 @@ export async function runReleasePilotSlot(
     operator,
     host,
     scope: approval.scope,
+    rulesetId: approval.sharedAuthority.rulesetId,
+    rulesetUpdatedAtUtc: approval.sharedAuthority.rulesetUpdatedAtUtc,
     slots: rawApproval.slots,
   });
 
-  async function verifyCurrentEvidence() {
+  async function verifyCurrentEvidence({ verifyRuleset = false } = {}) {
     signal.throwIfAborted();
     const [current, reconciliation] = await Promise.all([
       records.readApproval(pilotApprovalId, signal),
@@ -161,6 +164,8 @@ export async function runReleasePilotSlot(
       await records.readCostExport(reviewed.archiveRef, signal),
       reviewed,
     );
+    if (verifyRuleset)
+      await authority.verifyProtection(approval.sharedAuthority, signal);
     // Read authorization again after hashing the archive, immediately before
     // admission. Replacing or withdrawing either record stops the slot.
     const [lastApproval, lastReconciliation] = await Promise.all([
@@ -233,12 +238,12 @@ export async function runReleasePilotSlot(
       {
         workload,
         sourceSha,
-        rulesetId: approval.sharedAuthority.rulesetId,
+        protection: approval.sharedAuthority,
       },
       signal,
     );
     reason = "admission_unavailable";
-    const reviewed = await verifyCurrentEvidence();
+    const reviewed = await verifyCurrentEvidence({ verifyRuleset: true });
     const deadline = AbortSignal.timeout(slot.deadlineMs);
     const execution = AbortSignal.any([deadline, signal]);
     const start = performance.now();
