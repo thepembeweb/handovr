@@ -16,21 +16,26 @@ import { parseUsdNano, usdNano } from "./financial-decimal.mjs";
 const dayMs = 24 * 60 * 60 * 1000;
 const snapshotFreshnessHours = 24;
 const snapshotFreshnessMs = snapshotFreshnessHours * 60 * 60 * 1000;
-const windowDays = 7;
-const policyDurationMs = 7 * dayMs;
-const dailyLimitUsd = "0.010000000";
-const exposureReserve = parseUsdNano(dailyLimitUsd) * BigInt(windowDays);
-const policyVersion = "M6-G-LA01-OWNER-R02";
+const exposureWindowDays = 3;
+const exposureWindowMs = exposureWindowDays * dayMs;
+const overallPolicyValidityDays = 7;
+const policyDurationMs = overallPolicyValidityDays * dayMs;
+const dailyExposureLimitUsd = "0.010000000";
+const exposureReserve =
+  parseUsdNano(dailyExposureLimitUsd) * BigInt(exposureWindowDays);
+const policyVersion = "M6-G-LA01-OWNER-R02-3D";
 const policyApprovalRef = "https://github.com/thepembeweb/handovr/pull/33";
+const amendmentApprovalRef = "https://github.com/thepembeweb/handovr/pull/38";
 const lastKnownVisibleUsd = parseUsdNano("0.004476235");
 const lastKnownReportingStart = Date.parse("2026-12-01T00:00:00Z");
 const lastKnownPopulatedBucketEnd = Date.parse("2026-12-11T00:00:00Z");
 
 export const snapshotReconciliationMode =
   "owner_approved_snapshot_with_exposure_reserve";
-export const snapshotBaselineRecordId = "9f363467-6df6-4b5e-8eb8-3b7573d416f5";
+// Keep the superseded baseline and status in their original slots.
+export const snapshotBaselineRecordId = "fd562200-ffca-4b72-a19b-9cbe22a292e5";
 export const snapshotPolicyStatusRecordId =
-  "a4e1ebdb-8122-4cf3-916d-b8a9db2261ae";
+  "f9146c18-733b-4f6c-ab2d-e11bfd00d6db";
 
 // GitHub PR #33 merge into main. The 168-hour validity is measured from mergedAt.
 export const approvedSnapshotPolicyMerge = Object.freeze({
@@ -38,19 +43,46 @@ export const approvedSnapshotPolicyMerge = Object.freeze({
   mergedAt: "2026-12-11T15:20:24Z",
 });
 
+// GitHub PR #38 supersedes the exposure term without renewing PR #33.
+export const approvedSnapshotPolicyAmendment = Object.freeze({
+  reviewedHead: "157e8b8e1999f7fdafd177eb9b2d951d3c082ec1",
+  sha: "1963ea9317f6034afdad34dc9aa1455386650d77",
+  mergedAt: "2026-12-12T15:41:02Z",
+});
+
+const originalEffectiveAt = Date.parse(approvedSnapshotPolicyMerge.mergedAt);
+const originalExpiry = originalEffectiveAt + policyDurationMs;
+const amendmentEffectiveAt = Date.parse(
+  approvedSnapshotPolicyAmendment.mergedAt,
+);
+
+// The approved GitHub merge times are pinned to their published UTC seconds.
+const policyDate = z.string().datetime({ precision: 0 }).transform(Date.parse);
+
 const policyIdentity = {
   reconciliationMode: z.literal(snapshotReconciliationMode),
   policyVersion: z.literal(policyVersion),
   ownerPolicyApprovalRef: z.literal(policyApprovalRef),
   policyMergeSha: sourceCommitSha,
-  policyEffectiveAt: evidenceDate,
+  policyEffectiveAt: policyDate,
+  ownerPolicyAmendmentRef: z.literal(amendmentApprovalRef),
+  policyAmendmentReviewedHead: sourceCommitSha,
+  policyAmendmentMergeSha: sourceCommitSha,
+  policyAmendmentEffectiveAt: policyDate,
   residualReportingRiskAcknowledged: z.literal(true),
 };
 
 const mergeEvidence = z
   .object({
     sha: sourceCommitSha,
-    mergedAt: evidenceDate,
+    mergedAt: policyDate,
+  })
+  .strict();
+
+const authorityEvidence = z
+  .object({
+    original: mergeEvidence,
+    amendment: mergeEvidence.extend({ reviewedHead: sourceCommitSha }),
   })
   .strict();
 
@@ -113,8 +145,8 @@ const exportProvenance = z
 
 export const snapshotApprovalFields = {
   ...policyIdentity,
-  dailyUnpostedExposureLimitUsd: z.literal(dailyLimitUsd).pipe(usdNano),
-  postingExposureWindowDays: z.literal(windowDays),
+  dailyUnpostedExposureLimitUsd: z.literal(dailyExposureLimitUsd).pipe(usdNano),
+  postingExposureWindowDays: z.literal(exposureWindowDays),
   snapshotFreshnessHours: z.literal(snapshotFreshnessHours),
   delayedPostingExposureReserveUsd: usdNano,
   remainingAfterReservationsUsd: usdNano,
@@ -147,19 +179,33 @@ export function snapshotRecordSha256(record) {
   return createHash("sha256").update(JSON.stringify(record)).digest("hex");
 }
 
-export function verifySnapshotApproval(approval, verifiedMerge, now) {
-  const merge = mergeEvidence.safeParse(verifiedMerge);
+export function verifySnapshotApproval(approval, verifiedAuthority, now) {
+  const authority = authorityEvidence.safeParse(verifiedAuthority);
   if (
-    !merge.success ||
-    merge.data.sha !== approval.policyMergeSha ||
-    merge.data.mergedAt !== approval.policyEffectiveAt ||
-    approval.reconciledAt < approval.policyEffectiveAt ||
-    now < approval.policyEffectiveAt ||
-    now >= approval.policyEffectiveAt + policyDurationMs ||
-    approval.ownerApprovalRef === policyApprovalRef
+    !authority.success ||
+    authority.data.original.sha !== approvedSnapshotPolicyMerge.sha ||
+    authority.data.original.mergedAt !== originalEffectiveAt ||
+    authority.data.amendment.sha !== approvedSnapshotPolicyAmendment.sha ||
+    authority.data.amendment.reviewedHead !==
+      approvedSnapshotPolicyAmendment.reviewedHead ||
+    authority.data.amendment.mergedAt !== amendmentEffectiveAt ||
+    amendmentEffectiveAt < originalEffectiveAt ||
+    amendmentEffectiveAt >= originalExpiry ||
+    approval.policyMergeSha !== approvedSnapshotPolicyMerge.sha ||
+    approval.policyEffectiveAt !== originalEffectiveAt ||
+    approval.policyAmendmentReviewedHead !==
+      approvedSnapshotPolicyAmendment.reviewedHead ||
+    approval.policyAmendmentMergeSha !== approvedSnapshotPolicyAmendment.sha ||
+    approval.policyAmendmentEffectiveAt !== amendmentEffectiveAt ||
+    approval.reconciledAt < amendmentEffectiveAt ||
+    approval.approvedAt < amendmentEffectiveAt ||
+    now < amendmentEffectiveAt ||
+    now >= originalExpiry ||
+    approval.ownerApprovalRef === policyApprovalRef ||
+    approval.ownerApprovalRef === amendmentApprovalRef
   )
     throw new Error(
-      "Nano requires the active, verified PR #33 policy and a separate screening approval.",
+      "Nano requires the active, verified PR #33 and PR #38 authorities and a separate screening approval.",
     );
 
   const remaining =
@@ -182,6 +228,10 @@ function matchesPolicyScope(record, approval) {
   return (
     record.policyMergeSha === approval.policyMergeSha &&
     record.policyEffectiveAt === approval.policyEffectiveAt &&
+    record.policyAmendmentReviewedHead ===
+      approval.policyAmendmentReviewedHead &&
+    record.policyAmendmentMergeSha === approval.policyAmendmentMergeSha &&
+    record.policyAmendmentEffectiveAt === approval.policyAmendmentEffectiveAt &&
     record.sourceProjectScope.organizationId ===
       approval.sourceProjectScope.organizationId &&
     record.sourceProjectScope.projectId ===
@@ -200,7 +250,8 @@ export function verifySnapshotBaseline(raw, approval) {
     !matchesPolicyScope(baseline, approval) ||
     baseline.ownerBaselineApprovalRef === approval.ownerApprovalRef ||
     baseline.ownerBaselineApprovalRef === policyApprovalRef ||
-    baseline.sealedAt < approval.policyEffectiveAt ||
+    baseline.ownerBaselineApprovalRef === amendmentApprovalRef ||
+    baseline.sealedAt < approval.policyAmendmentEffectiveAt ||
     baseline.sealedAt > approval.reconciledAt ||
     baseline.initialSnapshot.reconciliationRef !==
       approval.initialReconciliationRef ||
@@ -251,7 +302,7 @@ function analyzeSnapshot(raw, binding, approval, previous) {
     (evidence.exportRequestedAt !== null &&
       evidence.exportRequestedAt > evidence.downloadedAt) ||
     evidence.downloadedAt > evidence.reconciledAt ||
-    evidence.reconciledAt < approval.policyEffectiveAt ||
+    evidence.reconciledAt < approval.policyAmendmentEffectiveAt ||
     evidence.reconciledAt > approval.reconciledAt ||
     evidence.reconciledAt - observedAt > snapshotFreshnessMs ||
     evidence.reportingPeriodEnd !==
@@ -435,7 +486,7 @@ export async function verifySnapshotHistory(
 export function verifySnapshotWindow(history, now) {
   if (
     now < history.exposureWindowStartedAt ||
-    now >= history.exposureWindowStartedAt + windowDays * dayMs ||
+    now >= history.exposureWindowStartedAt + exposureWindowMs ||
     now < history.observedAt ||
     now - history.observedAt > snapshotFreshnessMs
   )

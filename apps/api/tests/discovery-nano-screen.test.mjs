@@ -24,6 +24,8 @@ import {
   runNanoScreen,
 } from "../scripts/discovery-nano-screen.mjs";
 import {
+  approvedSnapshotPolicyAmendment,
+  approvedSnapshotPolicyMerge,
   snapshotBaselineRecordId,
   snapshotPolicyStatusRecordId,
   snapshotReconciliationMode,
@@ -201,8 +203,16 @@ function setup({
 beforeEach(() => {
   vi.stubEnv("CI", "");
   vi.stubEnv("GITHUB_ACTIONS", "");
+  vi.stubGlobal(
+    "fetch",
+    vi.fn(() => {
+      throw new Error("Native transport prohibited in Nano tests");
+    }),
+  );
 });
 afterEach(() => {
+  expect(globalThis.fetch).not.toHaveBeenCalled();
+  vi.unstubAllGlobals();
   vi.useRealTimers();
   vi.unstubAllEnvs();
 });
@@ -588,11 +598,14 @@ describe("Nano financial admission", () => {
 
 describe("owner-approved snapshot reconciliation", () => {
   const policyRef = "https://github.com/thepembeweb/handovr/pull/33";
-  const policyMerge = {
-    sha: "b".repeat(40),
-    mergedAt: "2026-12-11T14:00:00.000Z",
+  const amendmentRef = "https://github.com/thepembeweb/handovr/pull/38";
+  const policyAuthority = {
+    original: approvedSnapshotPolicyMerge,
+    amendment: approvedSnapshotPolicyAmendment,
   };
-  const expiryAt = Date.parse(policyMerge.mergedAt) + 7 * 86_400_000;
+  const amendmentAt = Date.parse(approvedSnapshotPolicyAmendment.mergedAt);
+  const dayMs = 86_400_000;
+  const expiryAt = Date.parse(approvedSnapshotPolicyMerge.mergedAt) + 7 * dayMs;
   const snapshotIds = [
     "6138f24d-7e89-43fa-b1bd-36b46cfb08b3",
     "7138f24d-7e89-43fa-b1bd-36b46cfb08b3",
@@ -610,7 +623,7 @@ describe("owner-approved snapshot reconciliation", () => {
     bindSnapshots = (bindings) => bindings,
     storedRecords = (records) => records,
     buildProvenance = (records) => records,
-    readSnapshotPolicyMerge = () => policyMerge,
+    readSnapshotPolicyAuthority = () => policyAuthority,
     ...options
   } = {}) {
     const approved = approval();
@@ -618,16 +631,20 @@ describe("owner-approved snapshot reconciliation", () => {
     delete approved.remainingUsd;
     const identity = {
       reconciliationMode: snapshotReconciliationMode,
-      policyVersion: "M6-G-LA01-OWNER-R02",
+      policyVersion: "M6-G-LA01-OWNER-R02-3D",
       ownerPolicyApprovalRef: policyRef,
-      policyEffectiveAt: policyMerge.mergedAt,
+      policyEffectiveAt: policyAuthority.original.mergedAt,
+      policyMergeSha: policyAuthority.original.sha,
+      ownerPolicyAmendmentRef: amendmentRef,
+      policyAmendmentReviewedHead: policyAuthority.amendment.reviewedHead,
+      policyAmendmentEffectiveAt: policyAuthority.amendment.mergedAt,
+      policyAmendmentMergeSha: policyAuthority.amendment.sha,
       residualReportingRiskAcknowledged: true,
-      policyMergeSha: policyMerge.sha,
     };
     const reportingPeriodStart = "2026-12-01T00:00:00Z";
     const records = history.map(
-      ({ postedUsd = "0.004476235", ...changes }, index) => {
-        const observedAt = Date.now() - (history.length - index) * 3600_000;
+      ({ postedUsd = "0.004476235", observedAt, ...changes }, index) => {
+        observedAt ??= Date.now() - (history.length - index) * 3600_000;
         const bucketEnd = "2026-12-11T00:00:00Z";
         return {
           ...identity,
@@ -720,7 +737,7 @@ describe("owner-approved snapshot reconciliation", () => {
       runId: snapshotPolicyStatusRecordId,
       sourceProjectScope: approved.sourceProjectScope,
       ownerStatusRef: "synthetic current owner policy decision",
-      statusAt: approved.approvedAt,
+      statusAt: approvalOverrides.approvedAt ?? approved.approvedAt,
       state: "active",
       baselineSha256: snapshotRecordSha256(seal),
     };
@@ -729,7 +746,7 @@ describe("owner-approved snapshot reconciliation", () => {
       250_000_000n -
       parseUsdNano(postedUsd) -
       parseUsdNano(last.heldReservesUsd) -
-      70_000_000n -
+      30_000_000n -
       6_000_000n;
     const raw = {
       ...approved,
@@ -741,9 +758,9 @@ describe("owner-approved snapshot reconciliation", () => {
       postedUsd,
       heldReservesUsd: last.heldReservesUsd,
       dailyUnpostedExposureLimitUsd: "0.010000000",
-      postingExposureWindowDays: 7,
+      postingExposureWindowDays: 3,
       snapshotFreshnessHours: 24,
-      delayedPostingExposureReserveUsd: "0.070000000",
+      delayedPostingExposureReserveUsd: "0.030000000",
       remainingAfterReservationsUsd: formatUsdNano(
         remaining < 0n ? 0n : remaining,
       ),
@@ -772,7 +789,7 @@ describe("owner-approved snapshot reconciliation", () => {
       return byId.get(ref);
     });
     return {
-      ...setup({ raw, storage, readSnapshotPolicyMerge, ...options }),
+      ...setup({ raw, storage, readSnapshotPolicyAuthority, ...options }),
       records,
       raw,
       seal,
@@ -791,7 +808,7 @@ describe("owner-approved snapshot reconciliation", () => {
 
   it("admits one scripted request at the historical balance and consumes the same execution slot", async () => {
     const screen = snapshotScreen();
-    expect(screen.raw.remainingAfterReservationsUsd).toBe("0.112523765");
+    expect(screen.raw.remainingAfterReservationsUsd).toBe("0.152523765");
     await expect(screen.run()).resolves.toMatchObject({
       report: { mode: "scripted_transport", transportSubmissions: 1 },
     });
@@ -800,8 +817,8 @@ describe("owner-approved snapshot reconciliation", () => {
   });
 
   it.each([
-    ["0.117000000", "0.000000000", true],
-    ["0.117000001", "0.000000000", false],
+    ["0.157000000", "0.000000000", true],
+    ["0.157000001", "0.000000000", false],
     ["0.250000001", "0.000000000", false],
   ])(
     "enforces an exact balance when posted expenditure is %s",
@@ -827,6 +844,11 @@ describe("owner-approved snapshot reconciliation", () => {
       /financial preflight/,
     ],
     [
+      "daily limit one nanodollar high",
+      { dailyUnpostedExposureLimitUsd: "0.010000001" },
+      /financial preflight/,
+    ],
+    [
       "daily limit wrong precision",
       { dailyUnpostedExposureLimitUsd: "0.01" },
       /financial preflight/,
@@ -836,7 +858,42 @@ describe("owner-approved snapshot reconciliation", () => {
       { postingExposureWindowDays: undefined },
       /financial preflight/,
     ],
-    ["window zero", { postingExposureWindowDays: 0 }, /financial preflight/],
+    ["one-day window", { postingExposureWindowDays: 1 }, /financial preflight/],
+    [
+      "seven-day window",
+      { postingExposureWindowDays: 7 },
+      /financial preflight/,
+    ],
+    [
+      "superseded version",
+      { policyVersion: "M6-G-LA01-OWNER-R02" },
+      /financial preflight/,
+    ],
+    [
+      "amendment reference missing",
+      { ownerPolicyAmendmentRef: undefined },
+      /financial preflight/,
+    ],
+    [
+      "amendment merge changed",
+      { policyAmendmentMergeSha: "c".repeat(40) },
+      /verified PR #33 and PR #38/,
+    ],
+    [
+      "amendment reviewed head changed",
+      { policyAmendmentReviewedHead: "c".repeat(40) },
+      /verified PR #33 and PR #38/,
+    ],
+    [
+      "amendment time changed",
+      { policyAmendmentEffectiveAt: "2026-12-12T15:41:03Z" },
+      /verified PR #33 and PR #38/,
+    ],
+    [
+      "amendment time changed by less than one millisecond",
+      { policyAmendmentEffectiveAt: "2026-12-12T15:41:02.000001Z" },
+      /financial preflight/,
+    ],
     [
       "window excessive",
       { postingExposureWindowDays: 8 },
@@ -876,6 +933,11 @@ describe("owner-approved snapshot reconciliation", () => {
       /separate screening approval/,
     ],
     [
+      "the amendment used as the execution approval",
+      { ownerApprovalRef: amendmentRef },
+      /separate screening approval/,
+    ],
+    [
       "missing execution approval",
       { ownerApprovalRef: undefined },
       /financial preflight/,
@@ -897,12 +959,22 @@ describe("owner-approved snapshot reconciliation", () => {
     ],
     [
       "daily product changed",
-      { delayedPostingExposureReserveUsd: "0.069999999" },
+      { delayedPostingExposureReserveUsd: "0.029999999" },
+      /exact reservations/,
+    ],
+    [
+      "reserve one nanodollar high",
+      { delayedPostingExposureReserveUsd: "0.030000001" },
+      /exact reservations/,
+    ],
+    [
+      "historical reserve used for the current window",
+      { delayedPostingExposureReserveUsd: "0.070000000" },
       /exact reservations/,
     ],
     [
       "remaining after cap overstated",
-      { remainingAfterReservationsUsd: "0.112523766" },
+      { remainingAfterReservationsUsd: "0.152523766" },
       /exact reservations/,
     ],
     [
@@ -950,6 +1022,124 @@ describe("owner-approved snapshot reconciliation", () => {
     expect(screen.storage.readReconciliation).not.toHaveBeenCalled();
   });
 
+  it.each([
+    ["missing original ancestry", { amendment: policyAuthority.amendment }],
+    ["missing amendment ancestry", { original: policyAuthority.original }],
+    [
+      "wrong verified original SHA",
+      {
+        ...policyAuthority,
+        original: { ...policyAuthority.original, sha: "c".repeat(40) },
+      },
+    ],
+    [
+      "wrong verified amendment SHA",
+      {
+        ...policyAuthority,
+        amendment: { ...policyAuthority.amendment, sha: "c".repeat(40) },
+      },
+    ],
+    [
+      "wrong verified amendment time",
+      {
+        ...policyAuthority,
+        amendment: {
+          ...policyAuthority.amendment,
+          mergedAt: "2026-12-12T15:41:02.001Z",
+        },
+      },
+    ],
+    [
+      "amendment before original authority",
+      {
+        ...policyAuthority,
+        amendment: {
+          ...policyAuthority.amendment,
+          mergedAt: "2026-12-11T15:20:23.999Z",
+        },
+      },
+    ],
+    [
+      "amendment after original expiry",
+      {
+        ...policyAuthority,
+        amendment: {
+          ...policyAuthority.amendment,
+          mergedAt: "2026-12-18T15:20:24.001Z",
+        },
+      },
+    ],
+  ])(
+    "rejects %s before reading any reconciliation",
+    async (_name, authority) => {
+      const screen = snapshotScreen({
+        readSnapshotPolicyAuthority: () => authority,
+      });
+      await expectBlocked(screen, /verified PR #33 and PR #38/);
+      expect(screen.storage.readReconciliation).not.toHaveBeenCalled();
+    },
+  );
+
+  it("requires amendment ancestry even from the exact PR #33 merge", async () => {
+    const source = approvedSnapshotPolicyMerge.sha;
+    const screen = snapshotScreen({ approvalOverrides: { sourceSha: source } });
+    const run = () =>
+      runNanoScreen(
+        { args, apiKey: "offline-synthetic-key", signal: signal() },
+        {
+          transport: screen.transport,
+          storage: screen.storage,
+          readCleanSource: () => source,
+        },
+      );
+    await expectBlocked({ ...screen, run }, /verified PR #33 and PR #38/);
+    expect(screen.storage.readReconciliation).not.toHaveBeenCalled();
+  });
+
+  it.each([-1, 0])(
+    "checks the amendment-effective boundary at offset %i ms",
+    async (offset) => {
+      const now = amendmentAt + offset;
+      vi.setSystemTime(now);
+      const screen = snapshotScreen({
+        history: [{ observedAt: now - 2000 }],
+        approvalOverrides: { approvedAt: new Date(now).toISOString() },
+      });
+      if (offset === 0)
+        await expect(screen.run()).resolves.toMatchObject({ exitCode: 0 });
+      else await expectBlocked(screen, /verified PR #33 and PR #38/);
+    },
+  );
+
+  it("rejects screening approval signed before the amendment", async () => {
+    const at = "2026-12-12T15:41:01.999Z";
+    await expectBlocked(
+      snapshotScreen({
+        history: [{ observedAt: Date.parse(at) - 2000 }],
+        approvalOverrides: { approvedAt: at, pricingVerifiedAt: at },
+      }),
+      /verified PR #33 and PR #38/,
+    );
+  });
+
+  it.each([-1, 0])(
+    "checks the 72-hour boundary with a fresh refresh at offset %i ms",
+    async (offset) => {
+      const sealedAt = Date.parse("2026-12-13T10:00:00Z");
+      vi.setSystemTime(sealedAt + 3 * dayMs + offset);
+      const screen = snapshotScreen({
+        history: [{ observedAt: sealedAt - 2000 }, {}],
+      });
+      if (offset < 0)
+        await expect(screen.run()).resolves.toMatchObject({ exitCode: 0 });
+      else
+        await expectBlocked(
+          screen,
+          /delayed-posting exposure window has expired/,
+        );
+    },
+  );
+
   it("expires at the seventh day boundary measured from the policy merge", async () => {
     vi.setSystemTime(expiryAt - 1);
     await expect(snapshotScreen().run()).resolves.toMatchObject({
@@ -961,10 +1151,36 @@ describe("owner-approved snapshot reconciliation", () => {
     expect(expired.storage.readReconciliation).not.toHaveBeenCalled();
   });
 
+  it.each([
+    ["0.034476234", "0.000000000", true],
+    ["0.034476235", "0.000000000", true],
+    ["0.034476236", "0.000000000", false],
+    ["0.014476235", "0.019999999", true],
+    ["0.014476235", "0.020000000", true],
+    ["0.014476235", "0.020000001", false],
+  ])(
+    "checks cumulative older-bucket posted %s and unresolved %s",
+    async (postedUsd, knownAdditionalUnpostedUsd, allowed) => {
+      const screen = snapshotScreen({
+        history: [{}, { postedUsd, knownAdditionalUnpostedUsd }],
+      });
+      if (allowed)
+        await expect(screen.run()).resolves.toMatchObject({ exitCode: 0 });
+      else await expectBlocked(screen, /delayed-posting contingency/);
+    },
+  );
+
+  it("preserves a higher OpenAI hold on refresh", async () => {
+    const hold = { heldReservesUsd: "0.058000000" };
+    const screen = snapshotScreen({ history: [hold, hold] });
+    expect(screen.raw.remainingAfterReservationsUsd).toBe("0.151523765");
+    await expect(screen.run()).resolves.toMatchObject({ exitCode: 0 });
+  });
+
   it("rejects a snapshot with an unresolved amount above the contingency", async () => {
     await expectBlocked(
       snapshotScreen({
-        history: [{ knownAdditionalUnpostedUsd: "0.070000001" }],
+        history: [{ knownAdditionalUnpostedUsd: "0.030000001" }],
       }),
       /delayed-posting contingency/,
     );
@@ -972,7 +1188,7 @@ describe("owner-approved snapshot reconciliation", () => {
 
   it("binds later snapshots to the original reconciliation and adds backfilled charges", async () => {
     const screen = snapshotScreen({
-      history: [{}, { postedUsd: "0.034476235" }, { postedUsd: "0.074476235" }],
+      history: [{}, { postedUsd: "0.014476235" }, { postedUsd: "0.034476235" }],
     });
     await expect(screen.run()).resolves.toMatchObject({ exitCode: 0 });
     expect(
@@ -984,8 +1200,8 @@ describe("owner-approved snapshot reconciliation", () => {
       snapshotScreen({
         history: [
           {},
-          { postedUsd: "0.034476235" },
-          { postedUsd: "0.074476236" },
+          { postedUsd: "0.014476235" },
+          { postedUsd: "0.034476236" },
         ],
       }),
       /delayed-posting contingency/,
@@ -997,13 +1213,13 @@ describe("owner-approved snapshot reconciliation", () => {
       "unposted plus observed charges exceed the contingency",
       [
         {},
-        { postedUsd: "0.044476235", knownAdditionalUnpostedUsd: "0.030000001" },
+        { postedUsd: "0.014476235", knownAdditionalUnpostedUsd: "0.020000001" },
       ],
       /delayed-posting contingency/,
     ],
     [
       "a correction would reduce already counted charges",
-      [{}, { postedUsd: "0.044476235" }, { postedUsd: "0.034476235" }],
+      [{}, { postedUsd: "0.024476235" }, { postedUsd: "0.014476235" }],
       /changed or missing cost rows/,
     ],
     [
@@ -1072,7 +1288,7 @@ describe("owner-approved snapshot reconciliation", () => {
     await expect(
       runNanoScreen(
         { args, apiKey: "offline-synthetic-key", signal: signal() },
-        { readSnapshotPolicyMerge: () => policyMerge },
+        { readSnapshotPolicyAuthority: () => policyAuthority },
       ),
     ).rejects.toThrow(/test dependencies require an injected transport/);
   });
@@ -1125,7 +1341,7 @@ describe("owner-approved snapshot reconciliation", () => {
         {
           runId: snapshotIds[1],
           initialReconciliationRef: snapshotIds[1],
-          postedUsd: "0.074476236",
+          postedUsd: "0.034476236",
         },
       ],
       approvalOverrides: { initialReconciliationRef: snapshotIds[1] },
@@ -1152,6 +1368,70 @@ describe("owner-approved snapshot reconciliation", () => {
       changed,
       /active policy authorization for the sealed baseline/,
     );
+  });
+
+  it("rejects the superseded baseline even if presented at the new slot", async () => {
+    const screen = snapshotScreen();
+    screen.byId.set(snapshotBaselineRecordId, {
+      ...screen.seal,
+      runId: "9f363467-6df6-4b5e-8eb8-3b7573d416f5",
+      policyVersion: "M6-G-LA01-OWNER-R02",
+    });
+    await expectBlocked(screen, /independently sealed reconciliation baseline/);
+  });
+
+  it("requires a versioned amendment binding on every snapshot and provenance", async () => {
+    await expectBlocked(
+      snapshotScreen({
+        history: [{ policyVersion: "M6-G-LA01-OWNER-R02" }],
+      }),
+      /complete restricted snapshot evidence/,
+    );
+    await expectBlocked(
+      snapshotScreen({
+        buildProvenance: ([first]) => [
+          { ...first, policyAmendmentMergeSha: "c".repeat(40) },
+        ],
+      }),
+      /original Cost export provenance to match/,
+    );
+  });
+
+  it("never reopens a marker consumed under the superseded policy", async () => {
+    const screen = snapshotScreen();
+    const executionId = "624e08ed-93ed-48b0-83fd-69d391a08f01";
+    await screen.storage.write({ runId: executionId, state: "consumed" });
+    screen.storage.write.mockClear();
+    await expect(screen.run()).rejects.toThrow(/already consumed/);
+    expect(screen.storage.write).toHaveBeenCalledExactlyOnceWith(
+      expect.objectContaining({ runId: executionId, state: "consumed" }),
+      expect.anything(),
+      { durable: true },
+    );
+    expect(screen.transport).not.toHaveBeenCalled();
+  });
+
+  it("blocks transport if the overall policy expires after the marker", async () => {
+    vi.setSystemTime(expiryAt - 1);
+    const screen = snapshotScreen();
+    const read = screen.storage.readReconciliation.getMockImplementation();
+    let statusChecks = 0;
+    screen.storage.readReconciliation.mockImplementation(async (ref) => {
+      if (ref === snapshotPolicyStatusRecordId && ++statusChecks === 3)
+        vi.setSystemTime(expiryAt);
+      return read(ref);
+    });
+    await expect(screen.run()).resolves.toMatchObject({
+      exitCode: 1,
+      report: {
+        transportSubmissions: 0,
+        transportDisposition: "not_submitted",
+      },
+    });
+    expect(screen.storage.write.mock.calls[0][0]).toMatchObject({
+      state: "consumed",
+    });
+    expect(screen.transport).not.toHaveBeenCalled();
   });
 
   it.each(["missing", "revoked", "invalid"])(
@@ -1344,6 +1624,12 @@ describe("owner-approved snapshot reconciliation", () => {
       Date.parse(screen.records[0].exportRequestedAt) + 86_400_000,
     );
     await expectBlocked(screen, /snapshot freshness/);
+  });
+
+  it("admits a snapshot at exactly 24 hours of age", async () => {
+    const screen = snapshotScreen();
+    vi.setSystemTime(Date.parse(screen.records[0].exportRequestedAt) + dayMs);
+    await expect(screen.run()).resolves.toMatchObject({ exitCode: 0 });
   });
 
   it("keeps the marker consumed and sends nothing if freshness expires during its durable write", async () => {
