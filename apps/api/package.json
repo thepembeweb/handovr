@@ -16,6 +16,7 @@
     "discovery:quality-manifest": "node --import tsx scripts/discovery-quality-manifest.mjs",
     "discovery:compaction": "node --import tsx scripts/discovery-compaction.mjs",
     "model:release-pilot": "node --import tsx scripts/release-model-pilot.mjs",
+    "model:release-pilot:execute": "node --import tsx scripts/release-model-pilot-execute.mjs",
     "model:readiness": "node --import tsx scripts/model-readiness.mjs",
     "artifacts:evaluate": "node --import tsx tests/artifact-evaluation-cli.ts",
     "studio:provision": "node --env-file-if-exists=../../.env --import tsx src/studio/provision.ts",

@@ -330,6 +330,32 @@ export function qualityRecordStorage({
     }
   }
 
+  async function readVerifiedCostExport(archiveRef, signal, read) {
+    if (!runIdentifier.test(archiveRef))
+      throw new StorageFailure("invalid_run_id");
+    const filename = join(destination, archiveRef + ".cost-export");
+    await verifyDirectory("directory", signal);
+    await pathInfo(filename, false);
+    const handle = await openHandle(filename, "r");
+    try {
+      const before = await verifyFile(filename, handle, signal);
+      if (before.size === 0)
+        throw new StorageFailure("verification_unavailable");
+      const { bytesRead, value } = await read(handle, before.size);
+      const after = await verifyFile(filename, handle, signal);
+      if (
+        bytesRead !== before.size ||
+        after.size !== before.size ||
+        after.mtimeMs !== before.mtimeMs ||
+        after.ctimeMs !== before.ctimeMs
+      )
+        throw new StorageFailure("verification_unavailable");
+      return value;
+    } finally {
+      await handle.close();
+    }
+  }
+
   return {
     async prepare(signal) {
       try {
@@ -349,39 +375,37 @@ export function qualityRecordStorage({
     readApproval: readRecord,
     readReconciliation: readRecord,
     async hashCostExport(archiveRef, signal) {
-      if (!runIdentifier.test(archiveRef))
-        throw new StorageFailure("invalid_run_id");
-      const filename = join(destination, archiveRef + ".cost-export");
-      await verifyDirectory("directory", signal);
-      await pathInfo(filename, false);
-      const handle = await openHandle(filename, "r");
-      try {
-        const before = await verifyFile(filename, handle, signal);
-        if (before.size === 0)
-          throw new StorageFailure("verification_unavailable");
-        const hash = createHash("sha256");
-        let bytesRead = 0;
-        for await (const chunk of handle.createReadStream({
-          start: 0,
-          end: before.size - 1,
-          autoClose: false,
-          signal,
-        })) {
-          hash.update(chunk);
-          bytesRead += chunk.length;
-        }
-        const after = await verifyFile(filename, handle, signal);
-        if (
-          bytesRead !== before.size ||
-          after.size !== before.size ||
-          after.mtimeMs !== before.mtimeMs ||
-          after.ctimeMs !== before.ctimeMs
-        )
-          throw new StorageFailure("verification_unavailable");
-        return hash.digest("hex");
-      } finally {
-        await handle.close();
-      }
+      return readVerifiedCostExport(
+        archiveRef,
+        signal,
+        async (handle, size) => {
+          const hash = createHash("sha256");
+          let bytesRead = 0;
+          for await (const chunk of handle.createReadStream({
+            start: 0,
+            end: size - 1,
+            autoClose: false,
+            signal,
+          })) {
+            hash.update(chunk);
+            bytesRead += chunk.length;
+          }
+          return { bytesRead, value: hash.digest("hex") };
+        },
+      );
+    },
+    async readCostExport(archiveRef, signal) {
+      return readVerifiedCostExport(
+        archiveRef,
+        signal,
+        async (handle, size) => {
+          if (size > 512 * 1024)
+            throw new StorageFailure("verification_unavailable");
+          const value = Buffer.alloc(size);
+          const { bytesRead } = await handle.read(value, 0, size, 0);
+          return { bytesRead, value };
+        },
+      );
     },
     async write(record, signal, { durable = false } = {}) {
       if (typeof record.runId !== "string" || !runIdentifier.test(record.runId))

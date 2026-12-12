@@ -1,0 +1,120 @@
+import { z } from "zod";
+
+const repository = "thepembeweb/handovr";
+const api = "https://api.github.com/repos/" + repository;
+const refs = {
+  discovery: "refs/tags/handovr-release-pilot-v1-discovery",
+  artifact: "refs/tags/handovr-release-pilot-v1-artifact",
+};
+
+export const pilotRulesetUpdatedAt = z.string().datetime({ precision: 0 });
+
+const rulesetSchema = z.object({
+  id: z.number().int().positive().safe(),
+  source: z.literal(repository),
+  source_type: z.literal("Repository"),
+  target: z.literal("tag"),
+  enforcement: z.literal("active"),
+  updated_at: pilotRulesetUpdatedAt,
+  bypass_actors: z.array(z.unknown()).length(0).optional(),
+  conditions: z.object({
+    ref_name: z.object({
+      include: z.array(z.string()),
+      exclude: z.array(z.string()).length(0),
+    }),
+  }),
+  rules: z.array(z.object({ type: z.string() })),
+});
+
+const refSchema = z.object({
+  ref: z.string(),
+  object: z.object({ sha: z.string(), type: z.literal("commit") }),
+});
+
+export function releasePilotAuthority({ token, send }) {
+  if (!token?.trim() || typeof send !== "function")
+    throw new Error(
+      "Pilot requires the shared repository authority credential.",
+    );
+
+  async function request(path, { method, signal, body }) {
+    signal.throwIfAborted();
+    return send(api + path, {
+      method,
+      signal: AbortSignal.any([signal, AbortSignal.timeout(8_000)]),
+      redirect: "error",
+      cache: "no-store",
+      headers: {
+        accept: "application/vnd.github+json",
+        authorization: "Bearer " + token,
+        "content-type": "application/json",
+        "x-github-api-version": "2022-11-28",
+      },
+      ...(body && { body: JSON.stringify(body) }),
+    });
+  }
+
+  async function verifyProtection({ rulesetId, rulesetUpdatedAtUtc }, signal) {
+    if (
+      !Number.isSafeInteger(rulesetId) ||
+      rulesetId <= 0 ||
+      !pilotRulesetUpdatedAt.safeParse(rulesetUpdatedAtUtc).success
+    )
+      throw new Error("Invalid reviewed pilot ruleset revision.");
+
+    const response = await request("/rulesets/" + rulesetId, {
+      method: "GET",
+      signal,
+    });
+    if (response.status !== 200)
+      throw new Error("Pilot tag protection is unavailable.");
+    const parsed = rulesetSchema.safeParse(await response.json());
+    if (
+      !parsed.success ||
+      parsed.data.id !== rulesetId ||
+      parsed.data.updated_at !== rulesetUpdatedAtUtc ||
+      !Object.values(refs).every((name) =>
+        parsed.data.conditions.ref_name.include.includes(name),
+      ) ||
+      !["update", "deletion"].every((type) =>
+        parsed.data.rules.some((rule) => rule.type === type),
+      )
+    )
+      throw new Error(
+        "Pilot tag protection does not match the reviewed revision.",
+      );
+    signal.throwIfAborted();
+  }
+
+  return {
+    verifyProtection,
+    async claim({ workload, sourceSha, protection }, signal) {
+      if (!Object.hasOwn(refs, workload) || !/^[a-f0-9]{40}$/u.test(sourceSha))
+        throw new Error("Invalid shared pilot claim.");
+      const ref = refs[workload];
+      await verifyProtection(protection, signal);
+
+      // GitHub creates a reference only if it is absent. A lookup followed
+      // by an update would let concurrent hosts both enter the model route.
+      const created = await request("/git/refs", {
+        method: "POST",
+        signal,
+        body: { ref, sha: sourceSha },
+      });
+      if (created.status !== 201)
+        throw new Error(
+          "Pilot slot is consumed or its shared claim could not be confirmed.",
+        );
+      const record = refSchema.safeParse(await created.json());
+      if (
+        !record.success ||
+        record.data.ref !== ref ||
+        record.data.object.sha !== sourceSha
+      )
+        throw new Error(
+          "Pilot shared claim did not confirm the approved slot and source.",
+        );
+      signal.throwIfAborted();
+    },
+  };
+}
