@@ -7,20 +7,24 @@ import {
   it,
   vi,
 } from "vitest";
+import { Buffer } from "node:buffer";
 import { artifactFixture, scriptedArtifacts } from "./artifact-evaluation.js";
+import { releasePilotAuthority } from "../scripts/release-model-pilot-authority.mjs";
 import {
   pilotApprovalId,
   pilotAssignment,
   pilotRecordDigest,
   pilotRecords,
 } from "../scripts/release-model-pilot-approval.mjs";
-import { prepareReleaseModelPilot } from "../scripts/release-model-pilot-fixtures.mjs";
+import {
+  pilotSha256,
+  prepareReleaseModelPilot,
+} from "../scripts/release-model-pilot-fixtures.mjs";
 import { runReleasePilotSlot } from "../scripts/release-model-pilot-run.mjs";
 
 const sourceSha = "a".repeat(40);
 const reconciliationRef = "47ac8ea2-f467-47a5-9ed9-305edcc77273";
 const archiveRef = "451b8787-bbdb-4c0f-a80a-424967b20af2";
-const archiveSha256 = "b".repeat(64);
 const scope = { organization: "org-fixture", project: "proj_fixture" };
 const identity = { operator: "operator-fixture", host: "local-fixture" };
 const instant = Date.parse("2026-12-12T03:00:00Z");
@@ -48,7 +52,100 @@ afterEach(() => {
   vi.unstubAllGlobals();
 });
 
-function approvedCase() {
+const repositoryApi = "https://api.github.com/repos/thepembeweb/handovr";
+const refs = [
+  "refs/tags/handovr-release-pilot-v1-discovery",
+  "refs/tags/handovr-release-pilot-v1-artifact",
+];
+
+function sharedAuthority() {
+  const claimed = new Map();
+  const rule = {
+    id: 42,
+    source: "thepembeweb/handovr",
+    source_type: "Repository",
+    target: "tag",
+    enforcement: "active",
+    bypass_actors: [],
+    conditions: { ref_name: { include: refs, exclude: [] } },
+    rules: [{ type: "deletion" }, { type: "update" }],
+  };
+  const send = vi.fn(async (url, request) => {
+    expect(request.redirect).toBe("error");
+    expect(request.headers.authorization).toBe("Bearer synthetic-authority");
+    if (request.method === "GET") {
+      expect(url).toBe(repositoryApi + "/rulesets/42");
+      return globalThis.Response.json(rule);
+    }
+    expect(request.method).toBe("POST");
+    expect(url).toBe(repositoryApi + "/git/refs");
+    const { ref, sha } = JSON.parse(request.body);
+    expect(refs).toContain(ref);
+    expect(sha).toBe(sourceSha);
+    if (claimed.has(ref)) return new globalThis.Response(null, { status: 422 });
+    claimed.set(ref, sha);
+    return globalThis.Response.json(
+      { ref, object: { sha, type: "commit" } },
+      { status: 201 },
+    );
+  });
+  return {
+    claimed,
+    rule,
+    send,
+    authority: releasePilotAuthority({ token: "synthetic-authority", send }),
+  };
+}
+
+function costCsv({
+  project = scope.project,
+  organization = scope.organization,
+  amount = "4.4762350000000000000E-3",
+  omitDay,
+  duplicateDay,
+} = {}) {
+  const header =
+    "start_time,end_time,start_time_iso,end_time_iso,amount_value,amount_currency,line_item,project_id,organization_id";
+  const rows = [header];
+  const start = Date.parse("2026-12-01T00:00:00Z");
+  const dayMs = 86_400_000;
+  for (let day = 0; day < 12; day++) {
+    if (day === omitDay) continue;
+    const from = start + day * dayMs;
+    const to = from + dayMs;
+    const interval = [
+      from / 1000,
+      to / 1000,
+      new Date(from).toISOString().slice(0, 19),
+      new Date(to).toISOString().slice(0, 19),
+    ].join(",");
+    const line =
+      day === 0
+        ? interval +
+          "," +
+          amount +
+          ',usd,"model, input",' +
+          project +
+          "," +
+          organization
+        : day === 1
+          ? interval +
+            ',0E-6176,usd,"model, cached input",' +
+            project +
+            "," +
+            organization
+          : interval + ",,,,,";
+    rows.push(line);
+    if (day === duplicateDay) rows.push(line);
+  }
+  return Buffer.from("\ufeff" + rows.join("\r\n") + "\r\n");
+}
+
+function approvedCase({
+  shared = sharedAuthority(),
+  designation = identity,
+} = {}) {
+  const bytes = costCsv();
   const reconciliation = {
     runId: reconciliationRef,
     assignment: pilotAssignment,
@@ -57,7 +154,7 @@ function approvedCase() {
     reviewRef: "reviewed-test-ledger",
     scope,
     archiveRef,
-    archiveSha256,
+    archiveSha256: pilotSha256(bytes),
     reportingStartUtc: "2026-12-01T00:00:00Z",
     reportingEndExclusiveUtc: "2026-12-13T00:00:00Z",
     observedAtUtc: iso(-600_000),
@@ -79,8 +176,13 @@ function approvedCase() {
     status: "approved",
     ownerApprovalRef: "test-owner-approval",
     executionReviewRef: "test-reviewed-execution",
+    sharedAuthority: {
+      rulesetId: 42,
+      protectionReviewRef: "test-tag-protection",
+      noBypassReviewed: true,
+    },
     exactSource: sourceSha,
-    ...identity,
+    ...designation,
     reviewer: reconciliation.reviewer,
     scope,
     evidenceRetentionApproved: true,
@@ -130,7 +232,7 @@ function approvedCase() {
     prepare: vi.fn(async () => {}),
     readApproval: vi.fn(read),
     readReconciliation: vi.fn(read),
-    hashCostExport: vi.fn(async () => archiveSha256),
+    readCostExport: vi.fn(async () => bytes),
     write: vi.fn(async (record, _, options) => {
       expect(options).toEqual({ durable: true });
       if (entries.has(record.runId)) throw new Error("Already consumed");
@@ -154,9 +256,15 @@ function approvedCase() {
   const run = (workload, signal = new globalThis.AbortController().signal) =>
     runReleasePilotSlot(
       { workload, apiKey: "fixture-secret", signal },
-      { send, records, readCleanSource: () => sourceSha, ...identity },
+      {
+        send,
+        records,
+        authority: shared.authority,
+        readCleanSource: () => sourceSha,
+        ...designation,
+      },
     );
-  return { approval, reconciliation, entries, records, send, run };
+  return { approval, reconciliation, entries, records, send, run, shared };
 }
 
 function fixtureResponse(workload, options = {}) {
@@ -348,6 +456,9 @@ describe("authorized release model pilot with scripted transport", () => {
           evidenceRef: "test-evidence",
           ownerApprovalRef: "another-decision",
           exposureReserveUsd: "0.010000000",
+          confirmedThroughUtc: null,
+          riskCoveredFromUtc: "2026-12-01T00:00:00Z",
+          riskCoveredThroughUtc: iso(-600_000),
         };
         fixture.reconciliation.remainingBeforePilotUsd = "0.177523765";
         fixture.approval.reconciliationSha256 = pilotRecordDigest(
@@ -358,7 +469,9 @@ describe("authorized release model pilot with scripted transport", () => {
     [
       "changed Cost archive",
       (fixture) => {
-        fixture.records.hashCostExport.mockResolvedValue("f".repeat(64));
+        fixture.records.readCostExport.mockResolvedValue(
+          costCsv({ project: "proj_other" }),
+        );
       },
     ],
   ])("blocks %s before consuming a slot or sending", async (_, change) => {
@@ -458,6 +571,226 @@ describe("authorized release model pilot with scripted transport", () => {
     expect(fixture.send).toHaveBeenCalledTimes(2);
     expect(fixture.entries.has(pilotRecords.artifact.evidence)).toBe(false);
   });
+
+  it.each([
+    ["Windows recovery with the local marker lost", identity],
+    [
+      "a reissued approval on a different operator host",
+      { operator: "operator-two", host: "host-two" },
+    ],
+  ])("refuses a second provider call after %s", async (_, designation) => {
+    const shared = sharedAuthority();
+    const first = approvedCase({ shared });
+    await expect(first.run("discovery")).resolves.toMatchObject({
+      outcome: "accepted",
+      requests: 1,
+    });
+    await expect(first.run("artifact")).resolves.toMatchObject({
+      outcome: "accepted",
+      requests: 1,
+    });
+
+    const recovered = approvedCase({ shared, designation });
+    for (const [id, record] of first.entries) {
+      if (
+        [pilotRecords.discovery.report, pilotRecords.artifact.report].includes(
+          id,
+        )
+      ) {
+        recovered.entries.set(id, globalThis.structuredClone(record));
+      }
+    }
+    // Copying the report is optional for discovery. The global tag owns the
+    // slot even when the local marker disappeared during Windows recovery.
+    await expect(recovered.run("discovery")).rejects.toThrow(
+      "Already consumed",
+    );
+    expect(
+      shared.send.mock.calls.filter(([, request]) => request.method === "POST"),
+    ).toHaveLength(3);
+    expect(recovered.send).not.toHaveBeenCalled();
+    const samePlanHost = designation === identity;
+    await expect(recovered.run("artifact")).rejects.toThrow(
+      samePlanHost ? "Already consumed" : "accepted discovery result",
+    );
+    expect(recovered.send).not.toHaveBeenCalled();
+    expect(shared.claimed.size).toBe(2);
+  });
+
+  it("never retries a shared claim whose successful response was lost", async () => {
+    const shared = sharedAuthority();
+    const post = shared.send.getMockImplementation();
+    shared.send.mockImplementation(async (...args) => {
+      const response = await post(...args);
+      if (response.status === 201)
+        throw new Error("uncertain authority response");
+      return response;
+    });
+    const first = approvedCase({ shared });
+    await expect(first.run("discovery")).resolves.toMatchObject({
+      outcome: "stopped",
+      reason: "shared_claim_unconfirmed",
+      requests: 0,
+      retries: 0,
+    });
+    expect(
+      shared.send.mock.calls.filter(([, request]) => request.method === "POST"),
+    ).toHaveLength(1);
+    const next = approvedCase({ shared });
+    await expect(next.run("discovery")).resolves.toMatchObject({
+      outcome: "stopped",
+      requests: 0,
+      retries: 0,
+    });
+    expect(shared.claimed.size).toBe(1);
+    expect(first.send).not.toHaveBeenCalled();
+    expect(next.send).not.toHaveBeenCalled();
+  });
+
+  it.each([
+    [
+      "inactive",
+      (rule) => {
+        rule.enforcement = "disabled";
+      },
+    ],
+    [
+      "deletable",
+      (rule) => {
+        rule.rules = [{ type: "update" }];
+      },
+    ],
+    [
+      "bypassable",
+      (rule) => {
+        rule.bypass_actors = [{ actor_type: "RepositoryRole" }];
+      },
+    ],
+    [
+      "wrong scope",
+      (rule) => {
+        rule.conditions.ref_name.include = ["refs/tags/other"];
+      },
+    ],
+  ])(
+    "blocks an %s shared authority protection before a claim",
+    async (_, change) => {
+      const fixture = approvedCase();
+      change(fixture.shared.rule);
+      await expect(fixture.run("discovery")).resolves.toMatchObject({
+        outcome: "stopped",
+        reason: "shared_claim_unconfirmed",
+        requests: 0,
+        retries: 0,
+      });
+      expect(fixture.shared.send).toHaveBeenCalledOnce();
+      expect(fixture.shared.send.mock.calls[0][1].method).toBe("GET");
+      expect(fixture.send).not.toHaveBeenCalled();
+    },
+  );
+
+  it("honors withdrawal after the shared claim", async () => {
+    const fixture = approvedCase();
+    const post = fixture.shared.send.getMockImplementation();
+    fixture.shared.send.mockImplementation(async (...args) => {
+      const created = await post(...args);
+      if (created.status === 201) fixture.entries.delete(pilotApprovalId);
+      return created;
+    });
+    await expect(fixture.run("discovery")).resolves.toMatchObject({
+      outcome: "stopped",
+      reason: "admission_unavailable",
+      requests: 0,
+      retries: 0,
+    });
+    expect(fixture.shared.claimed.size).toBe(1);
+    expect(fixture.send).not.toHaveBeenCalled();
+  });
+
+  it.each([
+    ["another project", { project: "proj_other" }],
+    ["another organization", { organization: "org-other" }],
+    ["a different posted amount", { amount: "0.244476235" }],
+    ["an amount requiring rounding", { amount: "0.0044762351" }],
+    ["a missing day", { omitDay: 2 }],
+    ["a repeated line item", { duplicateDay: 0 }],
+  ])("rejects a same-digest approved archive with %s", async (_, changes) => {
+    const fixture = approvedCase();
+    const csv = costCsv(changes);
+    fixture.records.readCostExport.mockResolvedValue(csv);
+    fixture.reconciliation.archiveSha256 = pilotSha256(csv);
+    fixture.approval.reconciliationSha256 = pilotRecordDigest(
+      fixture.reconciliation,
+    );
+    await expect(fixture.run("discovery")).rejects.toThrow(
+      "CSV rows do not match",
+    );
+    expect(fixture.shared.send).not.toHaveBeenCalled();
+    expect(fixture.entries.has(pilotRecords.discovery.marker)).toBe(false);
+    expect(fixture.send).not.toHaveBeenCalled();
+  });
+
+  it("rejects an observation outside the final requested UTC export day", async () => {
+    const fixture = approvedCase();
+    fixture.reconciliation.observedAtUtc =
+      fixture.reconciliation.reportingStartUtc;
+    fixture.reconciliation.posting.cutoffUtc =
+      fixture.reconciliation.reportingStartUtc;
+    fixture.approval.reconciliationSha256 = pilotRecordDigest(
+      fixture.reconciliation,
+    );
+    await expect(fixture.run("discovery")).rejects.toThrow("chronology");
+    expect(fixture.shared.send).not.toHaveBeenCalled();
+    expect(fixture.send).not.toHaveBeenCalled();
+  });
+
+  it("requires reconciled posting coverage through the original export observation", async () => {
+    const fixture = approvedCase();
+    fixture.reconciliation.posting.cutoffUtc =
+      fixture.reconciliation.reportingStartUtc;
+    fixture.approval.reconciliationSha256 = pilotRecordDigest(
+      fixture.reconciliation,
+    );
+    await expect(fixture.run("discovery")).rejects.toThrow(
+      "posting reconciliation is inconsistent",
+    );
+    expect(fixture.shared.send).not.toHaveBeenCalled();
+    expect(fixture.send).not.toHaveBeenCalled();
+  });
+
+  it.each([true, false])(
+    "checks explicit risk coverage with complete interval %s",
+    async (complete) => {
+      const fixture = approvedCase();
+      fixture.reconciliation.posting = {
+        mode: "pilot_risk_approved",
+        evidenceRef: "test-unposted-window",
+        ownerApprovalRef: "test-pilot-risk-approval",
+        exposureReserveUsd: "0.010000000",
+        confirmedThroughUtc: null,
+        riskCoveredFromUtc: "2026-12-01T00:00:00Z",
+        riskCoveredThroughUtc: complete ? iso(-600_000) : iso(-601_000),
+      };
+      fixture.reconciliation.remainingBeforePilotUsd = "0.177523765";
+      fixture.approval.postingRiskApprovalRef = "test-pilot-risk-approval";
+      fixture.approval.reconciliationSha256 = pilotRecordDigest(
+        fixture.reconciliation,
+      );
+      if (complete) {
+        await expect(fixture.run("discovery")).resolves.toMatchObject({
+          outcome: "accepted",
+          requests: 1,
+        });
+        expect(fixture.send).toHaveBeenCalledOnce();
+      } else {
+        await expect(fixture.run("discovery")).rejects.toThrow(
+          "entire unresolved posting interval",
+        );
+        expect(fixture.shared.send).not.toHaveBeenCalled();
+        expect(fixture.send).not.toHaveBeenCalled();
+      }
+    },
+  );
 
   it("keeps the attempt consumed after failure to retain evidence", async () => {
     const fixture = approvedCase();

@@ -24,6 +24,7 @@ const ceiling = 250_000_000n;
 const minimumExistingHolds = 57_000_000n;
 const pilotReserve = 51_000_000n;
 const ledgerStart = Date.parse("2026-12-01T00:00:00Z");
+const dayMs = 86_400_000;
 const sha256 = z.string().regex(/^[a-f0-9]{64}$/u);
 const commitSha = z.string().regex(/^[a-f0-9]{40}$/u);
 const reference = z.string().trim().min(1).max(200);
@@ -59,6 +60,13 @@ const approvalSchema = z
     status: z.literal("approved"),
     ownerApprovalRef: reference,
     executionReviewRef: reference,
+    sharedAuthority: z
+      .object({
+        rulesetId: z.number().int().positive().safe(),
+        protectionReviewRef: reference,
+        noBypassReviewed: z.literal(true),
+      })
+      .strict(),
     exactSource: commitSha,
     operator: reference,
     host: reference,
@@ -121,6 +129,9 @@ const reconcileSchema = z
           evidenceRef: reference,
           ownerApprovalRef: reference,
           exposureReserveUsd: usdNano,
+          confirmedThroughUtc: instant.nullable(),
+          riskCoveredFromUtc: instant,
+          riskCoveredThroughUtc: instant,
         })
         .strict(),
     ]),
@@ -189,7 +200,8 @@ export function verifyPilotReconciliation(raw, a) {
     r.reviewer !== a.reviewer ||
     r.reportingStartUtc !== ledgerStart ||
     r.reportingEndExclusiveUtc < r.observedAtUtc ||
-    r.observedAtUtc < r.reportingStartUtc ||
+    r.observedAtUtc <= r.reportingStartUtc ||
+    r.observedAtUtc < r.reportingEndExclusiveUtc - dayMs ||
     r.reviewedAtUtc < r.observedAtUtc ||
     a.approvedAtUtc < r.reviewedAtUtc ||
     r.existingHoldsUsd < minimumExistingHolds ||
@@ -206,18 +218,24 @@ export function verifyPilotReconciliation(raw, a) {
     );
   if (r.posting.mode === "reconciled") {
     if (
-      r.posting.cutoffUtc < r.reportingStartUtc ||
-      r.posting.cutoffUtc > r.observedAtUtc ||
+      r.posting.cutoffUtc !== r.observedAtUtc ||
       a.postingRiskApprovalRef !== undefined
     )
       throw new Error("Pilot posting reconciliation is inconsistent.");
-  } else if (
-    reserve <= 0n ||
-    r.posting.ownerApprovalRef !== a.postingRiskApprovalRef
-  ) {
-    throw new Error(
-      "Unresolved posting exposure requires a separate pilot owner decision.",
-    );
+  } else {
+    const coveredThrough = r.posting.confirmedThroughUtc ?? r.reportingStartUtc;
+    if (
+      reserve <= 0n ||
+      r.posting.ownerApprovalRef !== a.postingRiskApprovalRef ||
+      coveredThrough < r.reportingStartUtc ||
+      coveredThrough > r.observedAtUtc ||
+      r.posting.riskCoveredFromUtc < r.reportingStartUtc ||
+      r.posting.riskCoveredFromUtc > coveredThrough ||
+      r.posting.riskCoveredThroughUtc < r.observedAtUtc
+    )
+      throw new Error(
+        "Pilot owner risk approval must reserve coverage for the entire unresolved posting interval.",
+      );
   }
   return r;
 }

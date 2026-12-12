@@ -181,10 +181,12 @@ describe("protected Cost export archives", () => {
     );
     const archive = join(directory, runId + ".cost-export");
     await expect(storage.hashCostExport(runId)).rejects.toThrow();
+    await expect(storage.readCostExport(runId)).rejects.toThrow();
     await writeFile(archive, bytes, { mode: 0o600, flag: "wx" });
     await expect(storage.hashCostExport(runId)).resolves.toBe(
       createHash("sha256").update(bytes).digest("hex"),
     );
+    await expect(storage.readCostExport(runId)).resolves.toEqual(bytes);
     expect(windows).toHaveBeenCalledWith({
       path: archive,
       operation: "record",

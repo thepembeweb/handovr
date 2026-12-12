@@ -3,6 +3,7 @@ import { hostname, userInfo } from "node:os";
 import { fileURLToPath } from "node:url";
 import { qualityRecordStorage } from "./discovery-quality-storage.mjs";
 import { runReleasePilotSlot } from "./release-model-pilot-run.mjs";
+import { releasePilotAuthority } from "./release-model-pilot-authority.mjs";
 
 const base = "71f515c67637e8f15e34f6c5fb80d18ad911860c";
 
@@ -55,6 +56,10 @@ try {
     },
     {
       send: globalThis.fetch,
+      authority: releasePilotAuthority({
+        token: process.env.HANDOVR_RELEASE_PILOT_GITHUB_TOKEN,
+        send: globalThis.fetch,
+      }),
       records: qualityRecordStorage({ root: operator.homedir }),
       readCleanSource,
       operator: operator.username,

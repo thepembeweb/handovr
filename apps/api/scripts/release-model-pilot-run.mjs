@@ -18,6 +18,7 @@ import {
   verifyPilotReconciliation,
   verifyPilotWindow,
 } from "./release-model-pilot-approval.mjs";
+import { verifyPilotCostCsv } from "./release-model-pilot-csv.mjs";
 import { prepareReleaseModelPilot } from "./release-model-pilot-fixtures.mjs";
 
 const responsesUrl = "https://api.openai.com/v1/responses";
@@ -112,11 +113,15 @@ async function evaluateSubmission(
 
 export async function runReleasePilotSlot(
   { workload, apiKey, signal },
-  { send, records, readCleanSource, operator, host },
+  { send, authority, records, readCleanSource, operator, host },
 ) {
   if (workload !== "discovery" && workload !== "artifact")
     throw new Error("Select a single release pilot slot.");
-  if (typeof send !== "function" || !apiKey?.trim())
+  if (
+    typeof send !== "function" ||
+    typeof authority?.claim !== "function" ||
+    !apiKey?.trim()
+  )
     throw new Error(
       "Pilot requires the designated project credential and transport.",
     );
@@ -152,13 +157,10 @@ export async function runReleasePilotSlot(
     if (pilotRecordDigest(current) !== approvalSha256)
       throw new Error("Pilot owner approval was withdrawn or changed.");
     const reviewed = verifyPilotReconciliation(reconciliation, approval);
-    if (
-      (await records.hashCostExport(reviewed.archiveRef, signal)) !==
-      reviewed.archiveSha256
-    )
-      throw new Error(
-        "Pilot original Cost archive differs from the independent review.",
-      );
+    verifyPilotCostCsv(
+      await records.readCostExport(reviewed.archiveRef, signal),
+      reviewed,
+    );
     // Read authorization again after hashing the archive, immediately before
     // admission. Replacing or withdrawing either record stops the slot.
     const [lastApproval, lastReconciliation] = await Promise.all([
@@ -206,8 +208,8 @@ export async function runReleasePilotSlot(
     profile: slot.profile.id,
     model: slot.profile.modelId,
   };
-  // A fixed exclusive durable record is consumed before any provider entry.
-  // It survives changed approvals, cancellation, errors, and fresh processes.
+  // The local record preserves evidence on the operator host. Only the
+  // shared claim below can authorize a model attempt across recoveries or hosts.
   await records.write(
     {
       runId: ids.marker,
@@ -225,6 +227,17 @@ export async function runReleasePilotSlot(
   let reason = "admission_unavailable";
   let receipt;
   try {
+    await verifyCurrentEvidence();
+    reason = "shared_claim_unconfirmed";
+    await authority.claim(
+      {
+        workload,
+        sourceSha,
+        rulesetId: approval.sharedAuthority.rulesetId,
+      },
+      signal,
+    );
+    reason = "admission_unavailable";
     const reviewed = await verifyCurrentEvidence();
     const deadline = AbortSignal.timeout(slot.deadlineMs);
     const execution = AbortSignal.any([deadline, signal]);
@@ -287,8 +300,8 @@ export async function runReleasePilotSlot(
       outcome = "accepted";
     }, execution);
   } catch {
-    // The marker stays consumed even if no request was sent or no receipt was
-    // available. Never retry, fall back, or clear an unconfirmed attempt.
+    // A confirmed shared claim stays consumed. An uncertain claim also
+    // blocks transport. Do not update, remove, or retry the shared claim.
   }
 
   const report = {
