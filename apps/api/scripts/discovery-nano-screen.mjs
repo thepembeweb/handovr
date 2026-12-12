@@ -37,6 +37,7 @@ import {
   verifyReconciliation,
 } from "./discovery-nano-reconciliation.mjs";
 import {
+  approvedSnapshotPolicyAmendment,
   approvedSnapshotPolicyMerge,
   snapshotApprovalFields,
   snapshotBaselineRecordId,
@@ -128,7 +129,7 @@ function parseApproval(raw, { sourceSha, operator, host }) {
   return a;
 }
 
-function verifyApprovalFinance(a, now, policyMerge) {
+function verifyApprovalFinance(a, now, policyAuthority) {
   if (
     a.pricingVerifiedAt < now - financeFreshnessMs ||
     a.reconciledAt > a.approvedAt ||
@@ -141,7 +142,7 @@ function verifyApprovalFinance(a, now, policyMerge) {
     );
 
   if ("reconciliationMode" in a) {
-    verifySnapshotApproval(a, policyMerge, now);
+    verifySnapshotApproval(a, policyAuthority, now);
     return;
   }
 
@@ -233,12 +234,13 @@ function readCleanNanoSource() {
   return nanoGit(["rev-parse", "HEAD"]).trim();
 }
 
-function readVerifiedSnapshotPolicyMerge(sourceSha) {
-  const merge = approvedSnapshotPolicyMerge;
-  if (!merge) return null;
+function readVerifiedSnapshotPolicyAuthority(sourceSha) {
+  const original = approvedSnapshotPolicyMerge;
+  const amendment = approvedSnapshotPolicyAmendment;
   try {
-    nanoGit(["merge-base", "--is-ancestor", merge.sha, sourceSha]);
-    return merge;
+    nanoGit(["merge-base", "--is-ancestor", original.sha, sourceSha]);
+    nanoGit(["merge-base", "--is-ancestor", amendment.sha, sourceSha]);
+    return { original, amendment };
   } catch {
     return null;
   }
@@ -252,7 +254,7 @@ export async function runNanoScreen(
     prepareFixture = prepareComparisonFixture,
     storage,
     readCleanSource = readCleanNanoSource,
-    readSnapshotPolicyMerge = readVerifiedSnapshotPolicyMerge,
+    readSnapshotPolicyAuthority = readVerifiedSnapshotPolicyAuthority,
   } = {},
 ) {
   if (
@@ -261,7 +263,7 @@ export async function runNanoScreen(
       tokenize !== countLocalTokens ||
       prepareFixture !== prepareComparisonFixture ||
       readCleanSource !== readCleanNanoSource ||
-      readSnapshotPolicyMerge !== readVerifiedSnapshotPolicyMerge)
+      readSnapshotPolicyAuthority !== readVerifiedSnapshotPolicyAuthority)
   )
     throw new Error("Nano test dependencies require an injected transport.");
   if (process.env.CI || process.env.GITHUB_ACTIONS)
@@ -309,8 +311,10 @@ export async function runNanoScreen(
     host: hostname(),
   });
   const usesSnapshot = "reconciliationMode" in approval;
-  const policyMerge = usesSnapshot ? readSnapshotPolicyMerge(sourceSha) : null;
-  verifyApprovalFinance(approval, Date.now(), policyMerge);
+  const policyAuthority = usesSnapshot
+    ? readSnapshotPolicyAuthority(sourceSha)
+    : null;
+  verifyApprovalFinance(approval, Date.now(), policyAuthority);
 
   async function readReconciliation(ref) {
     try {
@@ -383,7 +387,7 @@ export async function runNanoScreen(
 
   function verifyCurrentFinance() {
     const now = Date.now();
-    verifyApprovalFinance(approval, now, policyMerge);
+    verifyApprovalFinance(approval, now, policyAuthority);
     if (snapshotHistory) verifySnapshotWindow(snapshotHistory, now);
   }
 
