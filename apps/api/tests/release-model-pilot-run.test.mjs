@@ -700,6 +700,44 @@ describe("authorized release model pilot with scripted transport", () => {
     },
   );
 
+  it("accepts the same fractional revision in UTC and with a GitHub offset", async () => {
+    const fixture = approvedCase();
+    fixture.approval.sharedAuthority.rulesetUpdatedAtUtc =
+      "2026-12-12T02:55:00.464Z";
+    fixture.approval.sharedAuthority.protectionReviewedAtUtc =
+      "2026-12-12T02:55:01.000Z";
+    fixture.shared.rule.updated_at = "2026-12-12T04:55:00.464000+02:00";
+    delete fixture.shared.rule.bypass_actors;
+
+    await expect(fixture.run("discovery")).resolves.toMatchObject({
+      outcome: "accepted",
+      requests: 1,
+      retries: 0,
+    });
+    expect(
+      fixture.shared.send.mock.calls.map(([, request]) => request.method),
+    ).toEqual(["GET", "POST", "GET"]);
+  });
+
+  it("rejects a different fractional revision in the same second before claiming", async () => {
+    const fixture = approvedCase();
+    fixture.approval.sharedAuthority.rulesetUpdatedAtUtc =
+      "2026-12-12T02:55:00.464Z";
+    fixture.shared.rule.updated_at = "2026-12-12T04:55:00.465+02:00";
+    delete fixture.shared.rule.bypass_actors;
+
+    await expect(fixture.run("discovery")).resolves.toMatchObject({
+      outcome: "stopped",
+      reason: "shared_claim_unconfirmed",
+      requests: 0,
+      retries: 0,
+    });
+    expect(
+      fixture.shared.send.mock.calls.map(([, request]) => request.method),
+    ).toEqual(["GET"]);
+    expect(fixture.send).not.toHaveBeenCalled();
+  });
+
   it("blocks replay when a hidden bypass change could have removed a consumed tag", async () => {
     const shared = sharedAuthority();
     // Metadata-only ruleset access can legitimately omit the bypass list.
@@ -731,13 +769,16 @@ describe("authorized release model pilot with scripted transport", () => {
     expect(recovered.send).not.toHaveBeenCalled();
   });
 
-  it("checks the reviewed revision again after the claim and fences model transport on drift", async () => {
+  it("rejects post-claim revision drift even within the same millisecond", async () => {
     const fixture = approvedCase();
+    fixture.approval.sharedAuthority.rulesetUpdatedAtUtc =
+      "2026-12-12T02:55:00.464000001Z";
+    fixture.shared.rule.updated_at = "2026-12-12T04:55:00.464000001+02:00";
     const respond = fixture.shared.send.getMockImplementation();
     fixture.shared.send.mockImplementation(async (...args) => {
       const response = await respond(...args);
       if (response.status === 201) {
-        fixture.shared.rule.updated_at = iso(-90_000).replace(".000Z", "Z");
+        fixture.shared.rule.updated_at = "2026-12-12T04:55:00.464000002+02:00";
         delete fixture.shared.rule.bypass_actors;
       }
       return response;
@@ -757,6 +798,8 @@ describe("authorized release model pilot with scripted transport", () => {
 
   it("rejects an approval whose no-bypass review occurred during the ruleset revision second", async () => {
     const fixture = approvedCase();
+    fixture.approval.sharedAuthority.rulesetUpdatedAtUtc =
+      "2026-12-12T02:55:00.464Z";
     fixture.approval.sharedAuthority.protectionReviewedAtUtc = new Date(
       Date.parse(reviewedRulesetUpdatedAt) + 999,
     ).toISOString();
