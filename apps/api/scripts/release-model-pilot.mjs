@@ -1,24 +1,14 @@
 import assert from "node:assert/strict";
 import { execFileSync } from "node:child_process";
-import { createHash } from "node:crypto";
 import { readFileSync } from "node:fs";
 import { fileURLToPath } from "node:url";
-import {
-  estimateOpenAiMicroUsd,
-  resolveOpenAiProfile,
-} from "@handovr/contracts";
-import { discoveryPromptVersion } from "@handovr/discovery/runtime";
 import { z } from "zod";
-import { artifactRequestBody } from "../src/discovery/artifact-model-adapter.ts";
-import {
-  artifactPromptVersion,
-  buildArtifactContext,
-} from "../src/discovery/artifact-context.ts";
 import { comparisonFixtureRevision } from "../src/discovery/diagnostic-comparison.ts";
-import { discoveryRequestBody } from "../src/discovery/model-adapter.ts";
 import { releaseModelPilot } from "../src/discovery/release-model-pilot.ts";
-import { artifactFixture } from "../tests/artifact-evaluation.ts";
-import { prepareComparisonFixture } from "./discovery-evaluation.mjs";
+import {
+  pilotWorkloads,
+  prepareReleaseModelPilot,
+} from "./release-model-pilot-fixtures.mjs";
 import { countLocalTokens } from "./discovery-tokenizer.mjs";
 
 const [option, evidencePath, ...extra] = process.argv.slice(2);
@@ -56,46 +46,19 @@ const evidence = evidencePath
       .parse(JSON.parse(readFileSync(evidencePath, "utf8")))
   : null;
 
-const { context: discovery } = await prepareComparisonFixture({
-  prompt: "control",
-  scenario: "complete-process",
-  turn: 1,
-});
-const artifact = buildArtifactContext(artifactFixture("complete-process"));
-assert.ok(artifact.ok, "Expected scoped synthetic artifact context.");
-
-const discoveryBody = discoveryRequestBody(
-  discovery,
-  releaseModelPilot.discovery.profileId,
+const prepared = await prepareReleaseModelPilot();
+const localTokens = countLocalTokens(
+  pilotWorkloads.map((workload) => prepared[workload].body),
 );
-const artifactBody = artifactRequestBody(
-  artifact.value,
-  resolveOpenAiProfile("artifact", releaseModelPilot.artifact.profileId),
-);
-const localTokens = countLocalTokens([discoveryBody, artifactBody]);
-
-const slots = [
-  ["discovery", discoveryBody, discoveryPromptVersion],
-  ["artifact", artifactBody, artifactPromptVersion],
-].map(([workload, body, promptVersion], index) => {
+const slots = pilotWorkloads.map((workload, index) => {
   const slot = releaseModelPilot[workload];
-  const request = JSON.parse(body);
-  const profile = resolveOpenAiProfile(workload, slot.profileId);
-  assert.equal(request.model, profile.modelId);
-  assert.equal(request.service_tier, "default");
-  assert.equal(request.reasoning.effort, "none");
-  assert.equal(request.max_output_tokens, slot.outputTokenLimit);
-  assert.equal(request.store, false);
-  assert.deepEqual(request.tools, []);
-  assert.equal(request.text.format.strict, true);
-  assert.equal(request.stream, undefined);
-  assert.deepEqual(
-    request.prompt_cache_options,
-    workload === "artifact" ? { mode: "explicit" } : undefined,
-  );
-  assert.equal(body.includes("prompt_cache_breakpoint"), false);
-
-  const requestSha256 = createHash("sha256").update(body).digest("hex");
+  const {
+    body,
+    profile,
+    promptVersion,
+    requestSha256,
+    standardMaximumMicroUsd,
+  } = prepared[workload];
   const supplied = evidence?.[workload];
   if (supplied) {
     assert.equal(
@@ -108,12 +71,6 @@ const slots = [
       "Input count exceeds the pilot ceiling.",
     );
   }
-  const standardMaximumMicroUsd = estimateOpenAiMicroUsd(
-    profile.modelId,
-    slot.inputTokenLimit,
-    slot.outputTokenLimit,
-  );
-  assert.ok(standardMaximumMicroUsd <= slot.reserveMicroUsd);
   return {
     workload,
     ...slot,
@@ -128,10 +85,6 @@ const slots = [
     retries: 0,
   };
 });
-assert.equal(
-  slots.reduce((sum, slot) => sum + slot.reserveMicroUsd, 0),
-  releaseModelPilot.maximumMicroUsd,
-);
 console.log(
   JSON.stringify(
     {
