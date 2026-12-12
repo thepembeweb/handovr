@@ -2,7 +2,7 @@
 
 ## Executive summary
 
-**Terms confirmed by the owner.** The owner approved snapshot-based reconciliation for the proposed one-request GPT-5.4 Nano discovery screen, confirmed both existing holds and accepted residual reporting risk. The approved USD 0.010000000 daily limit and seven-day window yield a USD 0.070000000 exposure reserve. The independent 24-hour snapshot freshness rule applies through final admission. The policy is effective at the verified merge timestamp of PR #33 and expires seven 24-hour UTC days later. Until the merge and separately reviewed implementation, the accepted strict verifier still requires a provider-confirmed cutoff.
+**Current owner-approved terms.** The owner approved snapshot-based reconciliation for the proposed one-request GPT-5.4 Nano discovery screen, confirmed both existing holds and accepted residual reporting risk. The fixed daily exposure limit remains USD 0.010000000; the current approved exposure window is **three days**, yielding a **USD 0.030000000** delayed-posting reserve. This 12 December 2026 owner amendment supersedes only the original seven-day exposure-window decision recorded with PR #33. The independent 24-hour snapshot freshness rule and all other safeguards remain unchanged. The policy validity window remains the original 168 hours from the verified PR #33 merge; this amendment does not restart or extend it. Until the separately reviewed runtime implementation is merged, no snapshot-policy screening admission is enabled. Provider posting-cutoff research remains stopped at the owner’s direction.
 
 ### Accepted baseline and current gate
 
@@ -77,7 +77,7 @@ Keep a mapping of identified charges to their existing holds. Keep known held it
 
 ### Exact illustrative scenarios
 
-The historical baseline before delayed exposure is `250000000n - 4476235n - 57000000n = 188523765n` nanodollars. Subtracting `6000000n` for screening alone gives `182523765n`. USD 0.010000000 per day is the approved policy amount. The comparison retains the alternatives from the decision packet and checks their affordability on the historical ledger. The owner selected seven days as an internal risk horizon.
+The historical baseline before delayed exposure is `250000000n - 4476235n - 57000000n = 188523765n` nanodollars. Subtracting `6000000n` for screening alone gives `182523765n`. USD 0.010000000 per day remains the approved policy amount. The comparison retains the one-, three- and seven-day alternatives. The original seven-day decision from PR #33 was superseded by the owner’s 12 December 2026 amendment; **three days is the current approved internal exposure horizon**, producing a USD 0.030000000 reserve.
 
 | Days | Daily exposure (USD) | Exposure reserve (USD) | Available before cap (USD) | Remaining after USD 0.006000000 cap (USD) | Cap fits |
 | ---: | -------------------: | ---------------------: | -------------------------: | ----------------------------------------: | -------- |
@@ -85,7 +85,7 @@ The historical baseline before delayed exposure is `250000000n - 4476235n - 5700
 |    3 |          0.010000000 |            0.030000000 |                0.158523765 |                               0.152523765 | Yes      |
 |    7 |          0.010000000 |            0.070000000 |                0.118523765 |                               0.112523765 | Yes      |
 
-Each row multiplies `10000000n` by the day count, then subtracts that reserve and `6000000n` from `188523765n`. The approved seven days leave USD 0.112523765 after the cap on the historical ledger. The ledger can change. Recheck affordability and all admission conditions using fresh evidence.
+Each row multiplies `10000000n` by the day count, then subtracts that reserve and `6000000n` from `188523765n`. The currently approved three-day window leaves **USD 0.152523765** after the cap on this historical ledger. The seven-day row is retained only to document the superseded PR #33 decision. The ledger can change. Recheck affordability and all admission conditions using a fresh snapshot within the unchanged 24-hour freshness limit.
 
 | Boundary example (one day)                                        | Exposure reserve (USD) | Available before cap (USD) | Remaining after cap (USD) | Financial result         |
 | ----------------------------------------------------------------- | ---------------------: | -------------------------: | ------------------------: | ------------------------ |
@@ -125,6 +125,47 @@ The release owner confirmed the following terms in writing on 11 December 2026 S
 | F · Screening execution   | Deferred until after implementation. Require independent review, fresh preflight and separate written authorization for the exact source, model, envelope, operator, host, observer, restricted retention, price evidence, observation window and one-request USD 0.006000000 limit. |
 
 This review records the confirmed terms and authorizes preparation of a separate draft implementation for review. Stage B, the approval deposit, the execution marker, paid inference, model promotion and releases of existing reserves require their own applicable authority. [Owner decision register](../release/owner-decision-register.md) · [Release readiness R20 and R28](../release/release-readiness-register.md)
+
+
+## Superseding owner amendment — 12 December 2026 (SAST)
+
+The owner confirmed in writing on 12 December 2026 that the original seven-day exposure-window decision recorded in PR #33 is superseded. This amendment changes **only Decision C and the derived delayed-posting exposure reserve**. It does not withdraw or broaden the approved snapshot-based reconciliation method.
+
+| Decision | Current owner-approved term | Effect |
+| --- | --- | --- |
+| A · Reconciliation policy | Snapshot-based reconciliation with a separate delayed-posting exposure reserve | Unchanged from PR #33 |
+| B · Daily exposure | USD 0.010000000 per day | Unchanged from PR #33 |
+| C · Exposure window | **3 days (72 hours)** | Supersedes the original 7-day term |
+| Derived exposure reserve | **USD 0.030000000** | Replaces the original USD 0.070000000 reserve |
+| D · Existing holds | OpenAI USD 0.057000000 and Twilio USD 0.464000000 remain separately protected | Unchanged |
+| E · Residual risk | Accepted; charges may arrive after the selected horizon or exceed the reserve and acceptance ceiling | Unchanged |
+| Snapshot freshness | At most 24 hours through final admission | Unchanged |
+| Policy validity | Original PR #33 validity: effective at its verified merge and expires 168 hours later, exclusive | Unchanged; this amendment does not restart or extend the validity period |
+| F · Screening execution | Requires separate written authorization after runtime implementation, independent review and fresh preflight | Unchanged; no inference authorized |
+
+### Current historical arithmetic
+
+Using the recorded historical MTD snapshot only:
+
+```text
+acceptance ceiling                 0.250000000
+visible MTD expenditure           -0.004476235
+existing protected OpenAI hold    -0.057000000
+three-day delayed-posting reserve -0.030000000
+proposed screening cap            -0.006000000
+                                  ------------
+provisional remaining              0.152523765
+```
+
+All amounts use canonical nine-decimal USD strings and exact BigInt nanodollar arithmetic. This is a historical illustration, not a fresh financial reconciliation, current budget certification or execution authorization.
+
+### Implementation and execution boundary
+
+The owner authorizes preparation of a separate, draft runtime implementation for independent review using the amended three-day parameter. The implementation must preserve the strict provider-cutoff mode as a distinct option, enforce the 24-hour snapshot freshness rule, preserve both existing holds, use the three-day reserve, and fail closed on stale, mismatched, excessive or unreconciled exposure. It must not claim provider posting completeness.
+
+This amendment does not authorize an approval deposit, execution marker, Nano inference, retries, fallback, artifact synthesis, live calls, provider deployment, model promotion, reserve release or publication. The proposed one-request Nano screen remains subject to a later, separate written execution authorization.
+
+The original PR #33 approval remains in the history as the superseded decision record. This amendment is the current owner direction for Decision C. [Original policy PR #33](https://github.com/thepembeweb/handovr/pull/33) · [Superseding owner instruction](../release/owner-decision-register.md#m6-g-la01-owner-r02-owner-amendment-12-december-2026-sast)
 
 ## Proposed future contract
 
