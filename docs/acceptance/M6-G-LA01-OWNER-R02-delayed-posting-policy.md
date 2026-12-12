@@ -126,22 +126,21 @@ The release owner confirmed the following terms in writing on 11 December 2026 S
 
 This review records the confirmed terms and authorizes preparation of a separate draft implementation for review. Stage B, the approval deposit, the execution marker, paid inference, model promotion and releases of existing reserves require their own applicable authority. [Owner decision register](../release/owner-decision-register.md) · [Release readiness R20 and R28](../release/release-readiness-register.md)
 
-
 ## Superseding owner amendment — 12 December 2026 (SAST)
 
 The owner confirmed in writing on 12 December 2026 that the original seven-day exposure-window decision recorded in PR #33 is superseded. This amendment changes **only Decision C and the derived delayed-posting exposure reserve**. It does not withdraw or broaden the approved snapshot-based reconciliation method.
 
-| Decision | Current owner-approved term | Effect |
-| --- | --- | --- |
-| A · Reconciliation policy | Snapshot-based reconciliation with a separate delayed-posting exposure reserve | Unchanged from PR #33 |
-| B · Daily exposure | USD 0.010000000 per day | Unchanged from PR #33 |
-| C · Exposure window | **3 days (72 hours)** | Supersedes the original 7-day term |
-| Derived exposure reserve | **USD 0.030000000** | Replaces the original USD 0.070000000 reserve |
-| D · Existing holds | OpenAI USD 0.057000000 and Twilio USD 0.464000000 remain separately protected | Unchanged |
-| E · Residual risk | Accepted; charges may arrive after the selected horizon or exceed the reserve and acceptance ceiling | Unchanged |
-| Snapshot freshness | At most 24 hours through final admission | Unchanged |
-| Policy validity | Original PR #33 validity: effective at its verified merge and expires 168 hours later, exclusive | Unchanged; this amendment does not restart or extend the validity period |
-| F · Screening execution | Requires separate written authorization after runtime implementation, independent review and fresh preflight | Unchanged; no inference authorized |
+| Decision                  | Current owner-approved term                                                                                  | Effect                                                                   |
+| ------------------------- | ------------------------------------------------------------------------------------------------------------ | ------------------------------------------------------------------------ |
+| A · Reconciliation policy | Snapshot-based reconciliation with a separate delayed-posting exposure reserve                               | Unchanged from PR #33                                                    |
+| B · Daily exposure        | USD 0.010000000 per day                                                                                      | Unchanged from PR #33                                                    |
+| C · Exposure window       | **3 days (72 hours)**                                                                                        | Supersedes the original 7-day term                                       |
+| Derived exposure reserve  | **USD 0.030000000**                                                                                          | Replaces the original USD 0.070000000 reserve                            |
+| D · Existing holds        | OpenAI USD 0.057000000 and Twilio USD 0.464000000 remain separately protected                                | Unchanged                                                                |
+| E · Residual risk         | Accepted; charges may arrive after the selected horizon or exceed the reserve and acceptance ceiling         | Unchanged                                                                |
+| Snapshot freshness        | At most 24 hours through final admission                                                                     | Unchanged                                                                |
+| Policy validity           | Original PR #33 validity: effective at its verified merge and expires 168 hours later, exclusive             | Unchanged; this amendment does not restart or extend the validity period |
+| F · Screening execution   | Requires separate written authorization after runtime implementation, independent review and fresh preflight | Unchanged; no inference authorized                                       |
 
 ### Current historical arithmetic
 

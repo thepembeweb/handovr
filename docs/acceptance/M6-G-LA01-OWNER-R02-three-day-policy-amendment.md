@@ -11,18 +11,18 @@ The owner accepted the recommendation to supersede the seven-day exposure window
 
 ## 2. Confirmed terms
 
-| Decision | Current approved term | Disposition |
-| --- | --- | --- |
-| Reconciliation method | Snapshot-based reconciliation with a separate delayed-posting exposure reserve | Retained |
-| Daily unposted-exposure limit | USD 0.010000000 | Retained |
-| Exposure window | **3 days** | Supersedes original 7 days |
-| Delayed-posting exposure reserve | **USD 0.030000000** | Replaces original USD 0.070000000 |
-| Existing OpenAI reserve | USD 0.057000000 | Preserve separately; no release or reallocation |
-| Existing Twilio reserve | USD 0.464000000 | Preserve separately; no release or reallocation |
-| Snapshot freshness | Maximum 24 hours through final admission | Unchanged |
-| Residual reporting risk | Accepted; charges may arrive after the window or exceed the reserve and acceptance ceiling | Unchanged |
-| Policy validity | Original PR #33 effective/expiry window, 168 hours from its verified merge | Unchanged; amendment does not restart or extend it |
-| Screening execution | Separate written authorization after implementation, independent review and fresh preflight | Not authorized by this amendment |
+| Decision                         | Current approved term                                                                       | Disposition                                        |
+| -------------------------------- | ------------------------------------------------------------------------------------------- | -------------------------------------------------- |
+| Reconciliation method            | Snapshot-based reconciliation with a separate delayed-posting exposure reserve              | Retained                                           |
+| Daily unposted-exposure limit    | USD 0.010000000                                                                             | Retained                                           |
+| Exposure window                  | **3 days**                                                                                  | Supersedes original 7 days                         |
+| Delayed-posting exposure reserve | **USD 0.030000000**                                                                         | Replaces original USD 0.070000000                  |
+| Existing OpenAI reserve          | USD 0.057000000                                                                             | Preserve separately; no release or reallocation    |
+| Existing Twilio reserve          | USD 0.464000000                                                                             | Preserve separately; no release or reallocation    |
+| Snapshot freshness               | Maximum 24 hours through final admission                                                    | Unchanged                                          |
+| Residual reporting risk          | Accepted; charges may arrive after the window or exceed the reserve and acceptance ceiling  | Unchanged                                          |
+| Policy validity                  | Original PR #33 effective/expiry window, 168 hours from its verified merge                  | Unchanged; amendment does not restart or extend it |
+| Screening execution              | Separate written authorization after implementation, independent review and fresh preflight | Not authorized by this amendment                   |
 
 This amendment changes only the exposure-window parameter and its derived reserve. It does not change the daily allowance, reconciliation mode, snapshot freshness, existing holds, residual-risk acknowledgement, policy validity or execution gates.
 
@@ -30,14 +30,14 @@ This amendment changes only the exposure-window parameter and its derived reserv
 
 Using the latest recorded historical MTD snapshot, not a fresh authorization:
 
-| Component | USD |
-| --- | ---: |
-| Acceptance ceiling | 0.250000000 |
-| Visible MTD expenditure | 0.004476235 |
-| Existing protected OpenAI reserve | 0.057000000 |
-| Three-day exposure reserve | 0.030000000 |
-| Proposed screening cap | 0.006000000 |
-| **Provisional remaining** | **0.152523765** |
+| Component                         |             USD |
+| --------------------------------- | --------------: |
+| Acceptance ceiling                |     0.250000000 |
+| Visible MTD expenditure           |     0.004476235 |
+| Existing protected OpenAI reserve |     0.057000000 |
+| Three-day exposure reserve        |     0.030000000 |
+| Proposed screening cap            |     0.006000000 |
+| **Provisional remaining**         | **0.152523765** |
 
 Exact nanodollar arithmetic:
 
