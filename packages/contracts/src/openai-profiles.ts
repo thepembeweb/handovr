@@ -1,10 +1,12 @@
 import { z } from "zod";
 
 export const legacyOpenAiModel = "gpt-4.1-mini-2025-04-14";
+export const miniOpenAiModel = "gpt-5.4-mini-2026-03-17";
 export const nanoOpenAiModel = "gpt-5.4-nano-2026-03-17";
 export const openAiModelIdSchema = z.enum([
   legacyOpenAiModel,
   "gpt-6-luna",
+  miniOpenAiModel,
   nanoOpenAiModel,
 ]);
 
@@ -126,6 +128,28 @@ const openAiModels = {
       standardInputUpTo: 272_000,
     },
   }),
+  [miniOpenAiModel]: modelSchema.parse({
+    modelId: miniOpenAiModel,
+    provider: "openai",
+    snapshot: miniOpenAiModel,
+    responsesApi: true,
+    strictStructuredOutputs: true,
+    streaming: true,
+    contextTokens: 400_000,
+    outputTokens: 128_000,
+    reasoning: {
+      efforts: ["none", "low", "medium", "high", "xhigh"],
+      default: "none",
+    },
+    lifecycle: { status: "active", verifiedOn: "2026-12-12" },
+    pricing: {
+      currency: "USD",
+      verifiedOn: "2026-12-12",
+      uncachedInputPerMillion: 0.75,
+      cachedInputPerMillion: 0.075,
+      outputPerMillion: 4.5,
+    },
+  }),
   [nanoOpenAiModel]: modelSchema.parse({
     modelId: nanoOpenAiModel,
     provider: "openai",
@@ -158,10 +182,12 @@ export const legacyDiscoveryProfile = "openai-4.1-mini-discovery-v1";
 export const legacyArtifactProfile = "openai-4.1-mini-artifact-v1";
 export const lunaDiscoveryProfile = "openai-6-luna-discovery-v1";
 export const lunaArtifactProfile = "openai-6-luna-artifact-v1";
+export const miniDiscoveryProfile = "openai-5.4-mini-discovery-v1";
 export const nanoDiscoveryProfile = "openai-5.4-nano-discovery-v1";
 export const discoveryModelProfileIdSchema = z.enum([
   legacyDiscoveryProfile,
   lunaDiscoveryProfile,
+  miniDiscoveryProfile,
   nanoDiscoveryProfile,
 ]);
 export const artifactModelProfileIdSchema = z.enum([
@@ -202,6 +228,12 @@ const profileDefinitions = {
   [lunaArtifactProfile]: {
     workload: "artifact",
     modelId: "gpt-6-luna",
+    acceptance: "evaluation_only",
+    reasoningEffort: "none",
+  },
+  [miniDiscoveryProfile]: {
+    workload: "discovery",
+    modelId: miniOpenAiModel,
     acceptance: "evaluation_only",
     reasoningEffort: "none",
   },

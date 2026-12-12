@@ -10,6 +10,7 @@ import {
   openAiProfileRequestOptions,
   openAiStructuredEnvelope,
   readOpenAiResponseAccounting,
+  resolveOpenAiTransport,
 } from "./openai-responses.js";
 import {
   artifactInstructions,
@@ -91,6 +92,30 @@ async function readBoundedResponse(response: Response): Promise<unknown> {
   }
 }
 
+export function artifactRequestBody(
+  context: Parameters<ArtifactGenerationModel["generate"]>[0],
+  profile: ReturnType<typeof resolveOpenAiProfile>,
+  outputCeiling: number = artifactLimits.outputTokens,
+) {
+  return JSON.stringify({
+    model: profile.modelId,
+    store: false,
+    tools: [],
+    instructions: artifactInstructions,
+    input: [{ role: "user", content: context.json }],
+    max_output_tokens: outputCeiling,
+    ...openAiProfileRequestOptions(profile),
+    text: {
+      format: {
+        type: "json_schema",
+        name: "knowledge_artifacts",
+        strict: true,
+        schema: wireSchema,
+      },
+    },
+  });
+}
+
 export function openAiArtifactModel(
   settings: {
     apiKey: string;
@@ -98,12 +123,13 @@ export function openAiArtifactModel(
     timeoutMs?: number | undefined;
     outputTokens?: number | undefined;
   },
-  transport: typeof fetch = fetch,
+  transport?: typeof fetch,
 ): ArtifactGenerationModel {
   const profile = resolveOpenAiProfile(
     "artifact",
     settings.profile === undefined ? legacyArtifactProfile : settings.profile,
   );
+  const send = resolveOpenAiTransport(profile.id, transport);
   const outputCeiling = settings.outputTokens ?? artifactLimits.outputTokens;
   return {
     modelId: profile.modelId,
@@ -121,35 +147,16 @@ export function openAiArtifactModel(
       if (signal.aborted) return aborted();
       let confirmed = false;
       try {
-        const response = await transport(
-          "https://api.openai.com/v1/responses",
-          {
-            method: "POST",
-            redirect: "error",
-            signal,
-            headers: {
-              authorization: "Bearer " + settings.apiKey,
-              "content-type": "application/json",
-            },
-            body: JSON.stringify({
-              model: profile.modelId,
-              store: false,
-              tools: [],
-              instructions: artifactInstructions,
-              input: [{ role: "user", content: context.json }],
-              max_output_tokens: outputCeiling,
-              ...openAiProfileRequestOptions(profile),
-              text: {
-                format: {
-                  type: "json_schema",
-                  name: "knowledge_artifacts",
-                  strict: true,
-                  schema: wireSchema,
-                },
-              },
-            }),
+        const response = await send("https://api.openai.com/v1/responses", {
+          method: "POST",
+          redirect: "error",
+          signal,
+          headers: {
+            authorization: "Bearer " + settings.apiKey,
+            "content-type": "application/json",
           },
-        );
+          body: artifactRequestBody(context, profile, outputCeiling),
+        });
         if (signal.aborted) return aborted();
         if (!response.ok) {
           void response.body?.cancel().catch(() => undefined);

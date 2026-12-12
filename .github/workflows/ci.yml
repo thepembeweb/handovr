@@ -60,6 +60,7 @@ jobs:
           pnpm --filter @handovr/api discovery:envelope --profile openai-6-luna-discovery-v1 --stream --prompt control --scenario expense-approval --turn 1
       - run: pnpm --filter @handovr/api discovery:compaction
       - run: pnpm --filter @handovr/api discovery:quality-manifest
+      - run: pnpm --filter @handovr/api model:release-pilot
       - run: pnpm --silent artifacts:evaluate
       - run: pnpm build
       - name: Package Studio after refreshing compiler metadata
@@ -68,7 +69,8 @@ jobs:
           test -f apps/web/dist/tsconfig.tsbuildinfo
           pnpm --filter @handovr/api voice:vercel
       - run: pnpm --filter @handovr/api voice:vercel --voice-only
-      - run: node apps/api/scripts/smoke-vercel.mjs --voice-only
+      - name: Verify packaged startup and offline pilot rejection
+        run: node apps/api/scripts/smoke-vercel.mjs --voice-only
       - name: Exercise packaged durable discovery and generation
         env:
           M3_PACKAGED_DATABASE_URL: postgresql://postgres@127.0.0.1:${{ job.services.postgres.ports[5432] }}/handovr_m1_m3_packaged
@@ -77,11 +79,3 @@ jobs:
           docker exec ${{ job.services.postgres.id }} createdb -U postgres handovr_m1_m3_packaged
           pnpm --filter @handovr/api voice:operator migrate
           pnpm --filter @handovr/api exec node --import tsx scripts/smoke-vercel.mjs --voice-only
-      - name: Exercise packaged replacement profiles with scripted transport
-        env:
-          M3_PACKAGED_DATABASE_URL: postgresql://postgres@127.0.0.1:${{ job.services.postgres.ports[5432] }}/handovr_m1_m3_candidate
-          DATABASE_URL_UNPOOLED: postgresql://postgres@127.0.0.1:${{ job.services.postgres.ports[5432] }}/handovr_m1_m3_candidate
-        run: |
-          docker exec ${{ job.services.postgres.id }} createdb -U postgres handovr_m1_m3_candidate
-          pnpm --filter @handovr/api voice:operator migrate
-          pnpm --filter @handovr/api exec node --import tsx scripts/smoke-vercel.mjs --voice-only --candidate

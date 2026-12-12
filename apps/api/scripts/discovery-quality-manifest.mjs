@@ -3,6 +3,7 @@ import { createHash } from "node:crypto";
 import {
   legacyDiscoveryProfile,
   lunaDiscoveryProfile,
+  miniDiscoveryProfile,
   nanoDiscoveryProfile,
   resolveOpenAiProfile,
 } from "@handovr/contracts";
@@ -46,6 +47,7 @@ const samples = [
 const profiles = [
   legacyDiscoveryProfile,
   lunaDiscoveryProfile,
+  miniDiscoveryProfile,
   nanoDiscoveryProfile,
 ].map((id) => resolveOpenAiProfile("discovery", id));
 
@@ -115,6 +117,9 @@ for (const [{ gold, revision }, id, turn, control] of samples) {
         profile: profile.id,
         model: request.model,
         reasoning: request.reasoning ?? null,
+        ...(request.service_tier === undefined
+          ? {}
+          : { serviceTier: request.service_tier }),
         outputTokenLimit: request.max_output_tokens,
         bytes: Buffer.byteLength(body),
         sha256: createHash("sha256").update(body).digest("hex"),

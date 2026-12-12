@@ -2,11 +2,30 @@ import {
   estimateOpenAiMicroUsd,
   legacyOpenAiModel,
   openAiModelIdSchema,
+  type OpenAiProfileId,
   type OpenAiResponseAccounting,
   type resolveOpenAiProfile,
 } from "@handovr/contracts";
 import type { DiscoveryUsage } from "@handovr/discovery/runtime";
 import { z } from "zod";
+
+import {
+  releaseModelPilot,
+  releaseModelPilotSlot,
+} from "./release-model-pilot.js";
+
+export function resolveOpenAiTransport(
+  profileId: OpenAiProfileId,
+  transport: typeof fetch | undefined,
+): typeof fetch {
+  if (
+    releaseModelPilotSlot(profileId) &&
+    (transport === undefined || transport === globalThis.fetch)
+  ) {
+    throw new Error("OpenAI profile " + profileId + " is offline-only");
+  }
+  return transport ?? globalThis.fetch;
+}
 
 type Profile = ReturnType<typeof resolveOpenAiProfile>;
 const count = z.number().int().nonnegative().safe();
@@ -27,7 +46,7 @@ const usageSchema = z.object({
     .optional(),
   output_tokens_details: z.object({ reasoning_tokens: count }).optional(),
 });
-// This screen requires a complete, understood receipt before attributing spend.
+// Restricted evaluations require a complete, understood receipt before attributing spend.
 const screeningUsageSchema = usageSchema
   .extend({
     input_tokens_details: usageSchema.shape.input_tokens_details
@@ -248,31 +267,40 @@ export function readOpenAiResponseAccounting(
         : modelIdentifier.safeParse(rawModel).success
           ? "mismatch"
           : "invalid";
+  const pilotSlot = releaseModelPilotSlot(profile.id);
+  const cacheFreeArtifact = pilotSlot === releaseModelPilot.artifact;
   const receipt = readUsage(
     fields?.usage,
     profile,
-    outputCeiling,
-    requireCompleteReceipt,
+    Math.min(outputCeiling, pilotSlot?.outputTokenLimit ?? outputCeiling),
+    requireCompleteReceipt || pilotSlot !== undefined,
   );
   let usage: DiscoveryUsage | undefined =
     receipt.state === "valid" ? receipt.counts : undefined;
   const rawTier = fields?.service_tier;
-  const standardTier = rawTier == null || rawTier === "default";
+  const standardTier =
+    rawTier === "default" || (pilotSlot === undefined && rawTier == null);
   const pricedReceipt = receipt.state === "valid" ? receipt : undefined;
   const hasCacheWrites = (pricedReceipt?.cacheWrites ?? 0) > 0;
   const missingCacheWriteEvidence =
-    requireCompleteReceipt &&
+    (requireCompleteReceipt || cacheFreeArtifact) &&
     pricedReceipt !== undefined &&
     pricedReceipt.cacheWrites === undefined;
+  const unexpectedCacheRead =
+    cacheFreeArtifact && (pricedReceipt?.counts.cachedInputTokens ?? 0) > 0;
   const inPricingRange =
     pricedReceipt !== undefined &&
     pricedReceipt.counts.inputTokens <=
-      (profile.model.pricing.standardInputUpTo ?? Infinity);
+      Math.min(
+        profile.model.pricing.standardInputUpTo ?? Infinity,
+        pilotSlot?.inputTokenLimit ?? Infinity,
+      );
   const pricingAttribution =
     modelIdentity === "exact_match" &&
     standardTier &&
     !hasCacheWrites &&
     !missingCacheWriteEvidence &&
+    !unexpectedCacheRead &&
     inPricingRange
       ? "profile_rates"
       : "unresolved";
@@ -354,7 +382,10 @@ export function readOpenAiResponseAccounting(
     accounting,
     usage,
     providerCompleted: fields?.status === "completed",
-    acceptsMetadata: compatible && receipt.state !== "invalid",
+    acceptsMetadata:
+      compatible &&
+      receipt.state !== "invalid" &&
+      (pilotSlot === undefined || pricingAttribution === "profile_rates"),
   };
 }
 
@@ -391,7 +422,14 @@ export function openAiStructuredEnvelope(maxTextLength: number) {
 }
 
 export function openAiProfileRequestOptions(profile: Profile) {
-  return profile.reasoningEffort === undefined
-    ? {}
-    : { reasoning: { effort: profile.reasoningEffort } };
+  const pilotSlot = releaseModelPilotSlot(profile.id);
+  return {
+    ...(profile.reasoningEffort === undefined
+      ? {}
+      : { reasoning: { effort: profile.reasoningEffort } }),
+    ...(pilotSlot === undefined ? {} : { service_tier: "default" as const }),
+    ...(pilotSlot === releaseModelPilot.artifact
+      ? { prompt_cache_options: { mode: "explicit" as const } }
+      : {}),
+  };
 }

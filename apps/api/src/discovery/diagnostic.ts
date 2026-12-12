@@ -37,6 +37,7 @@ import {
   streamStageSchema,
 } from "./diagnostic-stream.js";
 import { discoveryRequestBody, openAiDiscoveryModel } from "./model-adapter.js";
+import { releaseModelPilot } from "./release-model-pilot.js";
 import {
   openAiPricingEvidenceSchema,
   type OpenAiPricingObserver,
@@ -51,7 +52,10 @@ function diagnosticCostPlan(
   profile: ReturnType<typeof resolveOpenAiProfile>,
   observationMode: ObservationMode,
 ) {
-  const inputTokenAllowance = 10_000;
+  const pilot = profile.id === releaseModelPilot.discovery.profileId;
+  const inputTokenAllowance = pilot
+    ? releaseModelPilot.discovery.inputTokenLimit
+    : 10_000;
   const cacheWriteSurcharge =
     observationMode === "streaming"
       ? inputTokenAllowance *
@@ -67,9 +71,11 @@ function diagnosticCostPlan(
     reserveUsd:
       profile.id === nanoDiscoveryProfile
         ? 0.006
-        : profile.acceptance === "legacy"
-          ? 0.008
-          : 0.003,
+        : pilot
+          ? releaseModelPilot.discovery.reserveMicroUsd / 1_000_000
+          : profile.acceptance === "legacy"
+            ? 0.008
+            : 0.003,
     estimatedMaximumUsd: (estimatedMicroUsd + cacheWriteSurcharge) / 1_000_000,
     inputTokenAllowance,
     cachedInputAssumption: 0,

@@ -9,7 +9,8 @@
       "m6-g-nano-discovery-candidate": false,
       "m6-g-la01-nano-discovery-screen": false,
       "m6-g-la01-owner-r02-delayed-posting-policy": false,
-      "codex/m6-g-la01-r02-delayed-posting-implementation": false
+      "codex/m6-g-la01-r02-delayed-posting-implementation": false,
+      "codex/m6-release-model-pilot": false
     }
   }
 }

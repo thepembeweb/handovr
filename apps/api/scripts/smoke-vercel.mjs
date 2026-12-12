@@ -7,11 +7,6 @@ import { WebSocket } from "ws";
 
 const origin = "https://fixture.example";
 const durableUrl = process.env.M3_PACKAGED_DATABASE_URL;
-const candidate = process.argv.includes("--candidate");
-assert.ok(
-  !candidate || durableUrl,
-  "Candidate smoke requires disposable PostgreSQL",
-);
 if (durableUrl) {
   const target = new URL(durableUrl);
   assert.ok(["127.0.0.1", "localhost", "[::1]"].includes(target.hostname));
@@ -25,15 +20,10 @@ if (durableUrl) {
     if (new URL(url).hostname === "127.0.0.1") return actualFetch(url, init);
     assert.equal(url, "https://api.openai.com/v1/responses");
     const request = JSON.parse(init.body);
-    assert.equal(
-      request.model,
-      candidate ? "gpt-6-luna" : "gpt-4.1-mini-2025-04-14",
-    );
-    assert.deepEqual(
-      request.reasoning,
-      candidate ? { effort: "none" } : undefined,
-    );
-    const reasoning = candidate ? [{ type: "reasoning", summary: [] }] : [];
+    assert.equal(request.model, "gpt-4.1-mini-2025-04-14");
+    assert.equal(request.reasoning, undefined);
+    assert.equal(request.service_tier, undefined);
+    assert.equal(request.prompt_cache_options, undefined);
     const context = JSON.parse(request.input[0].content);
     if (request.text.format.name === "knowledge_artifacts") {
       artifactCalls++;
@@ -44,7 +34,6 @@ if (durableUrl) {
         status: "completed",
         model: request.model,
         output: [
-          ...reasoning,
           {
             type: "message",
             role: "assistant",
@@ -112,7 +101,6 @@ if (durableUrl) {
       status: "completed",
       model: request.model,
       output: [
-        ...reasoning,
         {
           type: "message",
           role: "assistant",
@@ -269,19 +257,46 @@ try {
     baselineServer.close((error) => (error ? reject(error) : resolve())),
   );
 }
-Object.assign(process.env, fixture);
+const streamModule = new URL("voice/stream.func/index.mjs", root);
+Object.assign(process.env, fixture, {
+  DATABASE_URL: "postgresql://127.0.0.1:1/handovr_m1",
+  VOICE_DISCOVERY_MODE: "durable",
+  ARTIFACT_GENERATION_ENABLED: "true",
+});
+delete process.env.OPENAI_MODEL;
 delete process.env.OPENAI_DISCOVERY_PROFILE;
 delete process.env.OPENAI_ARTIFACT_PROFILE;
-if (candidate) {
-  delete process.env.OPENAI_MODEL;
-  process.env.OPENAI_DISCOVERY_PROFILE = "openai-6-luna-discovery-v1";
-  process.env.OPENAI_ARTIFACT_PROFILE = "openai-6-luna-artifact-v1";
-} else {
-  process.env.OPENAI_MODEL = "gpt-4.1-mini-2025-04-14";
+const smokeFetch = globalThis.fetch;
+let unexpectedRequests = 0;
+globalThis.fetch = () => {
+  unexpectedRequests++;
+  throw new Error("Fetch called during offline profile startup check");
+};
+try {
+  for (const [selector, profile] of [
+    ["OPENAI_DISCOVERY_PROFILE", "openai-5.4-mini-discovery-v1"],
+    ["OPENAI_ARTIFACT_PROFILE", "openai-6-luna-artifact-v1"],
+  ]) {
+    process.env[selector] = profile;
+    // Evaluate the bundle anew for each independent configuration.
+    const bundle = new URL(streamModule);
+    bundle.searchParams.set("offlineProfile", profile);
+    await assert.rejects(import(bundle), (error) =>
+      error.message.includes("OpenAI profile " + profile + " is offline-only"),
+    );
+    delete process.env[selector];
+  }
+  assert.equal(unexpectedRequests, 0);
+  console.log(
+    "Vercel voice bundle rejects both offline pilot profiles before transport.",
+  );
+} finally {
+  globalThis.fetch = smokeFetch;
 }
-const { default: server } = await import(
-  new URL("voice/stream.func/index.mjs", root)
-);
+Object.assign(process.env, fixture, {
+  OPENAI_MODEL: "gpt-4.1-mini-2025-04-14",
+});
+const { default: server } = await import(streamModule);
 server.listen(0, "127.0.0.1");
 await once(server, "listening");
 const port = server.address().port;

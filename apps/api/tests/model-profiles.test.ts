@@ -5,6 +5,8 @@ import {
   legacyOpenAiModel,
   lunaArtifactProfile,
   lunaDiscoveryProfile,
+  miniDiscoveryProfile,
+  miniOpenAiModel,
   nanoDiscoveryProfile,
   nanoOpenAiModel,
   openAiModelIdSchema,
@@ -13,6 +15,8 @@ import {
 } from "@handovr/contracts";
 import { describe, expect, it, vi } from "vitest";
 import { loadEnvironment } from "../src/config.js";
+import { openAiArtifactModel } from "../src/discovery/artifact-model-adapter.js";
+import { openAiDiscoveryModel } from "../src/discovery/model-adapter.js";
 import { runDiscoveryDiagnostic } from "../src/discovery/diagnostic.js";
 import { generationTraceSchema } from "../src/discovery/generation-trace.js";
 import { readOpenAiResponseAccounting } from "../src/discovery/openai-responses.js";
@@ -23,6 +27,35 @@ import {
 import { config } from "./voice-fixtures.js";
 
 describe("allowlisted OpenAI profiles", () => {
+  it("registers the pinned Mini as discovery-only and evaluation-only", () => {
+    const profile = resolveOpenAiProfile("discovery", miniDiscoveryProfile);
+    expect(profile).toMatchObject({
+      modelId: miniOpenAiModel,
+      workload: "discovery",
+      acceptance: "evaluation_only",
+      reasoningEffort: "none",
+      model: {
+        snapshot: miniOpenAiModel,
+        pricing: {
+          uncachedInputPerMillion: 0.75,
+          cachedInputPerMillion: 0.075,
+          outputPerMillion: 4.5,
+        },
+      },
+    });
+    expect(openAiModelIdSchema.safeParse("gpt-5.4-mini").success).toBe(false);
+    expect(() =>
+      resolveOpenAiProfile("artifact", miniDiscoveryProfile),
+    ).toThrow();
+    expect(
+      openAiReleaseReadiness(profile, {
+        today: "2026-12-12",
+        supportThrough: "2027-02-17",
+        verifiedSince: "2026-12-12",
+      }),
+    ).toMatchObject({ ready: false, conflictsWithHorizon: false });
+  });
+
   it("resolves both workloads with one set of verified model prices", () => {
     const discovery = resolveOpenAiProfile("discovery", lunaDiscoveryProfile);
     const artifact = resolveOpenAiProfile("artifact", lunaArtifactProfile);
@@ -113,7 +146,7 @@ describe("allowlisted OpenAI profiles", () => {
         VOICE_ENABLED: "true",
         VOICE_DISCOVERY_MODE: "durable",
         OPENAI_DISCOVERY_PROFILE: nanoDiscoveryProfile,
-        OPENAI_ARTIFACT_PROFILE: lunaArtifactProfile,
+        OPENAI_ARTIFACT_PROFILE: legacyArtifactProfile,
         DATABASE_URL:
           "postgres://example-pooler.region.neon.tech/fixture?sslmode=verify-full",
       }).map(([key, value]) => [
@@ -125,7 +158,7 @@ describe("allowlisted OpenAI profiles", () => {
       const loaded = loadEnvironment({ ...env, VERCEL });
       expect(loaded.voice).toMatchObject({
         OPENAI_DISCOVERY_PROFILE: nanoDiscoveryProfile,
-        OPENAI_ARTIFACT_PROFILE: lunaArtifactProfile,
+        OPENAI_ARTIFACT_PROFILE: legacyArtifactProfile,
         OPENAI_TIMEOUT_MS: 6500,
       });
       const defaults = loadEnvironment({
@@ -157,8 +190,8 @@ describe("allowlisted OpenAI profiles", () => {
       ...config,
       OPENAI_MODEL: undefined,
       VOICE_DISCOVERY_MODE: "durable",
-      OPENAI_DISCOVERY_PROFILE: legacyDiscoveryProfile,
-      OPENAI_ARTIFACT_PROFILE: lunaArtifactProfile,
+      OPENAI_DISCOVERY_PROFILE: lunaDiscoveryProfile,
+      OPENAI_ARTIFACT_PROFILE: legacyArtifactProfile,
     };
     expect(voiceSettingsSchema.safeParse(env).success).toBe(true);
     expect(
@@ -176,6 +209,56 @@ describe("allowlisted OpenAI profiles", () => {
       }).success,
     ).toBe(false);
   });
+});
+
+describe("offline-only release pilot profiles", () => {
+  it.each([
+    [miniDiscoveryProfile, "OPENAI_DISCOVERY_PROFILE", openAiDiscoveryModel],
+    [lunaArtifactProfile, "OPENAI_ARTIFACT_PROFILE", openAiArtifactModel],
+  ] as const)(
+    "blocks native transport for %s",
+    (profile, selector, makeModel) => {
+      const nativeFetch = vi.fn(() => {
+        throw new Error("Native transport called during offline test");
+      });
+      vi.stubGlobal("fetch", nativeFetch);
+      try {
+        const settings = { apiKey: "synthetic", profile };
+        expect(() => makeModel(settings)).toThrow(/offline-only/);
+        expect(() => makeModel(settings, globalThis.fetch)).toThrow(
+          /offline-only/,
+        );
+        expect(nativeFetch).not.toHaveBeenCalled();
+      } finally {
+        vi.unstubAllGlobals();
+      }
+
+      const candidate = {
+        ...config,
+        OPENAI_MODEL: undefined,
+        VOICE_DISCOVERY_MODE: "durable",
+        ARTIFACT_GENERATION_ENABLED: "true",
+        [selector]: profile,
+      };
+      expect(openAiDeploymentSchema.safeParse(candidate).success).toBe(true);
+      const env = {
+        ...Object.fromEntries(
+          Object.entries(candidate).map(([key, value]) => [
+            key,
+            value === undefined ? value : String(value),
+          ]),
+        ),
+        DATABASE_URL:
+          "postgres://example-pooler.region.neon.tech/fixture?sslmode=verify-full",
+        VOICE_ENABLED: "true",
+      };
+      for (const VERCEL of ["0", "1"]) {
+        expect(() => loadEnvironment({ ...env, VERCEL })).toThrow(
+          "OpenAI profile " + profile + " is offline-only",
+        );
+      }
+    },
+  );
 });
 
 describe("offline release readiness", () => {
@@ -419,41 +502,44 @@ it("does not admit a non-scripted diagnostic without explicit live preflight", a
   expect(prepare).not.toHaveBeenCalled();
 });
 
-it("blocks Nano before preparation or native transport even with complete live attestations", async () => {
-  const prepare =
-    vi.fn<Parameters<typeof runDiscoveryDiagnostic>[0]["prepare"]>();
-  const transport = vi.fn<typeof fetch>();
-  vi.stubGlobal("fetch", transport);
-  vi.stubEnv("CI", "");
-  vi.stubEnv("GITHUB_ACTIONS", "");
-  try {
-    await expect(
-      runDiscoveryDiagnostic({
-        apiKey: "synthetic",
-        profile: nanoDiscoveryProfile,
-        sourceSha: "a".repeat(40),
-        liveArguments: [
-          "--execute-live",
-          "--profile",
-          nanoDiscoveryProfile,
-          "--confirm-owner-approval",
-          "--confirm-usage-reconciled",
-          "--remaining-usd",
-          "0.02",
-          "--verified-estimate-usd",
-          "0.00475",
-        ],
-        signal: new AbortController().signal,
-        prepare,
-      }),
-    ).rejects.toThrow(/restricted to offline diagnostics/);
-    expect(prepare).not.toHaveBeenCalled();
-    expect(transport).not.toHaveBeenCalled();
-  } finally {
-    vi.unstubAllEnvs();
-    vi.unstubAllGlobals();
-  }
-});
+it.each([miniDiscoveryProfile, nanoDiscoveryProfile] as const)(
+  "blocks %s before preparation or native transport even with complete diagnostic attestations",
+  async (profile) => {
+    const prepare =
+      vi.fn<Parameters<typeof runDiscoveryDiagnostic>[0]["prepare"]>();
+    const transport = vi.fn<typeof fetch>();
+    vi.stubGlobal("fetch", transport);
+    vi.stubEnv("CI", "");
+    vi.stubEnv("GITHUB_ACTIONS", "");
+    try {
+      await expect(
+        runDiscoveryDiagnostic({
+          apiKey: "synthetic",
+          profile,
+          sourceSha: "a".repeat(40),
+          liveArguments: [
+            "--execute-live",
+            "--profile",
+            profile,
+            "--confirm-owner-approval",
+            "--confirm-usage-reconciled",
+            "--remaining-usd",
+            "0.02",
+            "--verified-estimate-usd",
+            "0.00475",
+          ],
+          signal: new AbortController().signal,
+          prepare,
+        }),
+      ).rejects.toThrow(/restricted to offline diagnostics/);
+      expect(prepare).not.toHaveBeenCalled();
+      expect(transport).not.toHaveBeenCalled();
+    } finally {
+      vi.unstubAllEnvs();
+      vi.unstubAllGlobals();
+    }
+  },
+);
 
 it("blocks live diagnostic dispatch in CI even with candidate preflight and a key", async () => {
   const transport = vi.fn<typeof fetch>();
