@@ -80,7 +80,7 @@ Caller A covers synthetic supplier onboarding. Caller B covers synthetic inciden
 
 ## Proposed live test sequence
 
-1. Refresh provider and durable preflight, validate the exact approved targets and limits, and read back the rollback snapshot. Temporarily reassign only the dedicated voice alias and its hostname-scoped exception under Approval A. Verify the approved protected candidate, the signed origin and route allowlist before assigning the two exact approved callback URLs. Verify each HTTPS POST callback independently and verify Studio and both generated URLs remain protected.
+1. Refresh provider and durable preflight, validate the exact approved targets and limits, and read back the rollback snapshot. Under Approval A, remove the existing exception for the dedicated voice hostname and confirm Vercel Authentication applies. Reassign only that alias to the exact approved candidate while protection is active. With authorized access, verify the signed HTTPS and WSS ingress and canonical origins, the route allowlist and the default 404. Reapply the exception for that hostname alone and repeat the ingress checks without Vercel test access. Confirm the Studio alias and both retained candidate URLs remain protected. Then assign the two exact approved Twilio HTTPS POST callbacks and read each one back independently.
 2. On the observer’s common cue, each caller dials once. Confirm separate admission, consent, projects and interviews. Hold the first caller until both Relay sessions are active. While they overlap, each caller supplies distinct eligible evidence and receives a meaningful scoped reply. Pair provider Relay activation and end timestamps with durable SQL bindings using restricted identifiers. Require positive overlap, computed as earlier Relay end minus later Relay start, and independently check turns, evidence, proposals and discovery for cross-scope access. Carrier overlap alone cannot close M1-LA-001.
 3. For M1-LA-002, record monotonic speech-end and first meaningful audible response times without audio. Record redacted caller, session and turn, first or subsequent response, both timestamps, elapsed duration, inclusion or exclusion reason and matched backend telemetry. Retain each complete slow sample and record interrupted, missed and acknowledgement-only turns separately. Target up to five usable turns per caller within the ten-request and duration caps. Record count, minimum, maximum, median, nearest-rank P95 at `ceil(0.95 × n)` and counts strictly above two and four seconds. Targets are median ≤2 s and P95 ≤4 s. At ten samples, P95 is the maximum. Label backend telemetry as a proxy. Report any shortfall in usable samples.
 4. For M1-LA-004, B must have supplied eligible evidence, heard a meaningful response and overlapped with A. Start with at least 60 seconds before the verified session cap. Record B’s last eligible speech and keep B connected and silent for the approved 45 seconds. Require provider termination with Relay handoff reason `silence`, an accepted signed terminal callback and durable status and termination reason both `completed`. Correlate timestamps and verify zero discovery or model activity after closure. A explicitly asks to end and follows the normal closure path. Verify A’s signed callback and durable result independently. Preserve eligible evidence and any eligible queued job without dispatch.
@@ -139,16 +139,20 @@ M1-LA-003 retains its previously approved limited billing exception. M1-LA-005 r
 
 Node `v22.19.0` and pnpm `10.28.1` matched. Frozen offline dependency installation passed. Repository formatting, lint, typecheck, build and both local Vercel packages passed. The first Windows suite reported a discovery test timeout and a native ACL verification failure. Both test files passed when rerun with a single worker. The full-suite follow-up is recorded in the draft PR. The successful baseline Linux CI includes PostgreSQL integration coverage. No fresh hosted acceptance was performed.
 
-| Activity               | Total |
-| ---------------------- | ----: |
-| Paid inference         |     0 |
-| Twilio calls           |     0 |
-| Relay sessions         |     0 |
-| Invitations created    |     0 |
-| Hosted database writes |     0 |
-| Alias changes          |     0 |
-| Callback changes       |     0 |
-| Artifact dispatches    |     0 |
-| Provider deployments   |     0 |
+| Activity                                           | Total |
+| -------------------------------------------------- | ----: |
+| Paid inference                                     |     0 |
+| Twilio calls                                       |     0 |
+| Relay sessions                                     |     0 |
+| Invitations created                                |     0 |
+| Hosted database writes                             |     0 |
+| Manual alias changes                               |     0 |
+| Callback changes                                   |     0 |
+| Artifact dispatches                                |     0 |
+| Serving provider deployments                       |     0 |
+| Canceled automatic Vercel Git Previews             |     1 |
+| Generated aliases attached to the canceled Preview |     1 |
+
+Publishing the evidence branch on December 12 at 20:50 SAST caused Vercel to register a Git Preview for `e90b0f0853c3e28857405e6925646ec1f968c8e1` and attach a generated alias. Vercel reports the Preview as `CANCELED` with zero build events. The generated alias still points to that canceled record. Post-publication readbacks independently matched the saved dedicated voice and Studio alias targets. [Publication readback](https://github.com/thepembeweb/handovr/pull/40)
 
 M6-C-LA02 readiness preparation completed. No live calls, model inference, hosted fixture writes, routing changes or artifact dispatches were performed. M1-LA-001, M1-LA-002 and M1-LA-004 remain pending live evidence. Telephony and paid discovery require separate written owner authorization.
