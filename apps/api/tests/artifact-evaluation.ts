@@ -80,6 +80,10 @@ const turnId = (sequence: number) => "turn:fixture-" + sequence;
 const times = { createdAt: fixtureTime, updatedAt: fixtureTime };
 
 export function artifactFixture(id: FixtureId): GenerationInput {
+  return artifactFixtureRecords(id).source;
+}
+
+export function artifactFixtureRecords(id: FixtureId) {
   const fixture = corpus.scenarios.find((item) => item.id === id)!;
   const scope = { projectId: "project:" + id, interviewId: "interview:" + id };
   const primary = id === "complete-process";
@@ -191,7 +195,7 @@ export function artifactFixture(id: FixtureId): GenerationInput {
     unresolvedContradictionIds: contradictions.map(({ id }) => id),
     exhaustedObjectiveKeys: [],
   };
-  return {
+  const source: GenerationInput = {
     ...knowledge,
     project,
     interview,
@@ -226,6 +230,7 @@ export function artifactFixture(id: FixtureId): GenerationInput {
       retryPolicy: { maxAttempts: 3, backoffMs: 1000 },
     }),
   };
+  return { source, knowledge: { claims, gaps, contradictions } };
 }
 
 const cited = (index: number) => ({

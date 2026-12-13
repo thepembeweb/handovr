@@ -17,6 +17,7 @@
       "m6-j-001-la01-owner-conditional-decisions": false,
       "m6-j-001-la01-controlled-release-deployment": false,
       "m6-j-001-la02-model-selection-operational-activation": false,
+      "codex/m6-j-001-la02-qualification-paths": false,
       "codex/m6-c-la02-approval-b-offline": false,
       "codex/m6-c-la02-owner-decision-record": false,
       "codex/m6-g-la01-r02-delayed-posting-implementation": false,

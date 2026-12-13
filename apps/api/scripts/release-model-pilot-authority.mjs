@@ -2,7 +2,7 @@ import { z } from "zod";
 
 const repository = "thepembeweb/handovr";
 const api = "https://api.github.com/repos/" + repository;
-const refs = {
+const pilotRefs = {
   discovery: "refs/tags/handovr-release-pilot-v1-discovery",
   artifact: "refs/tags/handovr-release-pilot-v1-artifact",
 };
@@ -45,7 +45,20 @@ const refSchema = z.object({
   object: z.object({ sha: z.string(), type: z.literal("commit") }),
 });
 
-export function releasePilotAuthority({ token, send }) {
+export function releasePilotAuthority(options) {
+  return githubAttemptAuthority(options, pilotRefs);
+}
+
+export const qualificationRefs = Object.freeze({
+  m1: "refs/tags/handovr-la02-m1-discovery-v1",
+  m2: "refs/tags/handovr-la02-m2-artifact-v1",
+});
+
+export function releaseQualificationAuthority(options) {
+  return githubAttemptAuthority(options, qualificationRefs, true);
+}
+
+function githubAttemptAuthority({ token, send }, refs, exact = false) {
   if (!token?.trim() || typeof send !== "function")
     throw new Error(
       "Pilot requires the shared repository authority credential.",
@@ -92,6 +105,10 @@ export function releasePilotAuthority({ token, send }) {
       !Object.values(refs).every((name) =>
         parsed.data.conditions.ref_name.include.includes(name),
       ) ||
+      (exact &&
+        (parsed.data.conditions.ref_name.include.length !==
+          Object.keys(refs).length ||
+          parsed.data.rules.some((rule) => rule.type === "creation"))) ||
       !["update", "deletion"].every((type) =>
         parsed.data.rules.some((rule) => rule.type === type),
       )
