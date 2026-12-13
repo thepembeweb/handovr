@@ -59,3 +59,7 @@ Consult the [current owner decision packet](M6-I-001-owner-decision-packet.md) f
 ## M6-J-001 progression and pending approvals
 
 On 13 December 2026 SAST, the assignment owner authorized preparation from PR #44's merge despite open M6-I-002 acceptance. Keep previous scope-specific authorizations and the historical holds intact. Pending decisions are a supported production model pair and M6-J-001 Approvals A (protected deployment and migration), B (routing and provisioning), C (bounded independent journey) and D (funded judging operations). [Deferral authority](M6-J-001-post-release-deferral-record.md) · [Open decisions](M6-J-001-owner-authorization-packet.md)
+
+## M6-J-001-LA01 conditional owner decisions — 13 December 2026 (SAST)
+
+Both production model selections remain pending. The owner conditionally approved A (protected deployment and migration, up to USD 5.00), B (routing and isolated judge provisioning), C (one bounded independent journey, up to USD 0.60) and D (judging operations, up to USD 36.00) within the existing packet. All remain on execution hold until exact targets, prerequisites, operators and the absolute execution window are verified and the restricted checkpoint is confirmed. No provider operation, funding deposit, demonstration capture or release of historical holds is authorized now. [Conditional decision record](M6-J-001-LA01-owner-conditional-decisions.md)
