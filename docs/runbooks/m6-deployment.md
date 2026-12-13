@@ -1,6 +1,6 @@
 # M6 staging deployment and rollback
 
-Record the durable discovery and artifact profiles and run the release lifecycle check during preparation. Unset profile selectors retain legacy behavior. Explicit evaluation configuration requires owner authorization before deploying or invoking a replacement candidate. Existing M1 configuration continues to use the legacy pinned model. [Model-profile evaluation](m6-model-profile-evaluation.md)
+Record the durable discovery and artifact profiles and run the release lifecycle check during preparation. Unset profile selectors retain legacy behavior. Production voice rejects evaluation-only profiles during startup. Qualifying a replacement requires separate owner authorization and independent acceptance before it can be selected for release. Existing M1 configuration continues to use the legacy pinned model. [Model-profile evaluation](m6-model-profile-evaluation.md)
 
 ```mermaid
 flowchart LR

@@ -1,3 +1,4 @@
+import { resolveOpenAiProfile } from "@handovr/contracts";
 import { z } from "zod";
 import {
   packagedVoiceRuntimeSeconds,
@@ -92,22 +93,37 @@ export const environmentSchema = z
         message: "Default duration must not exceed maximum duration",
       });
     }
-    if (
-      value.NODE_ENV === "production" &&
-      value.voice &&
-      URL.canParse(value.voice.DATABASE_URL)
-    ) {
-      const url = new URL(value.voice.DATABASE_URL);
-      if (
-        !/-pooler\.[^.]+(?:\.[^.]+)*\.neon\.tech$/.test(url.hostname) ||
-        url.searchParams.get("sslmode") !== "verify-full"
-      ) {
-        ctx.addIssue({
-          code: z.ZodIssueCode.custom,
-          path: ["voice", "DATABASE_URL"],
-          message:
-            "Production voice requires the pooled Neon URL with sslmode=verify-full",
-        });
+    if (value.NODE_ENV === "production" && value.voice) {
+      for (const [workload, selector] of [
+        ["discovery", "OPENAI_DISCOVERY_PROFILE"],
+        ["artifact", "OPENAI_ARTIFACT_PROFILE"],
+      ] as const) {
+        const profile = value.voice[selector];
+        if (
+          profile !== undefined &&
+          resolveOpenAiProfile(workload, profile).acceptance ===
+            "evaluation_only"
+        ) {
+          ctx.addIssue({
+            code: z.ZodIssueCode.custom,
+            path: ["voice", selector],
+            message: "OpenAI profile " + profile + " is evaluation-only",
+          });
+        }
+      }
+      if (URL.canParse(value.voice.DATABASE_URL)) {
+        const url = new URL(value.voice.DATABASE_URL);
+        if (
+          !/-pooler\.[^.]+(?:\.[^.]+)*\.neon\.tech$/.test(url.hostname) ||
+          url.searchParams.get("sslmode") !== "verify-full"
+        ) {
+          ctx.addIssue({
+            code: z.ZodIssueCode.custom,
+            path: ["voice", "DATABASE_URL"],
+            message:
+              "Production voice requires the pooled Neon URL with sslmode=verify-full",
+          });
+        }
       }
     }
   });

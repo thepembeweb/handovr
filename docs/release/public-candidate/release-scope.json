@@ -1,0 +1,26 @@
+{
+  "additionalFiles": [
+    "apps/api/scripts/release-model-pilot-fixtures.mjs",
+    "apps/api/scripts/release-model-pilot.mjs",
+    "apps/api/src/discovery/release-model-pilot.ts",
+    "apps/api/tests/discovery-nano-authority.test.mjs"
+  ],
+  "excludedCategories": [
+    {
+      "category": "Private operator commands and their restricted acceptance checks",
+      "pattern": "^apps/api/(?:scripts/(?:discovery-nano-(?:reconciliation|screen|snapshot-policy)|financial-decimal|la02-approval-b-gate|release-model-pilot-(?:approval|authority|csv|execute|run))\\.mjs|tests/(?:discovery-nano-screen|financial-decimal|la02-approval-b-gate|release-model-pilot-run)\\.test\\.mjs)$"
+    },
+    {
+      "category": "Engineering public-source export tooling",
+      "pattern": "^scripts/export-public-candidate\\.mjs$"
+    }
+  ],
+  "omittedApiScripts": ["model:release-pilot:execute"],
+  "documents": {
+    "README.md": "release-readme.md",
+    "docs/architecture/overview.md": "architecture.md",
+    "docs/judge-testing.md": "judges.md",
+    "LICENSE": "license.md",
+    "THIRD-PARTY-NOTICES-PROPOSED.md": "notices-proposed.md"
+  }
+}
