@@ -14,6 +14,7 @@
       "m6-i-001-release-scope-candidate-readiness": false,
       "codex/m6-i-002-release-candidate-freeze": false,
       "m6-j-001-release-deployment-judge-access": false,
+      "m6-j-001-la01-owner-conditional-decisions": false,
       "m6-j-001-la01-controlled-release-deployment": false,
       "codex/m6-c-la02-approval-b-offline": false,
       "codex/m6-c-la02-owner-decision-record": false,
