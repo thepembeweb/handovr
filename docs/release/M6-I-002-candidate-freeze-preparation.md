@@ -33,7 +33,7 @@ The historical exporter invocation still generates its historical preparation sn
 node scripts/export-public-candidate.mjs OUTPUT YYYY-MM-DD --source EXACT_ENGINEERING_SHA
 ```
 
-Run a frozen install, deterministic and browser validation, local database migrations, both package builds and signed scripted smokes from the clean rehearsal tree. Independently recheck redacted secret findings, source hashes, file scope, notices, media and license detection on the final release export. The draft notice inventory is suitable for review. Exact obligations for distributed compiled packages or native dependencies remain part of the final distribution review.
+Run a frozen install, deterministic and browser validation, local database migrations, both package builds and signed scripted smokes from a disposable clean-source clone. Initialize only the verification copy as a new Git repository when rehearsing from an export so the Git ignore test has the same context as CI. The offline discovery CLI loads the excluded Nano operator module only when its private command is selected. Independently recheck redacted secret findings, source hashes, file scope, notices, media and license detection on the final release export. The draft notice inventory is suitable for review. Exact obligations for distributed compiled packages or native dependencies remain part of the final distribution review.
 
 ## Freeze checkpoint
 
