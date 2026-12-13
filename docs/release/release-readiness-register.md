@@ -40,3 +40,7 @@ The owner deferred live execution and financial reconciliation. Retain both gate
 ## M6-F preparation disposition
 
 A locally audited accepted-baseline source export is available for review. The release owner approved planning a separate `handovr-public` repository, the proposed source inclusion and exclusion policy, and the MVP feature freeze. R23 and R24 remain blocked on exact-candidate security review, rights, license, notices and publication authority. R27 remains blocked on the final sign-off and immutable release identities. [Owner checkpoint](../acceptance/M6-F-LA01-owner-release-decisions.md) A new hosted preview, public source, model promotion, live and paid execution, release deployment and competition submission require their applicable evidence and separate authorization. [M6-F decision package](../acceptance/M6-F-release-decision-public-candidate.md)
+
+## M6-I-001 disposition update
+
+The current intersection of external requirements, internal release gates and the owner-approved deferrals is indexed in the [M6-I-001 scope disposition](M6-I-001-release-scope-disposition.md). The original rows and their acceptance scopes above remain the historical register. The proposed release source and its blockers are recorded in the [current candidate assessment](M6-I-001-final-candidate-readiness.md).
