@@ -1,5 +1,7 @@
 # Competition requirements
 
+Demonstration requirements were rechecked on **14 December 2026 SAST**. See the [M6-J-002 production plan](M6-J-002-demonstration-production-plan.md) for current video guidance, official sources, and the signed-in form verification still pending.
+
 Observed 2026-12-10 SAST. The Official Rules govern entry. The overview, Resources, FAQ and schedule provide implementation and planning guidance. Recheck the official pages and required submission fields before the owner submits.
 
 | Requirement                  | Verified observation and release evidence needed                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                                    |
