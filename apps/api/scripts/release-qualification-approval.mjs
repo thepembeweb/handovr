@@ -98,6 +98,8 @@ export const qualificationSlots = {
     outputTokenLimit: 8000,
     maximumUsd: "0.035000000",
     deadlineMs: 120000,
+    workerMs: 115000,
+    providerMs: 95000,
   },
 };
 

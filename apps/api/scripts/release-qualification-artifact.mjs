@@ -18,10 +18,11 @@ export function localArtifactDatabase(connectionString, approval) {
     throw new Error(
       "M2 requires a disposable handovr_la02_ database on loopback PostgreSQL.",
     );
+  url.port ||= "5432";
   const endpointSha256 = pilotSha256(
     JSON.stringify({
       address: url.hostname,
-      port: Number(url.port || 5432),
+      port: Number(url.port),
       database,
       role,
     }),
@@ -39,7 +40,7 @@ export function localArtifactDatabase(connectionString, approval) {
     role,
     endpointSha256,
     pool: new Pool({
-      connectionString,
+      connectionString: url.toString(),
       max: 2,
       connectionTimeoutMillis: 2500,
       query_timeout: 2500,
@@ -103,14 +104,16 @@ export function localArtifactQualification(connectionString) {
         const workerStarted = performance.now();
         const result = await generateOneArtifactJob(target.pool, model, scope, {
           signal,
-          deadlineMs: 115000,
-          providerMs: 95000,
+          deadlineMs: slot.workerMs,
+          providerMs: slot.providerMs,
           inputBytes: 96000,
         });
         const timing = {
           workerMs: Math.ceil(performance.now() - workerStarted),
         };
         signal.throwIfAborted();
+        if (timing.workerMs > slot.workerMs)
+          return { ...timing, workerStatus: "worker_deadline_exceeded" };
         if (result.status !== "succeeded")
           return { ...timing, workerStatus: result.status };
         const readbackStarted = performance.now();

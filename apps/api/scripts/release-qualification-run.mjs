@@ -146,6 +146,11 @@ export async function runQualification(
   let providerMs;
   const modelSettings = { apiKey, profile: slot.profile.id };
 
+  function windowOpen() {
+    const now = Date.now();
+    return now >= approval.startsAtUtc && now < approval.endsAtUtc;
+  }
+
   function checkSourceAndWindow({
     reserveMs = 0,
     monotonicDeadline = Infinity,
@@ -214,6 +219,13 @@ export async function runQualification(
       reportedServiceTier: pricing?.reportedServiceTier,
       cacheWriteTokens: pricing?.cacheWriteTokens,
     };
+    if (
+      !windowOpen() ||
+      performance.now() >= Math.min(executionDeadline, providerDeadline)
+    ) {
+      if (providerStarted !== undefined) stage = "provider_deadline_exceeded";
+      return false;
+    }
     const verified =
       result.ok &&
       providerRequestId !== undefined &&
@@ -261,6 +273,8 @@ export async function runQualification(
     await authority.verifySource(identity.sourceSha, signal);
     await recheck();
 
+    if (!windowOpen() || Date.now() + slot.deadlineMs >= approval.endsAtUtc)
+      throw new Error("Qualification execution window has insufficient time.");
     executionStarted = performance.now();
     executionDeadline = executionStarted + slot.deadlineMs;
     const execution = AbortSignal.any([
@@ -306,7 +320,7 @@ export async function runQualification(
       const model = openAiArtifactModel(
         {
           ...modelSettings,
-          timeoutMs: 95000,
+          timeoutMs: slot.providerMs,
           outputTokens: slot.outputTokenLimit,
         },
         transport,
@@ -314,7 +328,7 @@ export async function runQualification(
       );
       const workerModel = {
         ...model,
-        async generate(context, workerSignal) {
+        async generate(context, workerSignal, workerProviderAt = Infinity) {
           if (
             !isDeepStrictEqual(
               JSON.parse(context.json),
@@ -330,7 +344,8 @@ export async function runQualification(
           }
           providerDeadline = Math.min(
             providerDeadline,
-            performance.now() + 95000,
+            workerProviderAt,
+            performance.now() + slot.providerMs,
           );
           const result = await model.generate(slot.context, workerSignal);
           return verifyResponse(result)
@@ -345,12 +360,23 @@ export async function runQualification(
         execution,
       );
       worker = readback;
-      if (artifacts) evidence = { artifacts };
+      if (
+        readback.workerStatus === "worker_deadline_exceeded" ||
+        readback.workerMs > slot.workerMs
+      ) {
+        stage = "artifact_worker_deadline_exceeded";
+      } else if (artifacts && readback.workerStatus === "succeeded") {
+        evidence = { artifacts };
+      }
     }
     execution.throwIfAborted();
-    if (submitted && evidence && performance.now() < executionDeadline) {
-      stage = "ready_for_independent_adjudication";
-      status = "awaiting_independent_adjudication";
+    if (submitted && evidence) {
+      if (windowOpen() && performance.now() < executionDeadline) {
+        stage = "ready_for_independent_adjudication";
+        status = "awaiting_independent_adjudication";
+      } else {
+        stage = "workload_deadline_exceeded";
+      }
     }
   } finally {
     // An ambiguous response may still have consumed the shared ref. Preserve

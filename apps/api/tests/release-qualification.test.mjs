@@ -1,4 +1,5 @@
 import { generateKeyPairSync, sign } from "node:crypto";
+import { Client } from "pg";
 import {
   afterEach,
   beforeAll,
@@ -136,6 +137,10 @@ function caseFor(
     badCount = false,
     pause = false,
     duplicateWorkerCall = false,
+    beforeProviderResponse = () => {},
+    effectiveProviderAt,
+    afterWorkerReceipt = () => {},
+    workerMs = 1,
     realLocalWorker,
     approvedDatabase = "handovr_la02_qualification_test",
     endpointSha256 = "b".repeat(64),
@@ -237,6 +242,7 @@ function caseFor(
     expect(url).toBe("https://api.openai.com/v1/responses");
     expect(init.body).toBe(slot.body);
     post();
+    beforeProviderResponse();
     const count = slot.exactInputTokens + Number(badCount);
     const sourceTurn = slots.m1.context.data.currentTurn;
     const artifact = scriptedArtifacts(artifactFixture("complete-process"));
@@ -334,13 +340,16 @@ function caseFor(
             async run(fixture, model, target, signal) {
               expect(fixture).toBeDefined();
               expect(target.database).toBe(approvedDatabase);
-              const calls = [model.generate(fixture.context, signal)];
+              const calls = [
+                model.generate(fixture.context, signal, effectiveProviderAt),
+              ];
               if (duplicateWorkerCall)
                 calls.push(model.generate(fixture.context, signal));
               const [received] = await Promise.all(calls);
+              afterWorkerReceipt();
               return received.ok
-                ? { artifacts: [], workerStatus: "succeeded" }
-                : { workerStatus: "failed" };
+                ? { artifacts: [], workerStatus: "succeeded", workerMs }
+                : { workerStatus: "failed", workerMs };
             },
           },
         },
@@ -562,6 +571,76 @@ describe("LA02 single-use workload paths", () => {
         { database, endpointSha256 },
       ),
     ).toThrow(/endpoint/);
+  });
+
+  it("binds pg to the same explicit port used in the reviewed fingerprint", async () => {
+    vi.stubEnv("PGPORT", "55432");
+    const target = localArtifactDatabase(
+      "postgres://postgres@127.0.0.1/handovr_la02_qualification_test",
+    );
+    const explicit = localArtifactDatabase(
+      "postgres://postgres@127.0.0.1:5432/handovr_la02_qualification_test",
+    );
+    try {
+      expect(target.endpointSha256).toBe(explicit.endpointSha256);
+      const client = new Client({
+        connectionString: target.pool.options.connectionString,
+      });
+      expect(client.port).toBe(5432);
+    } finally {
+      vi.unstubAllEnvs();
+      await Promise.all([target.pool.end(), explicit.pool.end()]);
+    }
+  });
+
+  it("blocks an M2 POST when the worker's effective provider window is already closed", async () => {
+    vi.spyOn(globalThis.performance, "now").mockReturnValue(100);
+    const m2 = caseFor("m2", sharedRef(), { effectiveProviderAt: 100 });
+    await expect(m2.run()).resolves.toMatchObject({
+      status: "stopped",
+      submissions: 0,
+    });
+    expect(m2.post).not.toHaveBeenCalled();
+  });
+
+  it("rejects a late M2 provider receipt even when the worker and total windows are open", async () => {
+    const clock = vi.spyOn(globalThis.performance, "now").mockReturnValue(100);
+    const m2 = caseFor("m2", sharedRef(), {
+      effectiveProviderAt: 300,
+      beforeProviderResponse: () => clock.mockReturnValue(301),
+    });
+    await expect(m2.run()).resolves.toMatchObject({
+      status: "stopped",
+      submissions: 1,
+    });
+    expect(m2.retained.get(slots.m2.reportId)).toMatchObject({
+      stage: "provider_deadline_exceeded",
+    });
+    expect(m2.post).toHaveBeenCalledTimes(1);
+  });
+
+  it("stops when the M2 worker exceeds its limit within the overall window", async () => {
+    const m2 = caseFor("m2", sharedRef(), { workerMs: 115001 });
+    await expect(m2.run()).resolves.toMatchObject({
+      status: "stopped",
+      submissions: 1,
+    });
+    expect(m2.retained.get(slots.m2.reportId)).toMatchObject({
+      stage: "artifact_worker_deadline_exceeded",
+    });
+  });
+
+  it("stops when M2 publication readback returns past the signed wall-clock cutoff", async () => {
+    const m2 = caseFor("m2", sharedRef(), {
+      afterWorkerReceipt: () => vi.setSystemTime(authTime + 300001),
+    });
+    await expect(m2.run()).resolves.toMatchObject({
+      status: "stopped",
+      submissions: 1,
+    });
+    expect(m2.retained.get(slots.m2.reportId)).toMatchObject({
+      stage: "workload_deadline_exceeded",
+    });
   });
 
   it("rejects hosted or redirected PostgreSQL endpoints", () => {
