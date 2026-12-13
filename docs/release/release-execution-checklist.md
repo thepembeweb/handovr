@@ -37,3 +37,7 @@ Record an immutable predecessor, named operator, exact target, scope, approval a
 6. **Public publication and submission.** Rebuild or confirm the exact public candidate, include approved license and notices, scan the published scope, and independently check source clone/license and video playback. Record separate source, video and entry approvals. Verify authenticated fields, immutable identities and free test access before submitting and freezing the entry.
 
 [Owner decisions](owner-decision-register.md) · [M6-F package](../acceptance/M6-F-release-decision-public-candidate.md)
+
+## M6-I-001 execution sequence
+
+Follow the [current release execution roadmap](M6-I-001-release-execution-roadmap.md) after independent review and the owner's decision checkpoint. Work on blocker resolution starts only under M6-I-002 authority.

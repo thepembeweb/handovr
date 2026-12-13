@@ -18,3 +18,7 @@ Observed 2026-12-10 SAST. The Official Rules govern entry. The overview, Resourc
 The official pages and core requirements were verified. The judging start time differs across official pages. Entry-specific eligibility, authorized delivery of login details, and final authenticated form contents remain open.
 
 The public rules and FAQ were rechecked for M6-F on 10 December 2026. They specify no public development-history requirement. A separate complete source repository is compatible with the public requirements when it carries functional source, assets, instructions and a detectable open-source license. Retain original-work and in-period change evidence privately. Confirm any additional authenticated entry requirements before submitting. [Official rules §4](https://twilio.devpost.com/rules) · [FAQ](https://twilio.devpost.com/details/faqs)
+
+## Verification on 13 December 2026
+
+The [current competition traceability matrix](M6-I-001-release-scope-disposition.md#competition-traceability) rechecks the public rules and guidance, including the schedule discrepancy. Verification of the authenticated entry fields and testing-credential channel remains outstanding.

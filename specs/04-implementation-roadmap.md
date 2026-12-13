@@ -64,3 +64,7 @@ M6-F follows accepted M6-E within **M6 Integrated QA & submission**. It prepares
 ### Proposed M6-G Nano discovery candidate preparation
 
 M6-G prepares offline source and evidence for one evaluation-only discovery profile within **M6 Integrated QA & submission**. It addresses the discovery latency and model-selection release blocker under the existing MVP feature freeze. Production discovery and artifact selection are pending. A representative provider screen, human quality evaluation, and release each require their own evidence and authorization. [M6-G candidate preparation](../docs/acceptance/M6-G-nano-discovery-candidate-preparation.md)
+
+### Proposed release delivery packages after M6-I-001
+
+The [release scope disposition and exact candidate review](../docs/release/M6-I-001-release-scope-disposition.md) preserve the owner-approved MVP feature freeze. The [release execution roadmap](../docs/release/M6-I-001-release-execution-roadmap.md) proposes M6-I-002 for blocker resolution and candidate freeze, M6-J-001 for controlled release deployment and judge readiness, M6-J-002 for genuine demonstration evidence, and M6-K-001 for clean-source publication and final submission. The [post-release backlog](../docs/release/M6-I-001-post-release-backlog.md) preserves the named deferrals and unresolved findings.
