@@ -1,0 +1,32 @@
+# M6-J-001-LA02 draft qualification authorization for M2 artifacts
+
+**Prepared 13 December 2026 SAST · Execution hold.** The owner selected GPT‑6 Luna for M2 artifacts and directed preparation of one attempt with zero retries. Paid inference remains on hold. This draft records the terms for a later, scope-specific execution confirmation. Production admission requires accepted evidence and a separate reviewed profile change. [Recorded owner decision](owner-decision-register.md#m6-j-001-la02-owner-model-decisions--13-december-2026-sast)
+
+## Exact scope
+
+| Field                       | Proposed authorization                                                                                                                                                                                                                                                                                       |
+| --------------------------- | ------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------ |
+| Model and profile           | Exact published catalog ID `gpt-6-luna`, `openai-6-luna-artifact-v1` evaluation request policy. Proposed production profile after acceptance is `openai-6-luna-artifact-release-v1`.                                                                                                                         |
+| Fixture                     | `artifactFixture("complete-process")` through `buildArtifactContext` and `knowledge-artifacts-v2`. Use the committed synthetic Supplier onboarding evidence and disposable local persistence with the existing scoped worker and publication controls.                                                       |
+| Source and request identity | Request reproduced offline at `22b9a3b90881658efa4899c1d2e9f834bbc21ab1`. Exact body SHA‑256 `e67a7befa8f035a0fa0bfe0183e0bbdeb6fa5e97694bf186e838f0449f490cde`, 12,421 bytes. Exact Luna input count is pending.                                                                                            |
+| Transport and limits        | One nonstreaming Responses request. Strict structured output, reasoning `none`, `store: false`, no tools, Standard `service_tier: "default"`, explicit caching with zero breakpoints. One synthesis attempt, zero retries, no fallback, regeneration, hosted dispatch or live calls.                         |
+| Tokens and deadline         | Verify exact-model input count before confirmation and require matching usage at receipt. Ceilings are 110,000 input tokens, 96,000 application context bytes and 8,000 output tokens. Provider ≤95 s, worker budget 115 s, confirmed atomic publication within 120 s of admission.                          |
+| Financial ceiling           | Published Standard short-context USD 0.10 input and 0.50 output per million tokens, with zero cache reads/writes required. USD 0.015000000 at both token ceilings. **Proposed authorization maximum USD 0.035**, contingent on verified intended-project rates, tier, fees, funding and pending commitments. |
+
+[Model and pricing](https://developers.openai.com/api/docs/models/gpt-6-luna) · [Explicit caching](https://developers.openai.com/api/docs/guides/prompt-caching) · [Model selection record](M6-J-001-LA02-production-model-selection.md)
+
+## Confirmation fields
+
+Enter these in the restricted operator record before the owner confirms execution.
+
+- **Exact execution source and entry point.** Pending. Independently review the SHA and artifact-only path, bind the approved worker and fixture to the request SHA, and require a durable single-use claim before provider transport. A changed request requires a new exact binding and count check.
+- **Intended OpenAI scope and verified count.** Pending. Verify organization/project, exact catalog ID, capacity, current lifecycle and applicable project notices through judging. Obtain the exact-model input count for the bound request before seeking synthesis authorization. If the count operation has a charge, it requires its own authority. Verify the Standard account rate and any premium.
+- **Funding and custody.** Pending. Confirm a distinct USD 0.035 maximum allocation for M2 after open commitments, identify stop and reconciliation owners, and name the restricted evidence location. Preserve historical holds and the separate M1 allocation.
+- **Named operator and independent reviewer.** Pending. The operator submits once through the reviewed path. The independent reviewer verifies preflight and scores the batch against the scoped claim revisions and final source turns.
+- **Absolute window and owner confirmation.** Pending. Record start and end in SAST and UTC, then record separate written owner confirmation naming this M2 scope, exact source and request, intended project, operator, reviewer, window and USD 0.035 maximum.
+
+## Acceptance and stop
+
+Require one completed response from the exact model, compatible reported Standard billing, complete pricing-attributable usage and verified zero cache reads and writes. Record each timing bound and verify one atomic commit of the knowledge document, business rules, process workflow, knowledge graph, knowledge gap report and interview summary. The independent reviewer follows the evidence to exact eligible revisions and final scoped turns. Require at least 90% human-adjudicated faithfulness, zero unsupported authoritative assertions and zero fabricated source references. Verify the 30-day rule, dual approval and unknown expiry owner. Keep the request ID, timings, accounting, batch evidence and signed verdict in restricted custody. [Artifact adjudication criteria](../runbooks/m6-d-human-adjudication.md#artifacts) · [Publication deadline safeguards](../acceptance/M4-R01-V01-publication-deadline-verification.md)
+
+Stop before submission on any unresolved confirmation field, consumed claim or mismatch. After submission, stop on timeout, invalid output, overage, uncertain response or commit, identity or receipt mismatch, lost authority, or failed adjudication. The attempt stays consumed. Keep any unsettled exposure reserved. Stop after one accepted result as well. Any further request requires separate owner authority. This record leaves the earlier release-model pilot and Approvals A–D on hold.

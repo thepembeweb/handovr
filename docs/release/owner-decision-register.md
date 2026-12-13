@@ -63,3 +63,14 @@ On 13 December 2026 SAST, the assignment owner authorized preparation from PR #4
 ## M6-J-001-LA01 conditional owner decisions — 13 December 2026 (SAST)
 
 Both production model selections remain pending. The owner conditionally approved A (protected deployment and migration, up to USD 5.00), B (routing and isolated judge provisioning), C (one bounded independent journey, up to USD 0.60) and D (judging operations, up to USD 36.00) within the existing packet. All remain on execution hold until exact targets, prerequisites, operators and the absolute execution window are verified and the restricted checkpoint is confirmed. No provider operation, funding deposit, demonstration capture or release of historical holds is authorized now. [Conditional decision record](M6-J-001-LA01-owner-conditional-decisions.md)
+
+## M6-J-001-LA02 owner model decisions — 13 December 2026 (SAST)
+
+The owner approved `gpt-5.4-mini-2026-03-17` for **M1 discovery** and `gpt-6-luna` for **M2 artifacts**. The owner directed preparation of two separate, one-attempt, zero-retry qualification authorizations and retained the execution hold for paid inference and Approvals A–D.
+
+| Decision       | Owner-selected model      | Remaining release gate                                                                                                                                                                                                                          |
+| -------------- | ------------------------- | ----------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| M1 · Discovery | `gpt-5.4-mini-2026-03-17` | Confirm the separate bounded M1 execution particulars and accept its evidence independently before production admission. [Discovery authorization draft](M6-J-001-LA02-M1-discovery-qualification-authorization.md)                             |
+| M2 · Artifacts | `gpt-6-luna`              | Verify the exact input count, confirm the separate bounded M2 execution particulars and accept its evidence independently before production admission. [Artifact authorization draft](M6-J-001-LA02-M2-artifact-qualification-authorization.md) |
+
+No qualification spending or model promotion follows from the model selections. A–D remain conditional and on execution hold. Preserve the historical OpenAI and Twilio holds. [Model selection](M6-J-001-LA02-production-model-selection.md) · [Operational checkpoint](M6-J-001-LA02-operational-activation-checkpoint.md)
