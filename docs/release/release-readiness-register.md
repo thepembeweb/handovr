@@ -44,3 +44,7 @@ A locally audited accepted-baseline source export is available for review. The r
 ## M6-I-001 disposition update
 
 The current intersection of external requirements, internal release gates and the owner-approved deferrals is indexed in the [M6-I-001 scope disposition](M6-I-001-release-scope-disposition.md). The original rows and their acceptance scopes above remain the historical register. The proposed release source and its blockers are recorded in the [current candidate assessment](M6-I-001-final-candidate-readiness.md).
+
+## M6-J-001 preparation update
+
+The owner-directed proposed candidate is `6162df1c1bb5a718279f842635330d543c2babce`. Both exact local package identities are recorded. Hosted staging, runtime configuration, judge access and live verification remain pending. Production model eligibility through 17 February and judge-free telephone access require resolution before rollout. Historical engineering gates remain open under [the deferral record](M6-J-001-post-release-deferral-record.md). [Readiness and ordered execution](M6-J-001-release-deployment-readiness.md) · [Candidate identity](M6-J-001-deployment-candidate-manifest.md)
