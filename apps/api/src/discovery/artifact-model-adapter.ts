@@ -10,6 +10,7 @@ import {
   openAiProfileRequestOptions,
   openAiStructuredEnvelope,
   readOpenAiResponseAccounting,
+  type OpenAiPricingObserver,
   resolveOpenAiTransport,
 } from "./openai-responses.js";
 import {
@@ -124,6 +125,7 @@ export function openAiArtifactModel(
     outputTokens?: number | undefined;
   },
   transport?: typeof fetch,
+  observePricing?: OpenAiPricingObserver,
 ): ArtifactGenerationModel {
   const profile = resolveOpenAiProfile(
     "artifact",
@@ -171,7 +173,12 @@ export function openAiArtifactModel(
         if (signal.aborted) return aborted();
         confirmed = true;
         const { usage, accounting, acceptsMetadata } =
-          readOpenAiResponseAccounting(payload, profile, outputCeiling);
+          readOpenAiResponseAccounting(
+            payload,
+            profile,
+            outputCeiling,
+            observePricing,
+          );
         const metadata = { usage, accounting };
         const content = readProposalText(payload, profile);
         if (!acceptsMetadata || content === undefined)

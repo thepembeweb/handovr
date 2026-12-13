@@ -1,3 +1,5 @@
+import { createPublicKey, verify } from "node:crypto";
+import { Buffer } from "node:buffer";
 import { z } from "zod";
 import { parseUsdNano, usdNano } from "./financial-decimal.mjs";
 import {
@@ -15,6 +17,51 @@ const commit = z.string().regex(/^[a-f0-9]{40}$/u);
 const uuid = z.string().uuid();
 const label = z.string().trim().min(1).max(200);
 const instant = z.string().datetime().transform(Date.parse);
+const signature = z.string().regex(/^[A-Za-z0-9+/]{86}==$/u);
+const signer = z.object({ name: label, publicKey: z.string().min(1) }).strict();
+const signingPolicy = z.object({ owner: signer, reviewer: signer }).strict();
+
+// Populate only in reviewed source after the owner names both signers and
+// independently verifies their public keys. The operator environment cannot override them.
+export const qualificationSigningPolicy = Object.freeze({
+  owner: null,
+  reviewer: null,
+});
+
+export function qualificationSigningBytes(record) {
+  const facts = Object.fromEntries(
+    Object.entries(record).filter(
+      ([field]) => !["ownerSignature", "reviewerSignature"].includes(field),
+    ),
+  );
+  return Buffer.from("handovr-la02-authorization-v1\n" + JSON.stringify(facts));
+}
+
+export function validateQualificationSigningPolicy(policy) {
+  const approved = signingPolicy.parse(policy);
+  const owner = createPublicKey(approved.owner.publicKey);
+  const reviewer = createPublicKey(approved.reviewer.publicKey);
+  if (
+    owner.asymmetricKeyType !== "ed25519" ||
+    reviewer.asymmetricKeyType !== "ed25519" ||
+    approved.owner.name.toLowerCase() ===
+      approved.reviewer.name.toLowerCase() ||
+    owner
+      .export({ format: "der", type: "spki" })
+      .equals(reviewer.export({ format: "der", type: "spki" }))
+  )
+    throw new Error(
+      "Qualification requires distinct reviewed owner and reviewer signing identities.",
+    );
+  return { approved, owner, reviewer };
+}
+
+function verifies(bytes, encoded, key) {
+  const value = Buffer.from(encoded, "base64");
+  return (
+    value.toString("base64") === encoded && verify(null, bytes, key, value)
+  );
+}
 const scope = z
   .object({
     organization: z.string().regex(/^org[-_][A-Za-z0-9_-]+$/u),
@@ -27,6 +74,7 @@ export const qualificationSlots = {
     fixtureWorkload: "discovery",
     approvalId: "c4f46991-503d-45d7-a266-76c24ff42699",
     reportId: "0f00d66a-21cb-4814-a8c5-08cc7ac04597",
+    intentId: "7f2c975c-c55e-438c-bf15-668d36b5b4eb",
     ref: qualificationRefs.m1,
     requestSha256:
       "75dd3b64addeb506ce17c174cf24472b974c96babd90b6d01f2d4dc1b683941a",
@@ -40,6 +88,8 @@ export const qualificationSlots = {
     fixtureWorkload: "artifact",
     approvalId: "50625a88-2fef-48e5-a45c-650242fb9e97",
     reportId: "1375a85e-7663-456d-b26c-2671b552a869",
+    intentId: "68376cc7-7c40-413e-a522-c98fcc8debef",
+    fixtureMarker: "handovr-la02-m2-supplier-v1",
     ref: qualificationRefs.m2,
     requestSha256:
       "e67a7befa8f035a0fa0bfe0183e0bbdeb6fa5e97694bf186e838f0449f490cde",
@@ -59,6 +109,11 @@ const approvalSchema = z
     workload: qualificationWorkload,
     exactSource: commit,
     requestSha256: sha,
+    owner: label,
+    ownerSignature: signature,
+    reviewerSignature: signature,
+    claimRef: label,
+    credentialSha256: sha,
     ownerConfirmationRef: label,
     independentReviewRef: label,
     operator: label,
@@ -78,11 +133,17 @@ const approvalSchema = z
         reviewedAtUtc: instant,
         reviewRef: label,
         noBypassReviewed: z.literal(true),
+        privateRepositoryEnforcementVerified: z.literal(true),
+        enforcementEvidenceRef: label,
       })
       .strict(),
-    localDatabase: z
-      .string()
-      .regex(/^handovr_la02_[a-z0-9_]+$/u)
+    localArtifact: z
+      .object({
+        database: z.string().regex(/^handovr_la02_[a-z0-9_]+$/u),
+        endpointSha256: sha,
+        fixtureMarker: label,
+      })
+      .strict()
       .optional(),
     confirmedAtUtc: instant,
     startsAtUtc: instant,
@@ -128,6 +189,19 @@ export async function prepareQualification(workload) {
 export function verifyQualificationRecords(raw, proof, slot, identity, now) {
   const a = approvalSchema.parse(raw);
   const e = evidenceSchema.parse(proof);
+  const { approved, owner, reviewer } = validateQualificationSigningPolicy(
+    identity.signingPolicy,
+  );
+  const bytes = qualificationSigningBytes(raw);
+  if (
+    a.owner !== approved.owner.name ||
+    a.reviewer !== approved.reviewer.name ||
+    !verifies(bytes, a.ownerSignature, owner) ||
+    !verifies(bytes, a.reviewerSignature, reviewer)
+  )
+    throw new Error(
+      "Qualification requires valid owner and independent-review signatures.",
+    );
   const price = slot.profile.model.pricing;
   const ceiling = parseUsdNano(slot.maximumUsd);
   if (
@@ -137,10 +211,13 @@ export function verifyQualificationRecords(raw, proof, slot, identity, now) {
     a.operator !== identity.operator ||
     a.host !== identity.host ||
     a.reviewer.toLowerCase() === a.operator.toLowerCase() ||
+    a.claimRef !== slot.ref ||
+    a.credentialSha256 !== identity.credentialSha256 ||
     a.requestSha256 !== slot.requestSha256 ||
     a.exactInputTokens !== slot.exactInputTokens ||
     a.maximumUsd !== ceiling ||
-    Boolean(a.localDatabase) !== (a.workload === "m2") ||
+    Boolean(a.localArtifact) !== (a.workload === "m2") ||
+    a.localArtifact?.fixtureMarker !== slot.fixtureMarker ||
     e.runId !== a.evidenceId ||
     pilotSha256(JSON.stringify(proof)) !== a.evidenceSha256 ||
     e.workload !== a.workload ||

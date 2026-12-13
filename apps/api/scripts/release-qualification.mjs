@@ -7,6 +7,7 @@ import { releaseQualificationAuthority } from "./release-model-pilot-authority.m
 import {
   prepareQualification,
   qualificationWorkload,
+  qualificationSigningPolicy,
 } from "./release-qualification-approval.mjs";
 import { localArtifactQualification } from "./release-qualification-artifact.mjs";
 import { runQualification } from "./release-qualification-run.mjs";
@@ -83,7 +84,7 @@ try {
     const stop = new AbortController();
     for (const event of ["SIGINT", "SIGTERM"])
       process.once(event, () => stop.abort());
-    const runArtifactWorker =
+    const artifactWorker =
       workload === "m2"
         ? localArtifactQualification(
             process.env.HANDOVR_LA02_ARTIFACT_DATABASE_URL,
@@ -105,7 +106,8 @@ try {
           send: globalThis.fetch,
         }),
         records: qualityRecordStorage({ root: operator.homedir }),
-        runArtifactWorker,
+        artifactWorker,
+        signingPolicy: qualificationSigningPolicy,
       },
     );
     console.log(JSON.stringify(result));

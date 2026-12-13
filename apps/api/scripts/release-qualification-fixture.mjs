@@ -1,3 +1,4 @@
+import { qualificationSlots } from "./release-qualification-approval.mjs";
 import { randomUUID } from "node:crypto";
 import {
   insertProject,
@@ -12,7 +13,8 @@ import {
 import { localArtifactDatabase } from "./release-qualification-artifact.mjs";
 
 export async function stageArtifactQualification(connectionString) {
-  const { pool, database } = localArtifactDatabase(connectionString);
+  const { pool, database, endpointSha256 } =
+    localArtifactDatabase(connectionString);
   try {
     await transaction(pool, async (client) => {
       await client.query("SELECT pg_advisory_xact_lock(6613002)");
@@ -107,14 +109,20 @@ export async function stageArtifactQualification(connectionString) {
         [
           ...keys,
           job.id,
-          job.idempotencyKey,
+          qualificationSlots.m2.fixtureMarker,
           source.sourceRevision,
           source.sourceReviewRevision,
           source.sourceSequence,
         ],
       );
     });
-    return { database, status: "staged", providerRequests: 0 };
+    return {
+      database,
+      endpointSha256,
+      fixtureMarker: qualificationSlots.m2.fixtureMarker,
+      status: "staged",
+      providerRequests: 0,
+    };
   } finally {
     await pool.end();
   }

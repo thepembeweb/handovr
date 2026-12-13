@@ -106,8 +106,9 @@ function githubAttemptAuthority({ token, send }, refs, exact = false) {
         parsed.data.conditions.ref_name.include.includes(name),
       ) ||
       (exact &&
-        (parsed.data.conditions.ref_name.include.length !==
-          Object.keys(refs).length ||
+        (parsed.data.bypass_actors === undefined ||
+          parsed.data.conditions.ref_name.include.length !==
+            Object.keys(refs).length ||
           parsed.data.rules.some((rule) => rule.type === "creation"))) ||
       !["update", "deletion"].every((type) =>
         parsed.data.rules.some((rule) => rule.type === type),
@@ -119,13 +120,48 @@ function githubAttemptAuthority({ token, send }, refs, exact = false) {
     signal.throwIfAborted();
   }
 
+  async function verifySource(sourceSha, signal) {
+    const [repositoryResponse, response] = await Promise.all([
+      request("", { method: "GET", signal }),
+      request("/git/ref/heads/main", { method: "GET", signal }),
+    ]);
+    if (repositoryResponse.status !== 200)
+      throw new Error(
+        "Qualification repository privacy could not be confirmed.",
+      );
+    const repo = await repositoryResponse.json();
+    if (repo?.full_name !== repository || repo.private !== true)
+      throw new Error("Qualification expected the private Handovr repository.");
+    if (response.status !== 200)
+      throw new Error(
+        "Qualification source could not be read from GitHub main.",
+      );
+    const current = refSchema.safeParse(await response.json());
+    if (
+      !current.success ||
+      current.data.ref !== "refs/heads/main" ||
+      current.data.object.sha !== sourceSha
+    )
+      throw new Error("Qualification source differs from GitHub main.");
+    signal.throwIfAborted();
+  }
+
   return {
     verifyProtection,
-    async claim({ workload, sourceSha, protection }, signal) {
+    ...(exact && { verifySource }),
+    async claim({ workload, sourceSha, protection, beforeCreate }, signal) {
       if (!Object.hasOwn(refs, workload) || !/^[a-f0-9]{40}$/u.test(sourceSha))
         throw new Error("Invalid shared pilot claim.");
       const ref = refs[workload];
       await verifyProtection(protection, signal);
+      if (exact) {
+        await verifySource(sourceSha, signal);
+        if (typeof beforeCreate !== "function")
+          throw new Error(
+            "Qualification claim requires a final admission check.",
+          );
+        beforeCreate();
+      }
 
       // GitHub creates a reference only if it is absent. A lookup followed
       // by an update would let concurrent hosts both enter the model route.
