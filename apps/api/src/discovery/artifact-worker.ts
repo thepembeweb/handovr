@@ -64,7 +64,7 @@ async function boundedModel(
   const monitorSignal = AbortSignal.any([watcher.signal, signal]);
   const timer = setTimeout(() => timeout.abort(), remainingMs(window));
   let entered = false;
-  const cancelled = (): ArtifactModelResult => ({
+  const cancelled = (): Extract<ArtifactModelResult, { ok: false }> => ({
     ok: false,
     code:
       timeout.signal.aborted || remainingMs(window) === 0
@@ -87,13 +87,14 @@ async function boundedModel(
   });
 
   let onAbort: (() => void) | undefined;
+  let result: ArtifactModelResult;
   try {
     const interruption = new Promise<ArtifactModelResult>((resolve) => {
       onAbort = () => resolve(cancelled());
       if (signal.aborted) onAbort();
       else signal.addEventListener("abort", onAbort, { once: true });
     });
-    const result = await Promise.race([
+    result = await Promise.race([
       interruption,
       Promise.resolve()
         .then(() => {
@@ -103,17 +104,27 @@ async function boundedModel(
           )
             return cancelled();
           entered = true;
-          return model.generate(context, signal);
+          return model.generate(context, signal, window.at);
         })
         .catch(() => FAILURE),
     ]);
-    return { result, entered };
   } finally {
     watcher.abort();
     clearTimeout(timer);
     if (onAbort) signal.removeEventListener("abort", onAbort);
     await monitor;
   }
+  if (result.ok && (signal.aborted || remainingMs(window) === 0))
+    return {
+      result: {
+        ...cancelled(),
+        usage: result.usage,
+        accounting: result.accounting,
+        responseConfirmed: true,
+      },
+      entered,
+    };
+  return { result, entered };
 }
 
 export type ArtifactWorkerBudget = {

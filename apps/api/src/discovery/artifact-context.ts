@@ -62,6 +62,7 @@ export interface ArtifactGenerationModel {
   generate(
     context: ArtifactContext,
     signal: AbortSignal,
+    deadlineAt?: number,
   ): Promise<ArtifactModelResult>;
 }
 
