@@ -10,22 +10,57 @@ import {
 } from "node:fs";
 import { dirname, isAbsolute, relative, resolve, sep } from "node:path";
 import { fileURLToPath } from "node:url";
+import { parseArgs } from "node:util";
 
 const repository = fileURLToPath(new URL("../", import.meta.url));
 const policy = new URL("../docs/release/public-candidate/", import.meta.url);
-const { source, files, documents, excludedCategories } = JSON.parse(
-  readFileSync(new URL("scope.json", policy), "utf8"),
-);
-const [requested, date, ...extra] = process.argv.slice(2);
+const {
+  positionals: [requested, date, ...extra],
+  values: { source: requestedSource },
+} = parseArgs({
+  allowPositionals: true,
+  options: { source: { type: "string" } },
+});
 assert.ok(
   requested && /^\d{4}-\d{2}-\d{2}$/u.test(date) && !extra.length,
-  "Usage: node scripts/export-public-candidate.mjs OUTPUT YYYY-MM-DD",
+  "Usage: node scripts/export-public-candidate.mjs OUTPUT YYYY-MM-DD [--source COMMIT]",
 );
-assert.match(source, /^[0-9a-f]{40}$/u);
 
 function git(...args) {
   return execFileSync("git", args, { cwd: repository });
 }
+
+function policyFile(name) {
+  return requestedSource
+    ? git(
+        "cat-file",
+        "blob",
+        requestedSource + ":docs/release/public-candidate/" + name,
+      )
+    : readFileSync(new URL(name, policy));
+}
+
+if (requestedSource !== undefined) {
+  assert.match(requestedSource, /^[0-9a-f]{40}$/u);
+  assert.equal(
+    git("cat-file", "-t", requestedSource).toString().trim(),
+    "commit",
+  );
+}
+const scopeBytes = policyFile("scope.json");
+const scope = JSON.parse(scopeBytes);
+const source = requestedSource ?? scope.source;
+assert.match(source, /^[0-9a-f]{40}$/u);
+const releaseScopeBytes = requestedSource
+  ? policyFile("release-scope.json")
+  : null;
+const releaseScope = releaseScopeBytes && JSON.parse(releaseScopeBytes);
+const files = [...scope.files, ...(releaseScope?.additionalFiles ?? [])];
+const documents = releaseScope?.documents ?? scope.documents;
+const excludedCategories = [
+  ...scope.excludedCategories,
+  ...(releaseScope?.excludedCategories ?? []),
+];
 
 const destination = resolve(requested);
 const canonical = resolve(
@@ -95,7 +130,25 @@ for (const path of Object.keys(documents)) {
   validatePath(path);
   const document = documents[path];
   assert.match(document, /^[\w-]+\.md$/u, "Expected public document template");
-  included.set(path, { contents: readFileSync(new URL(document, policy)) });
+  included.set(path, { contents: policyFile(document) });
+}
+
+if (releaseScope) {
+  const path = "apps/api/package.json";
+  const original = included.get(path);
+  assert.ok(original?.sourceBlob, "Expected an exact API package manifest");
+  const publicPackage = JSON.parse(original.contents);
+  for (const script of releaseScope.omittedApiScripts) {
+    assert.ok(
+      Object.hasOwn(publicPackage.scripts, script),
+      "Missing private API script: " + script,
+    );
+    delete publicPackage.scripts[script];
+  }
+  included.set(path, {
+    contents: Buffer.from(JSON.stringify(publicPackage, null, 2) + "\n"),
+    derivedFromSourceBlob: original.sourceBlob,
+  });
 }
 
 const excluded = [...tree.keys()].filter((path) => !files.includes(path));
@@ -129,16 +182,28 @@ for (const [path, { contents }] of included) {
   );
 }
 
+const exactSourceFiles = [...included.values()].filter(
+  ({ sourceBlob }) => sourceBlob,
+).length;
 const manifest = {
   engineeringSourceSha: source,
+  ...(releaseScopeBytes
+    ? {
+        exportPolicy: {
+          scopeSha256: sha256(scopeBytes),
+          releaseScopeSha256: sha256(releaseScopeBytes),
+        },
+      }
+    : {}),
   preparedOn: date,
   publicationApproval:
     "Pending owner scope, rights, license, and exact final release approval",
   engineeringTrackedFiles: tree.size,
-  exactSourceFiles: files.length,
+  exactSourceFiles,
   excludedEngineeringFiles: excluded.length,
-  applicationSourceEquivalence:
-    "Included application source, tests and build inputs match the named Git tree byte-for-byte",
+  applicationSourceEquivalence: releaseScope
+    ? "Included application source and tests match the named Git tree. The API manifest omits private operator entry points."
+    : "Included application source, tests and build inputs match the named Git tree byte-for-byte",
   dependencyLock: {
     gitBlob: lockfile.sourceBlob,
     sha256: sha256(lockfile.contents),
@@ -148,11 +213,14 @@ const manifest = {
     count,
   })),
   documentationSubstitutionsAndAdditions: Object.keys(documents),
-  files: [...included].map(([path, { contents, sourceBlob }]) => ({
-    path,
-    sha256: sha256(contents),
-    ...(sourceBlob ? { sourceBlob } : {}),
-  })),
+  files: [...included].map(
+    ([path, { contents, sourceBlob, derivedFromSourceBlob }]) => ({
+      path,
+      sha256: sha256(contents),
+      ...(sourceBlob ? { sourceBlob } : {}),
+      ...(derivedFromSourceBlob ? { derivedFromSourceBlob } : {}),
+    }),
+  ),
 };
 writeFileSync(
   resolve(canonical, "release-provenance.json"),
@@ -162,7 +230,7 @@ writeFileSync(
 console.log(
   JSON.stringify({
     source,
-    exactSourceFiles: files.length,
+    exactSourceFiles,
     excludedEngineeringFiles: excluded.length,
     candidateFiles: included.size + 1,
     lockfileSha256: manifest.dependencyLock.sha256,

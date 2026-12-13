@@ -12,6 +12,7 @@
       "m6-g-la01-nano-discovery-screen": false,
       "m6-g-la01-owner-r02-delayed-posting-policy": false,
       "m6-i-001-release-scope-candidate-readiness": false,
+      "codex/m6-i-002-release-candidate-freeze": false,
       "codex/m6-c-la02-approval-b-offline": false,
       "codex/m6-c-la02-owner-decision-record": false,
       "codex/m6-g-la01-r02-delayed-posting-implementation": false,

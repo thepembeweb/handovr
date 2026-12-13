@@ -138,7 +138,7 @@ describe("allowlisted OpenAI profiles", () => {
     ).toBe(legacyOpenAiModel);
   });
 
-  it("accepts an explicit durable Nano selection through local and packaged config", () => {
+  it("keeps local Nano configuration and rejects it for production voice", () => {
     const env = Object.fromEntries(
       Object.entries({
         ...config,
@@ -154,13 +154,18 @@ describe("allowlisted OpenAI profiles", () => {
         value === undefined ? value : String(value),
       ]),
     );
+    const loaded = loadEnvironment({ ...env, VERCEL: "0" });
+    expect(loaded.voice).toMatchObject({
+      OPENAI_DISCOVERY_PROFILE: nanoDiscoveryProfile,
+      OPENAI_ARTIFACT_PROFILE: legacyArtifactProfile,
+      OPENAI_TIMEOUT_MS: 6500,
+    });
+    for (const production of [{ VERCEL: "1" }, { NODE_ENV: "production" }]) {
+      expect(() => loadEnvironment({ ...env, ...production })).toThrow(
+        "OpenAI profile " + nanoDiscoveryProfile + " is evaluation-only",
+      );
+    }
     for (const VERCEL of ["0", "1"]) {
-      const loaded = loadEnvironment({ ...env, VERCEL });
-      expect(loaded.voice).toMatchObject({
-        OPENAI_DISCOVERY_PROFILE: nanoDiscoveryProfile,
-        OPENAI_ARTIFACT_PROFILE: legacyArtifactProfile,
-        OPENAI_TIMEOUT_MS: 6500,
-      });
       const defaults = loadEnvironment({
         ...env,
         VERCEL,

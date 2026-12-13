@@ -259,7 +259,9 @@ try {
 }
 const streamModule = new URL("voice/stream.func/index.mjs", root);
 Object.assign(process.env, fixture, {
-  DATABASE_URL: "postgresql://127.0.0.1:1/handovr_m1",
+  VERCEL: "1",
+  DATABASE_URL:
+    "postgresql://example-pooler.region.neon.tech/fixture?sslmode=verify-full",
   VOICE_DISCOVERY_MODE: "durable",
   ARTIFACT_GENERATION_ENABLED: "true",
 });
@@ -273,22 +275,38 @@ globalThis.fetch = () => {
   throw new Error("Fetch called during offline profile startup check");
 };
 try {
-  for (const [selector, profile] of [
-    ["OPENAI_DISCOVERY_PROFILE", "openai-5.4-mini-discovery-v1"],
-    ["OPENAI_ARTIFACT_PROFILE", "openai-6-luna-artifact-v1"],
+  for (const [selector, profile, restriction] of [
+    [
+      "OPENAI_DISCOVERY_PROFILE",
+      "openai-5.4-mini-discovery-v1",
+      "offline-only",
+    ],
+    ["OPENAI_ARTIFACT_PROFILE", "openai-6-luna-artifact-v1", "offline-only"],
+    [
+      "OPENAI_DISCOVERY_PROFILE",
+      "openai-6-luna-discovery-v1",
+      "evaluation-only",
+    ],
+    [
+      "OPENAI_DISCOVERY_PROFILE",
+      "openai-5.4-nano-discovery-v1",
+      "evaluation-only",
+    ],
   ]) {
     process.env[selector] = profile;
     // Evaluate the bundle anew for each independent configuration.
     const bundle = new URL(streamModule);
     bundle.searchParams.set("offlineProfile", profile);
     await assert.rejects(import(bundle), (error) =>
-      error.message.includes("OpenAI profile " + profile + " is offline-only"),
+      error.message.includes(
+        "OpenAI profile " + profile + " is " + restriction,
+      ),
     );
     delete process.env[selector];
   }
   assert.equal(unexpectedRequests, 0);
   console.log(
-    "Vercel voice bundle rejects both offline pilot profiles before transport.",
+    "Vercel production startup rejects all registered evaluation profiles before transport.",
   );
 } finally {
   globalThis.fetch = smokeFetch;

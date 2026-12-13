@@ -26,7 +26,7 @@ Run the release check with the date since which official lifecycle evidence must
 pnpm --filter @handovr/api model:readiness --verified-since 2026-12-09
 ```
 
-Nano is discovery-only and evaluation-only. Its selector fits the existing durable configuration, while paid diagnostic admission is disabled for Nano in the current source. M6-G-LA01 specifies a separately reviewed one-request screen and requires owner authorization and financial reconciliation. The Luna procedure below retains its historical scope. [M6-G preparation and future screening plan](../acceptance/M6-G-nano-discovery-candidate-preparation.md#future-m6-g-la01-representative-screen)
+Nano is discovery-only and evaluation-only. Its selector remains available for offline configuration. Production voice rejects every evaluation-only profile, and paid diagnostic admission remains disabled for Nano in the current source. M6-G-LA01 specifies a separately reviewed one-request screen and requires owner authorization and financial reconciliation. The Luna procedure below retains its historical scope. [M6-G preparation and future screening plan](../acceptance/M6-G-nano-discovery-candidate-preparation.md#future-m6-g-la01-representative-screen)
 
 ### Offline release-model pilot
 

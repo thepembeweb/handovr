@@ -18,7 +18,6 @@ import {
 import { comparisonFixtureRevision } from "../src/discovery/diagnostic-comparison.ts";
 import { discoveryStreamingRequestBody } from "../src/discovery/diagnostic-stream.ts";
 import { discoveryRequestBody } from "../src/discovery/model-adapter.ts";
-import { runNanoScreen } from "./discovery-nano-screen.mjs";
 import { readGold } from "../../../packages/discovery/tests/evaluation/evaluation.ts";
 import {
   scriptedModel,
@@ -83,6 +82,7 @@ if (mode === "authorized_live_provider" || mode === "nano_one_request_screen") {
       liveArguments,
     };
     if (mode === "nano_one_request_screen") {
+      const { runNanoScreen } = await import("./discovery-nano-screen.mjs");
       const { report, exitCode } = await runNanoScreen({
         args: liveArguments,
         apiKey: options.apiKey,
