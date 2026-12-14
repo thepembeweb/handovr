@@ -1,12 +1,24 @@
 # Handovr
 
-Handovr conducts voice interviews with subject matter experts and turns their spoken knowledge into evidence-linked drafts. A knowledge manager sets up an interview in Studio. Signed Twilio Conversation Relay ingress accepts a short-lived invitation and records consent before discovery. Application code validates proposed changes against project scope, interview lifecycle and eligible source turns.
+Handovr is a voice-first handover tool. It interviews subject matter experts by phone and turns their knowledge into drafts that a knowledge manager can check against the conversation.
 
-Studio presents a knowledge document, business rules, process workflow, knowledge graph, knowledge gap report, and interview summary, including the transcript when eligible turns are available. Reviewers can follow a claim to its source turn, record a decision, and explicitly regenerate affected drafts. [Architecture](docs/architecture/overview.md)
+A handover checklist can explain the usual process and miss what happens when an approval is delayed or two rules conflict. Handovr asks follow-up questions, records what the caller said, and gives the next person a way to see the supporting evidence and the questions that are still open.
 
-## Run locally
+## How it works
 
-Use Node 22.19.0 and pnpm 10.28.1 from the repository root.
+1. In Studio, a knowledge manager creates a project, adds a participant, and issues a short-lived, single-use interview invitation.
+2. The participant calls the configured Twilio number. Signed admission binds the call to the interview, and AI and transcription disclosure and consent precede discovery.
+3. Handovr asks contextual follow-up questions. It validates structured model proposals against the interview's scope and eligible conversation turns before updating durable state.
+4. A generation job creates versioned drafts for the knowledge document, business rules, process workflow, knowledge graph, gap report, and interview summary with transcript evidence.
+5. In Studio, a reviewer can follow a claim to the source turn, record a decision or correction, and explicitly regenerate affected drafts while retaining the earlier versions.
+
+## Architecture
+
+Twilio Voice and Conversation Relay connect the call to a TypeScript and Fastify API. LangGraph orchestrates discovery, OpenAI adapters propose structured updates, and Zod validates the runtime contracts. PostgreSQL stores scoped evidence, claims, and generation jobs. React, Vite, and Tailwind power Studio. The deployment design uses Vercel and Neon PostgreSQL. [Architecture overview](docs/architecture/overview.md)
+
+## Set up locally
+
+Use Node.js **22.19.0** and pnpm **10.28.1**. From the repository root, install the locked dependencies and start the API.
 
 ```powershell
 corepack enable
@@ -14,27 +26,38 @@ pnpm install --frozen-lockfile
 pnpm --filter @handovr/api dev
 ```
 
-With voice and Studio disabled by default, open `http://127.0.0.1:3001/api/health`. [Environment settings](.env.example)
+With the default configuration, Studio and voice are disabled and the API starts without provider credentials. Open the health endpoint in a browser or check it from a second PowerShell window.
 
-Use disposable PostgreSQL 17 for the [local Studio setup](docs/runbooks/m5-local-studio.md) and [Chromium journey](docs/runbooks/m5-browser-testing.md). The browser tests use signed local voice events, loopback Relay and scripted model responses. Set `M1_TEST_DATABASE_URL` to the disposable database before the integration or browser tests.
+```powershell
+Invoke-RestMethod http://127.0.0.1:3001/api/health
+```
+
+For Studio, use the [local setup runbook](docs/runbooks/m5-local-studio.md). It starts disposable PostgreSQL 17, applies the checked-in SQL migrations, provisions a synthetic manager, and starts the API and Vite. Use [.env.example](.env.example) as the configuration reference. The API's dev command reads an optional root `.env`. Keep provider credentials, database URLs, and invitation codes in private configuration.
+
+## Run tests and try the demo
 
 ```powershell
 pnpm format:check
 pnpm lint
 pnpm typecheck
 pnpm test
-pnpm test:e2e
 pnpm build
-pnpm --filter @handovr/web typecheck
-pnpm --filter @handovr/api voice:vercel
-pnpm --filter @handovr/api voice:vercel --voice-only
-node apps/api/scripts/smoke-vercel.mjs --voice-only
 ```
 
-The Studio package includes the browser app and protected API routes. The voice-only package exposes signed voice ingress. Keep deployment configuration, credentials, invitations and participant data out of source control.
+For a local preview of discovery and artifact creation, run these deterministic, scripted scenarios.
 
-## Testing and license
+```powershell
+pnpm discovery:simulate
+pnpm discovery:evaluate
+pnpm artifacts:evaluate
+```
 
-Read the [judge testing instructions](docs/judge-testing.md) for the testing journey. The release operator supplies verified dial-in and protected access through the official testing instructions. Local scripted tests exercise the integration with synthetic data.
+The [Chromium walkthrough](docs/runbooks/m5-browser-testing.md) exercises the Studio workflow from invitation through evidence review. It uses disposable PostgreSQL, signed loopback voice events, a local WebSocket, and scripted model responses. Set `M1_TEST_DATABASE_URL` to the disposable database for PostgreSQL integration tests and the browser walkthrough. For the competition testing workflow, see the [judge testing guide](docs/judge-testing.md).
 
-[MIT License](LICENSE) · [Third-party notice inventory](THIRD-PARTY-NOTICES-PROPOSED.md) · [Source provenance](release-provenance.json)
+## Scope and limitations
+
+The local walkthrough uses fictional data and no live telephone call. A telephone demo requires a configured voice route and provider access. A reviewer should compare generated drafts with the source turns before relying on them. The current workflow focuses on one interview at a time. Outbound calling, long-call continuation, and cross-interview reconciliation are outside the documented MVP.
+
+## License and attribution
+
+[MIT License](LICENSE) · [Third-party components](THIRD-PARTY-NOTICES-PROPOSED.md) · [Source provenance](release-provenance.json)

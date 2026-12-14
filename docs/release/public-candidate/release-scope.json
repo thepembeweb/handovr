@@ -8,7 +8,7 @@
   "excludedCategories": [
     {
       "category": "Private operator commands and their restricted acceptance checks",
-      "pattern": "^apps/api/(?:scripts/(?:discovery-nano-(?:reconciliation|screen|snapshot-policy)|financial-decimal|la02-approval-b-gate|release-model-pilot-(?:approval|authority|csv|execute|run))\\.mjs|tests/(?:discovery-nano-screen|financial-decimal|la02-approval-b-gate|release-model-pilot-run)\\.test\\.mjs)$"
+      "pattern": "^apps/api/(?:scripts/(?:discovery-nano-(?:reconciliation|screen|snapshot-policy)|financial-decimal|la02-approval-b-gate|release-model-pilot-(?:approval|authority|csv|execute|run)|release-qualification(?:-approval|-artifact|-fixture|-run)?)\\.mjs|tests/(?:discovery-nano-screen|financial-decimal|la02-approval-b-gate|release-model-pilot-run|release-qualification)\\.test\\.mjs)$"
     },
     {
       "category": "Engineering public-source export tooling",

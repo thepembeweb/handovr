@@ -1,6 +1,6 @@
 # Run Studio locally
 
-Use Node 22, pnpm 10.28.1 and disposable PostgreSQL 17. From the M5 worktree:
+Use Node 22, pnpm 10.28.1 and disposable PostgreSQL 17. Run the following commands from the repository root.
 
 ```powershell
 pnpm install --frozen-lockfile
