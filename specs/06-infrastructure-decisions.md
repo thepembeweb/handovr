@@ -3,9 +3,9 @@ HND-INFRA-001 | 2026-12-08 | Provider decisions confirmed by owner; implementati
 
 ## Confirmed
 - PostgreSQL with Neon; Vercel hosting.
-- Twilio account created, number +18443256107, South African call availability confirmed by owner, promotional credit USD 20.
+- Twilio account and demo voice destination provisioned, South African call availability confirmed by owner, promotional credit USD 20.
 - Hackathon registration and eligibility confirmed by owner.
-- These are owner-reported facts, not independently tested provisioning. No secrets or account identifiers other than the supplied demo phone number. Publicize number only for intended demo.
+- These are owner-reported facts, not independently tested provisioning. Use the private operator-provided voice destination for authorized testing.
 - OpenAI, LangGraph.js and standalone scope retained. Conversation Relay remains preferred pending live acceptance.
 
 ## Vercel
@@ -20,7 +20,7 @@ Use pooled runtime connection string and direct migration connection as appropri
 Tables: users, projects, participants, interviews, conversation_turns, knowledge_claims, claim_evidence, discovery_states, gaps, contradictions, artifacts, artifact_claims, jobs, usage_events, execution_events, review_events. Primary keys, scoped foreign keys, unique provider-event/turn/idempotency keys, revision constraints, indexes by project/interview/status. JSONB for validated structured artifact/profile payloads; relational source links for provenance. Atomic admission and turn application, optimistic revision checks, job claims using transaction/row locks or atomic update with lease token, stale lease recovery and fenced completion. No vector extension required. Migrations repeatable in CI; test constraints, rollback, concurrency, tenant/project isolation, evidence integrity, job retries and deletion against real PostgreSQL.
 
 ## M1 acceptance additions
-Actual deployed Vercel WSS call from supplied number, consent and invite checks, interruption and graceful duration cap, durable state across invocations, measured call latency/cost, protected routes, job dispatch proof of concept. Record plan and region, exact runtime limits, redacted evidence, and credit consumption. If incompatible, report blocker and propose choices; do not claim live acceptance. Neon provisioning and Vercel deployment remain pending verification. No paid upgrades authorized by this decision.
+Actual deployed Vercel WSS call using the operator-provided voice destination, consent and invite checks, interruption and graceful duration cap, durable state across invocations, measured call latency/cost, protected routes, job dispatch proof of concept. Record plan and region, exact runtime limits, redacted evidence, and credit consumption. If incompatible, report blocker and propose choices; do not claim live acceptance. Neon provisioning and Vercel deployment remain pending verification. No paid upgrades authorized by this decision.
 
 ## OpenAI model profiles
 
