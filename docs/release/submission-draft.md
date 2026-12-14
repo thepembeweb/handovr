@@ -1,48 +1,50 @@
 # Devpost submission draft
 
-Use only after verifying the exact deployed candidate, public licensed repository, video and testing details. Replace brackets through the official release process after approval.
+This private draft is ready for content review. Fill the official fields only after approving the exact release, open-source repository, genuine video and judge access. Exact signed-in form labels and additional fields still need verification. [Competition requirements](competition-requirements.md)
 
 ## Project and tagline
 
 **Handovr**
 
-**Human expertise. Captured.**
+Turn expert conversations into structured organizational knowledge.
 
 ## Short description
 
-Handovr interviews subject matter experts by phone, turns their answers into evidence-linked business knowledge, and gives knowledge managers a place to review it.
+Handovr is a voice-first handover tool that interviews subject matter experts by phone and turns the conversation into evidence-linked workflows, business rules and documentation for review in Studio.
 
 ## Inspiration
 
-A handover checklist can capture the normal path and miss the exception that matters. The people who do the work often know which rule applies, which two teams really approve a shortcut, and which step has no owner. We built Handovr to turn that conversation into material the next person can verify and maintain.
+A handover checklist can capture the normal path and miss the exception that matters. The people who do the work usually know which approval applies, what happens when a check fails, and where an ownership question is still open. We built Handovr so the person taking over can use that knowledge and check where it came from.
 
 ## What it does
 
-A Knowledge Manager creates a project and issues a short-lived interview invitation. The expert calls in, hears the AI and transcription disclosure, and gives consent. The interviewer asks focused follow-ups as the expert describes the process. The application uses completed interview turns as evidence, records gaps and flags potential contradictions.
+A knowledge manager creates a project and issues a short-lived interview invitation in Handovr Studio. The expert calls in, hears the AI and transcription disclosure, and gives consent. Handovr asks contextual follow-ups as the expert describes their process, then uses completed interview turns as evidence for structured drafts.
 
-Studio presents a knowledge document, business rules, a process workflow, a knowledge graph, a knowledge gap report, and an interview summary, including the transcript. A reviewer can follow a claim to its source, record a decision, and explicitly regenerate after a change while retaining history. In the fictional supplier-onboarding scenario, the interview can capture a dual approval and a 30-day expiry while leaving enforcement ownership open.
+Studio presents a knowledge document, business rules, a process workflow, a knowledge graph, a gap report and an interview summary with transcript access. A reviewer can follow a claim to its source, record a decision and explicitly regenerate affected drafts while retaining history. In the fictional supplier-onboarding walkthrough, a manager can trace a verification rule to the expert’s words and see what still needs clarification.
 
 ## How we built it
 
-We chose **Track 1 — The Voice AI Agent** and integrated Twilio Conversation Relay for real-time speech recognition, speech synthesis and turn-taking. Signed webhooks handle admission and consent. The WebSocket connects the admitted call to a Fastify application. LangGraph orchestrates adaptive discovery and OpenAI adapters supply structured proposals. TypeScript and Zod enforce typed boundaries. Application policies control transactional changes, and Neon PostgreSQL stores scoped evidence, revisions and jobs. A React and Vite Studio runs on Vercel, with bounded dispatch for artifact generation. [Architecture](../architecture/overview.md)
+We chose **Track 1 — The Voice AI Agent**. Twilio Voice and Conversation Relay connect the caller to a Node.js and Fastify application. Signed webhooks handle admission and consent, and a WebSocket carries the admitted conversation. LangGraph orchestrates adaptive discovery. OpenAI adapters return structured proposals that Handovr validates with Zod and applies through TypeScript application policies. PostgreSQL through Neon stores scoped evidence, claim revisions and jobs. React and Vite power Studio, and the release architecture uses Vercel with bounded artifact dispatch. [Architecture](../architecture/overview.md)
 
-## Challenges, accomplishments and lessons
+## Challenges
 
-A caller may stop while model work is in flight. We made closure durable and fenced late proposals and publication attempts. We also kept each draft tied to exact claim revisions and source turns so later review and regeneration retain traceability. The main lesson was that schema and provenance checks can verify structure and authority, while people still decide whether the evidence supports a claim.
+A caller can ask to stop while model work is in flight. Handovr records closure durably and fences late updates. Keeping each artifact tied to exact claim revisions and source turns also lets Studio show the evidence that supported a draft, even when a later review changes it.
 
-The scripted journey exercises admission, consent, discovery, artifact publication, human review, regeneration and history with disposable PostgreSQL. Controlled staging added scoped admission and consent evidence. Integrated live overlap, audible response timing, silence closure, and real-model quality remain release gates in this draft. Update this section only with accepted evidence for the frozen release.
+## Accomplishments
 
-## What's next
+The integrated local Studio journey exercised invitation, admission, consent, contextual discovery, six artifact views, source-turn navigation, review and retained version history using scripted provider transport. Fill in the actual Twilio journey, contextual follow-up and same-interview publication evidence once the frozen release capture has passed independent review. [Demonstration production plan](M6-J-002-demonstration-production-plan.md)
 
-Complete workload-specific model selection and human quality review, verify the live telephone and support paths on the release candidate, and fund judge access. Possible later work includes longer interview continuity, additional discovery profiles and knowledge reconciliation across experts.
+## What’s next
+
+Complete release verification, capture the genuine walkthrough and confirm funded, free access for judging. Beyond this entry we’re interested in additional discovery profiles and ways for teams to review knowledge across multiple interviews.
 
 ## Testing and links
 
-- Use Studio at `[VERIFIED_STUDIO_URL]` and `[VERIFIED_JUDGE_DIAL_IN]`.
-- Use the free route and support contact at `[VERIFIED_FREE_CALLING_ROUTE]` and `[JUDGE_SUPPORT_CONTACT]`.
-- Read the testing instructions at `[APPROVED_JUDGE_INSTRUCTIONS]`. Dedicated login details delivered through the authorized official testing instructions.
-- Find the public repository and exact source at `[PUBLIC_REPOSITORY_URL]`, `[FROZEN_SOURCE_SHA]`.
-- Watch the public YouTube video at `[VERIFIED_PUBLIC_YOUTUBE_URL]`.
-- See the architecture at `[PUBLIC_ARCHITECTURE_LINK]`.
+- Studio and dedicated testing instructions: `[VERIFIED_STUDIO_URL]` and `[APPROVED_JUDGE_INSTRUCTIONS]`.
+- Project’s Twilio number and verified free route: `[VERIFIED_PROJECT_PHONE]` and `[VERIFIED_FREE_CALLING_ROUTE]`.
+- Testing help: `[JUDGE_SUPPORT_CONTACT]`.
+- Public source and frozen release: `[PUBLIC_REPOSITORY_URL]` and `[FROZEN_SOURCE_SHA]`.
+- Public YouTube demonstration: `[VERIFIED_PUBLIC_YOUTUBE_URL]`.
+- Optional architecture: `[PUBLIC_ARCHITECTURE_LINK]`.
 
-Use the [judge-access draft](../runbooks/m6-judge-access.md) to fill the testing field. Before finalizing, add the owner-verified description of material changes during the event if the original project predates it, any required disclosures from the form, and only approved evidence or assets. Keep credentials and private operational material out of any publicly visible fields.
+Use the [fictional judge scenario](M6-J-002-synthetic-interview-scenario.md#judge-test-guide--future-authorized-access) and [operational judge access plan](M6-J-001-judge-access-plan.md) to fill the testing field. Deliver dedicated login details through the approved official testing instructions after confirming their visibility. Add the owner-verified material changes during the event if the project predates it, and any disclosures required by the signed-in form. Use only approved public assets and evidence.
