@@ -2,13 +2,15 @@
 
 Use Node.js **22.19.0** and pnpm **10.28.1**. Follow the [local Studio runbook](m5-local-studio.md) for a disposable PostgreSQL 17 instance and the scripted journey. The API defaults to credential-free mode with `VOICE_ENABLED=false` and `STUDIO_ENABLED=false`. This guide describes a provider-backed environment. A genuine call, production deployment and public judge journey still require release acceptance.
 
+From the repository root, run `corepack enable` and `pnpm install --frozen-lockfile` before running the operator and build commands below.
+
 ## Prepare accounts and data
 
 1. Use a Vercel project with the Node 22 runtime and a stable HTTPS origin. Verify Fluid Compute and the supported WebSocket function duration for the project. Use a separate Neon database or branch for each staging and production environment, and keep production data out of previews.
 2. Create a Neon PostgreSQL database. Supply the pooled connection URL with `sslmode=verify-full` as `DATABASE_URL`. Studio and Voice must use the same database. Use a separate migration and provisioning identity with a direct Neon URL in `DATABASE_URL_UNPOOLED`. Keep the direct URL in the operator environment.
 3. From an operator shell with the direct URL set, run `pnpm --filter @handovr/api voice:operator migrate`. This applies the checked-in migrations to the selected database. Set `STUDIO_ADMIN_USERNAME` and `STUDIO_ADMIN_PASSWORD` in the same operator environment and run `pnpm --filter @handovr/api studio:provision` to provision the manager. The password must be 15–128 characters. Reprovisioning the same account replaces its password and revokes its sessions. Clear operator credentials from the shell after use.
 4. Have a Twilio account with Programmable Voice, access to Conversation Relay, and a voice-capable number that can receive calls from the intended callers. Use the account SID, Auth Token and E.164 number from that account. Confirm the account can serve the intended testing origins and that any trial or billing restrictions permit the planned calls. [Conversation Relay setup](https://www.twilio.com/docs/voice/twiml/connect/conversationrelay)
-5. Use an OpenAI project and key with access to the exact model for each workload. Select the release-qualified discovery and artifact profile IDs with `OPENAI_DISCOVERY_PROFILE` and `OPENAI_ARTIFACT_PROFILE` in durable mode. For a replacement profile, remove `OPENAI_MODEL`. The example’s pinned legacy model is `gpt-4.1-mini-2025-04-14`. The defaults have not passed the release-readiness check, and production rejects evaluation-only or offline-only selectors. Run `pnpm --filter @handovr/api model:readiness` against the effective model configuration. Model readiness is a configuration check. Live workload qualification is a separate release gate.
+5. Use an OpenAI project and key with access to the exact model for each workload. Select the release-qualified discovery and artifact profile IDs with `OPENAI_DISCOVERY_PROFILE` and `OPENAI_ARTIFACT_PROFILE` in durable mode. For a replacement profile, remove `OPENAI_MODEL`. The example's pinned legacy model is `gpt-4.1-mini-2025-04-14`. Its profiles are `openai-4.1-mini-discovery-v1` and `openai-4.1-mini-artifact-v1`. This candidate has no release-qualified profile pair. Production rejects evaluation-only or offline-only selectors. Run `pnpm --filter @handovr/api model:readiness --verified-since YYYY-MM-DD` against the effective model configuration, using the earliest acceptable lifecycle observation date for the release. Model readiness checks profile and lifecycle metadata. Live workload qualification is a separate release gate.
 
 ## Configure the Vercel environment
 
@@ -34,7 +36,6 @@ Use [.env.example](../../.env.example) for names and defaults. Store credentials
 From the repository root, link the Vercel CLI to the intended project. Apply migrations and configure the environment before deploying the full Studio and Voice package to the intended target. For the Vercel production target, use the production deployment command below. For a preview, omit `--prod` and use its separate environment.
 
 ```powershell
-pnpm install --frozen-lockfile
 vercel link
 pnpm build
 pnpm --filter @handovr/api voice:vercel

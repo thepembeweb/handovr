@@ -52,6 +52,8 @@ pnpm build
 
 Install the Git executable for the ignore-policy test. In a source archive it checks the exported `.gitignore` in a temporary Git repository, so the archive itself can remain free of Git metadata.
 
+If Git converts the checkout to CRLF on Windows, use `pnpm format:check --end-of-line auto` to check formatting with the checkout's line endings.
+
 For a local preview of discovery and artifact creation, run these deterministic, scripted scenarios.
 
 ```powershell

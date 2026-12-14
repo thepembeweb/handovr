@@ -6,15 +6,18 @@ This inventory expands the Windows installation's `pnpm -r licenses list --prod 
 
 Node 22.19.0 and pnpm 10.28.1 built the workspace and the standard and voice-only Vercel outputs. The Vite audit compared the generated chunks and assets byte-for-byte to packaged static files and examined Rollup's nonzero rendered modules. CSS was matched to the Tailwind and XYFlow imports and content. The esbuild audit compared the instrumented bundle to each packaged function and mapped inputs with nonzero emitted bytes. The full and voice-only packages do not include an installed dependency tree. The package set excludes Lightning CSS, its Windows binary, and the other platform-native build tools. Vite's bundled CommonJS runtime notice comes from its published Rollup contributor license section. Esbuild's emitted runtime helpers use its MIT notice.
 
-| Output                    | SHA-256                                                            |
-| ------------------------- | ------------------------------------------------------------------ |
-| assets/index-BTq0g1KG.js  | `c545f734defe7a7223284c413d767badbfc285463b36e9755f4c419a35bdd175` |
-| assets/graph-WNlGmZJ7.js  | `db3c3a7ce3f27faa2f6fa658d761e5d75651f4ea5082650a9a34ffea5033feaf` |
-| assets/index-3V_NOpC4.css | `f29a8e1e8bce35dc3d3c594a1f4d6f6d8fc71f440bbf8750dee65b866c8daccb` |
-| assets/graph-BZV40eAE.css | `77eb229e70c7949e1d9e4f542afdf7b38d85eccc656a7c3ee9b8429a339872be` |
-| index.html                | `99c49c55f48f9ac238894ac568aab64c094cddb8c140ea1d79e4de5e3c074ea9` |
-| Full functions (11)       | `9d00d9963e232fe3c3e6a18a6da7c460493a225259f2c00eb77c58863cac558c` |
-| Voice-only functions (6)  | `056f7d036b5070a0c4d0661d384bc2b22aaa15f418d59f3c5377a169d65b1818` |
+| Output                        | SHA-256                                                            |
+| ----------------------------- | ------------------------------------------------------------------ |
+| assets/index-BTq0g1KG.js      | `c545f734defe7a7223284c413d767badbfc285463b36e9755f4c419a35bdd175` |
+| assets/graph-WNlGmZJ7.js      | `db3c3a7ce3f27faa2f6fa658d761e5d75651f4ea5082650a9a34ffea5033feaf` |
+| assets/index-3V_NOpC4.css     | `f29a8e1e8bce35dc3d3c594a1f4d6f6d8fc71f440bbf8750dee65b866c8daccb` |
+| assets/graph-BZV40eAE.css     | `77eb229e70c7949e1d9e4f542afdf7b38d85eccc656a7c3ee9b8429a339872be` |
+| index.html (Windows checkout) | `99c49c55f48f9ac238894ac568aab64c094cddb8c140ea1d79e4de5e3c074ea9` |
+| index.html (public export)    | `2486c95361812003f3bb5c18b04de988807e3675047c377cd29145800cdb0e0c` |
+| Full functions (11)           | `9d00d9963e232fe3c3e6a18a6da7c460493a225259f2c00eb77c58863cac558c` |
+| Voice-only functions (6)      | `056f7d036b5070a0c4d0661d384bc2b22aaa15f418d59f3c5377a169d65b1818` |
+
+Both builds produced identical executable and stylesheet bytes and the same bundle package-version sets. The two HTML hashes reflect CRLF in the Windows checkout and LF in the export.
 
 ## Production declarations
 
