@@ -20,7 +20,9 @@
     "README.md": "release-readme.md",
     "docs/architecture/overview.md": "architecture.md",
     "docs/judge-testing.md": "judges.md",
+    "docs/runbooks/live-deployment.md": "live-deployment.md",
     "LICENSE": "license.md",
-    "THIRD-PARTY-NOTICES-PROPOSED.md": "notices-proposed.md"
+    "THIRD-PARTY-NOTICES.md": "notices.md",
+    "docs/third-party-license-texts.md": "third-party-license-texts.md"
   }
 }

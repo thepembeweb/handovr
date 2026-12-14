@@ -2,9 +2,10 @@ import assert from "node:assert/strict";
 import { Buffer } from "node:buffer";
 import { execFileSync } from "node:child_process";
 import { createHash } from "node:crypto";
-import { constants } from "node:fs";
+import { constants, existsSync } from "node:fs";
 import {
   chmod,
+  copyFile,
   lstat,
   mkdir,
   mkdtemp,
@@ -304,16 +305,22 @@ describe(`R01 native storage policy on ${process.platform}`, () => {
     expect(await readdir(root)).toEqual([]);
   });
 
-  it("keeps the fixed destination excluded from Git tracking", () => {
-    const output = execFileSync(
-      "git",
-      ["check-ignore", "--", name + "/" + runId + ".json"],
-      {
-        cwd: fileURLToPath(new URL("../../../", import.meta.url)),
-        encoding: "utf8",
-      },
-    );
-    expect(output.trim()).toBe(name + "/" + runId + ".json");
+  it("keeps the fixed destination excluded by the root Git ignore policy", async () => {
+    const source = fileURLToPath(new URL("../../../", import.meta.url));
+    const checkout = existsSync(join(source, ".git"));
+    const cwd = checkout ? source : root;
+    if (!checkout) {
+      execFileSync("git", ["init", "--quiet", "--template="], { cwd });
+      await copyFile(join(source, ".gitignore"), join(cwd, ".gitignore"));
+    }
+    const path = name + "/" + runId + ".json";
+    const output = execFileSync("git", ["check-ignore", "-v", "--", path], {
+      cwd,
+      encoding: "utf8",
+    });
+    const [rule, ignored] = output.trimEnd().split("\t");
+    expect(rule).toMatch(/^\.gitignore:/u);
+    expect(ignored).toBe(path);
   });
 });
 
