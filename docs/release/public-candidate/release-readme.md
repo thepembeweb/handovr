@@ -6,6 +6,8 @@ A handover checklist can explain the usual process and miss what happens when an
 
 ## How it works
 
+The application implements the workflow below. The local scripted evaluations exercise discovery and artifact generation with synthetic data and scripted model responses. A telephone interview requires a configured Twilio Voice number, signed callbacks, Conversation Relay, PostgreSQL and OpenAI. Generation also requires an authorized dispatcher. Genuine Twilio calls, an accepted production deployment and public judge access are still awaiting independent live release acceptance. Scripted results establish local behavior only.
+
 1. In Studio, a knowledge manager creates a project, adds a participant, and issues a short-lived, single-use interview invitation.
 2. The participant calls the configured Twilio number. Signed admission binds the call to the interview, and AI and transcription disclosure and consent precede discovery.
 3. Handovr asks contextual follow-up questions. It validates structured model proposals against the interview's scope and eligible conversation turns before updating durable state.
@@ -34,6 +36,10 @@ Invoke-RestMethod http://127.0.0.1:3001/api/health
 
 For Studio, use the [local setup runbook](docs/runbooks/m5-local-studio.md). It starts disposable PostgreSQL 17, applies the checked-in SQL migrations, provisions a synthetic manager, and starts the API and Vite. Use [.env.example](.env.example) as the configuration reference. The API's dev command reads an optional root `.env`. Keep provider credentials, database URLs, and invitation codes in private configuration.
 
+## Configure a live deployment
+
+The [live deployment guide](docs/runbooks/live-deployment.md) covers Neon migrations and Studio provisioning, production environment variables, Vercel packaging, Twilio signatures and Conversation Relay, and OpenAI workload selection. The defaults in `.env.example` support local setup. Model qualification, signed routing and independent acceptance are required for a live release.
+
 ## Run tests and try the demo
 
 ```powershell
@@ -43,6 +49,10 @@ pnpm typecheck
 pnpm test
 pnpm build
 ```
+
+Install the Git executable for the ignore-policy test. In a source archive it checks the exported `.gitignore` in a temporary Git repository, so the archive itself can remain free of Git metadata.
+
+If Git converts the checkout to CRLF on Windows, use `pnpm format:check --end-of-line auto` to check formatting with the checkout's line endings.
 
 For a local preview of discovery and artifact creation, run these deterministic, scripted scenarios.
 
@@ -56,8 +66,8 @@ The [Chromium walkthrough](docs/runbooks/m5-browser-testing.md) exercises the St
 
 ## Scope and limitations
 
-The local walkthrough uses fictional data and no live telephone call. A telephone demo requires a configured voice route and provider access. A reviewer should compare generated drafts with the source turns before relying on them. The current workflow focuses on one interview at a time. Outbound calling, long-call continuation, and cross-interview reconciliation are outside the documented MVP.
+A reviewer should compare generated drafts with the source turns before relying on them. The current workflow focuses on one interview at a time. Outbound calling, long-call continuation, and cross-interview reconciliation are outside the documented MVP.
 
 ## License and attribution
 
-[MIT License](LICENSE) · [Third-party components](THIRD-PARTY-NOTICES-PROPOSED.md) · [Source provenance](release-provenance.json)
+[MIT License](LICENSE) · [Third-party notices](THIRD-PARTY-NOTICES.md) · [Source provenance](release-provenance.json)
